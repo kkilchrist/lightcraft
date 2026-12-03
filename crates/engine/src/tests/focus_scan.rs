@@ -81,7 +81,8 @@ fn fills_missing_points_and_remembers_photos_without_one() {
     std::fs::write(&garbage, vec![0x5a; 70_000]).unwrap();
     // a HEIF (Sony's `.HIF`) whose Exif item carries the same maker note: read through its `meta` box
     let heif = dir.join("x.HIF");
-    let heif_spec = craft_heif::testdata::Spec { exif: Some(sony_arw(3, 0)), ..craft_heif::testdata::Spec::new(64, 64, &|x, y| [x as u16, y as u16, 0]) };
+    let heif_spec =
+        craft_heif::testdata::Spec { exif: Some(sony_arw(3, 0)), ..craft_heif::testdata::Spec::new(64, 64, &|x, y| [x as u16, y as u16, 0]) };
     std::fs::write(&heif, craft_heif::testdata::build(&heif_spec)).unwrap();
     let known = lightcraft_meta::FocusPoint {
         rect: lightcraft_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.2, y1: 0.2 },
