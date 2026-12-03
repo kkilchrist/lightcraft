@@ -108,14 +108,15 @@ fn fills_missing_points_and_remembers_photos_without_one() {
     );
     let undo = s.undo.len();
     let r = s.execute("photo.readFocusPoints", &json!({"wait": true})).unwrap();
-    assert_eq!(r["queued"], 5, "{r}");
+    // (photo 4 is read too: it has a point but no frame number, which a Sony file may hold)
+    assert_eq!(r["queued"], 6, "{r}");
     let last = &r["last"];
     assert_eq!(
         (last["done"].as_u64(), last["found"].as_u64(), last["none"].as_u64(), last["unavailable"].as_u64()),
-        (Some(5), Some(2), Some(2), Some(1)),
+        (Some(6), Some(3), Some(2), Some(1)),
         "{r}"
     );
-    assert!(last["bytesRead"].as_u64().unwrap() <= 4 * 32 * 1024, "{r}");
+    assert!(last["bytesRead"].as_u64().unwrap() <= 5 * 32 * 1024, "{r}");
     assert_eq!(focus(&s, 1), lightcraft_meta::extract(&std::fs::read(&af).unwrap()).focus);
     assert!(focus(&s, 1).is_some());
     assert_eq!(focus(&s, 1).unwrap().words(), vec!["AF-C", "Wide", "Animal Eye Tracking"]);
@@ -127,12 +128,91 @@ fn fills_missing_points_and_remembers_photos_without_one() {
     assert_eq!(focus(&s, 7), focus(&s, 1), "the HEIF's point is its Exif item's");
     assert!(record_contains(&s, PhotoId(2)) && record_contains(&s, PhotoId(6)));
     assert!(!record_contains(&s, PhotoId(5)), "an unreadable file is tried again later");
-    assert_eq!(record_len(&s), 2);
+    // (these files hold no frame number: the photos with a point are recorded as looked at too)
+    assert!([1, 4, 7].iter().all(|id| record_contains(&s, PhotoId(*id))));
+    assert_eq!(record_len(&s), 5);
     assert_eq!(s.undo.len(), undo, "no undo step");
     // asked again: only the offline photo is left
     assert_eq!(s.execute("photo.readFocusPoints", &json!({"wait": true})).unwrap()["queued"], 1);
-    // named photos are looked at again, even those recorded as having none
-    assert_eq!(s.execute("photo.readFocusPoints", &json!({"ids": [2, 3, 4], "wait": true})).unwrap()["queued"], 1);
+    // named photos are looked at again, even those recorded as having none (not the other camera's)
+    assert_eq!(s.execute("photo.readFocusPoints", &json!({"ids": [2, 3, 4], "wait": true})).unwrap()["queued"], 2);
+}
+
+/// An Exif TIFF from an a7 V whose maker note (after the `SONY DSC ` header, as in its HIFs) holds the drive mode and
+/// the frame number within the press, and no focus tags.
+fn sony_sequence_exif(release: u16, frame: u16) -> Vec<u8> {
+    use craft_tiff::{ByteOrder, IfdBuilder, TiffWriter, Value, tags as t};
+    let order = ByteOrder::Little;
+    let mut note = b"SONY DSC \0\0\0".to_vec();
+    order.put_u16(&mut note, 2);
+    for (tag, v) in [(0xb049u16, release), (0xb04a, frame)] {
+        order.put_u16(&mut note, tag);
+        order.put_u16(&mut note, 3);
+        order.put_u32(&mut note, 1);
+        order.put_u16(&mut note, v);
+        order.put_u16(&mut note, 0);
+    }
+    order.put_u32(&mut note, 0);
+    let mut exif = IfdBuilder::new();
+    exif.set(t::MAKER_NOTE, Value::Undefined(note));
+    let mut ifd0 = IfdBuilder::new();
+    ifd0.set(t::MAKE, Value::Ascii("SONY".into()));
+    ifd0.set(t::MODEL, Value::Ascii("ILCE-7M5".into()));
+    ifd0.set_child(t::EXIF_IFD, exif);
+    TiffWriter { order, bigtiff: false }.write(&[ifd0]).unwrap()
+}
+
+fn sequence(s: &Session, id: u64) -> Option<lightcraft_meta::CaptureSequence> {
+    s.catalog.photo(PhotoId(id)).unwrap().meta.capture_sequence
+}
+
+/// The same read fills in a missing frame number within a press of the shutter (#5050): beside a point already stored
+/// (which stays), in a HIF's Exif item, never over one already stored, and not for other cameras; a photo whose file
+/// has a frame number but no point is remembered as looked at, so it isn't read at every launch.
+#[test]
+fn fills_missing_frame_numbers_beside_focus_points() {
+    let dir = temp_dir("sequence");
+    let jpeg = dir.join("seq.JPG");
+    let exif = sony_sequence_exif(2, 3);
+    let mut j = vec![0xff, 0xd8, 0xff, 0xe1];
+    j.extend_from_slice(&((exif.len() + 8) as u16).to_be_bytes());
+    j.extend_from_slice(b"Exif\0\0");
+    j.extend_from_slice(&exif);
+    j.extend_from_slice(&[0xff, 0xd9]);
+    std::fs::write(&jpeg, &j).unwrap();
+    let heif = dir.join("seq.HIF");
+    let spec = craft_heif::testdata::Spec {
+        exif: Some(sony_sequence_exif(2, 1)),
+        ..craft_heif::testdata::Spec::new(64, 64, &|x, y| [x as u16, y as u16, 0])
+    };
+    std::fs::write(&heif, craft_heif::testdata::build(&spec)).unwrap();
+    let known = lightcraft_meta::FocusPoint {
+        rect: lightcraft_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.2, y1: 0.2 },
+        mode: Some("AF-S".into()),
+        area: None,
+        tracking: None,
+    };
+    let stored = lightcraft_meta::CaptureSequence { drive: lightcraft_meta::Drive::Continuous, frame: 9 };
+    let mut with_point = photo(2, &jpeg, "SONY ILCE-7M5");
+    with_point.meta.focus = Some(known.clone());
+    let mut complete = photo(3, &jpeg, "SONY ILCE-7M5");
+    complete.meta.focus = Some(known.clone());
+    complete.meta.capture_sequence = Some(stored);
+    let mut s = Session::new();
+    add(&mut s, vec![photo(1, &jpeg, "SONY ILCE-7M5"), with_point, complete, photo(4, &heif, "SONY ILCE-7M5"), photo(5, &jpeg, "Canon EOS R5")]);
+    let r = s.execute("photo.readFocusPoints", &json!({"wait": true})).unwrap();
+    assert_eq!(r["queued"], 3, "only photos lacking something, from a Sony body: {r}");
+    assert_eq!(r["last"]["sequences"], 3, "{r}");
+    let whole = lightcraft_meta::extract(&j).capture_sequence;
+    assert!(whole.is_some());
+    assert_eq!(sequence(&s, 1), whole, "the frame number a whole-file read finds");
+    assert_eq!(sequence(&s, 2), whole);
+    assert_eq!(s.catalog.photo(PhotoId(2)).unwrap().meta.focus, Some(known), "the stored point stays");
+    assert_eq!(sequence(&s, 3), Some(stored), "a stored frame number is never replaced");
+    assert_eq!(sequence(&s, 4).and_then(|q| q.press_frame()), Some(1), "the HIF's frame number is its Exif item's");
+    assert_eq!(sequence(&s, 5), None);
+    // read once: nothing is left to look at (photos 1 and 4 still have no point, and are remembered)
+    assert_eq!(s.execute("photo.readFocusPoints", &json!({"wait": true})).unwrap()["queued"], 0);
 }
 
 /// What was read survives a restart: the next session reads nothing again, and a photo whose file was offline is read
