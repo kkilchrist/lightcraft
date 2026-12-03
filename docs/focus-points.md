@@ -34,15 +34,17 @@ from a supported body have no point and haven't been looked at, LightCraft reads
 re-reads and hashes whole files and runs while you wait, so it is for a few photos, not a library.
 
 - **What is opened**: only photos whose stored camera is a supported body (`SONY ILCE-1`, `SONY ILCE-7SM3`), whose
-  file is an ARW or JPEG, that are in the library and have no point yet. Nothing else is opened.
+  file is an ARW, JPEG or HEIF (`.hif`, `.heic`, `.heif`), that are in the library and have no point yet. Nothing
+  else is opened.
 - **What is read**: the few kilobytes that hold the focus data, not the file
   (`lightcraft_meta::focus::read_header`). It walks the file's structure as the decoder does — the TIFF header and
   IFD0 (Make, Model), the Exif IFD (the MakerNote entry), the maker note's IFD and the values of the focus tags; in a
-  JPEG, the segments up to the Exif one — asking only for the ranges the bytes read so far point at, and decodes them
+  JPEG, the segments up to the Exif one; in a HEIF, the `meta` box and the Exif item it places — asking only for the ranges the bytes read so far point at, and decodes them
   with the same code as a whole-file read. On the α1 and the A7S III everything sits in the first 16 KB, so one 32 KB
   read per photo does it (instead of 50–120 MB). Rounds (12), bytes (2 MB) and the file size are bounded; a file that
   wants more is treated as having no point. On 109 real α1 / A7S III ARWs (83 with a point) the header read gave the
-  same point as the whole-file read for every file.
+  same point as the whole-file read for every file. On 60 a7 V HIFs (56 with a point) it did too, reading about
+  127 KB of each 8–14 MB file.
 - **Pace**: one file at a time on one worker thread (the drive may be a spinning disk), in path order so neighbouring
   files are read together. Nothing new is read while you drag, type or scroll, and it rests briefly between files
   while you are around, so your own previews come first. Measured on a 5400 rpm USB drive, cold cache, 200 α1 / A7S III

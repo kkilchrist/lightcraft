@@ -79,8 +79,10 @@ fn fills_missing_points_and_remembers_photos_without_one() {
     std::fs::write(&manual, sony_arw(0, 100_000)).unwrap();
     let garbage = dir.join("garbage.ARW");
     std::fs::write(&garbage, vec![0x5a; 70_000]).unwrap();
+    // a HEIF (Sony's `.HIF`) whose Exif item carries the same maker note: read through its `meta` box
     let heif = dir.join("x.HIF");
-    std::fs::write(&heif, sony_arw(3, 1000)).unwrap();
+    let heif_spec = craft_heif::testdata::Spec { exif: Some(sony_arw(3, 0)), ..craft_heif::testdata::Spec::new(64, 64, &|x, y| [x as u16, y as u16, 0]) };
+    std::fs::write(&heif, craft_heif::testdata::build(&heif_spec)).unwrap();
     let known = lightcraft_meta::FocusPoint {
         rect: lightcraft_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.2, y1: 0.2 },
         mode: Some("AF-S".into()),
@@ -105,14 +107,14 @@ fn fills_missing_points_and_remembers_photos_without_one() {
     );
     let undo = s.undo.len();
     let r = s.execute("photo.readFocusPoints", &json!({"wait": true})).unwrap();
-    assert_eq!(r["queued"], 4, "{r}");
+    assert_eq!(r["queued"], 5, "{r}");
     let last = &r["last"];
     assert_eq!(
         (last["done"].as_u64(), last["found"].as_u64(), last["none"].as_u64(), last["unavailable"].as_u64()),
-        (Some(4), Some(1), Some(2), Some(1)),
+        (Some(5), Some(2), Some(2), Some(1)),
         "{r}"
     );
-    assert!(last["bytesRead"].as_u64().unwrap() <= 3 * 32 * 1024, "{r}");
+    assert!(last["bytesRead"].as_u64().unwrap() <= 4 * 32 * 1024, "{r}");
     assert_eq!(focus(&s, 1), lightcraft_meta::extract(&std::fs::read(&af).unwrap()).focus);
     assert!(focus(&s, 1).is_some());
     assert_eq!(focus(&s, 1).unwrap().words(), vec!["AF-C", "Wide", "Animal Eye Tracking"]);
@@ -120,7 +122,8 @@ fn fills_missing_points_and_remembers_photos_without_one() {
     assert_eq!(focus(&s, 3), None);
     assert_eq!(focus(&s, 4), Some(known), "a stored point is never replaced");
     assert_eq!(focus(&s, 5), None);
-    assert_eq!(focus(&s, 7), None);
+    assert_eq!(focus(&s, 7), lightcraft_meta::extract(&std::fs::read(&heif).unwrap()).focus);
+    assert_eq!(focus(&s, 7), focus(&s, 1), "the HEIF's point is its Exif item's");
     assert!(record_contains(&s, PhotoId(2)) && record_contains(&s, PhotoId(6)));
     assert!(!record_contains(&s, PhotoId(5)), "an unreadable file is tried again later");
     assert_eq!(record_len(&s), 2);
