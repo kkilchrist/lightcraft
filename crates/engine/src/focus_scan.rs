@@ -49,8 +49,9 @@ const PAUSE_POLL: Duration = Duration::from_millis(50);
 /// Results taken in per pump (the rest wait for the next frame).
 const MAX_DRAIN: usize = 5000;
 
-/// The file extensions read (Sony bodies also shoot HEIF, which carries no maker note this decoder reads).
-const EXTENSIONS: [&str; 3] = ["arw", "jpg", "jpeg"];
+/// The file extensions read: raws, JPEGs and HEIFs (Sony's and Canon's `.hif`; the header read finds a HEIF's Exif
+/// item through its `meta` box).
+const EXTENSIONS: [&str; 6] = ["arw", "jpg", "jpeg", "hif", "heic", "heif"];
 
 /// How hard the worker may work, from what the user is doing (`focus.pump`'s `pace`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,7 +180,7 @@ fn follow_library(s: &mut Session) {
     s.focus_scan.library = Some(Arc::clone(&s.library_identity));
 }
 
-/// The photos to read: in the library, no focus point yet, from a body whose focus data is decoded, a raw or JPEG file;
+/// The photos to read: in the library, no focus point yet, from a body whose focus data is decoded, a raw, JPEG or HEIF file;
 /// with `ids`, those of them; without, every one not already looked at. In path order (neighbours on disk together).
 fn candidates(s: &Session, ids: Option<&[PhotoId]>) -> Vec<(PhotoId, String)> {
     let wanted = |ph: &lightcraft_catalog::Photo| -> Option<(PhotoId, String)> {
