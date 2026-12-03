@@ -15,8 +15,9 @@ pub const EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "png", "tif", "tiff", "webp", "dng", "cr2", "cr3", "nef", "nrw", "arw", "sr2", "srf", "raf", "orf", "rw2", "rwl", "raw", "pef",
     "srw", "psd", "psb", "jxl", "gif", "bmp",
     // Decoded when built with the codecs' `heif` feature; otherwise the import reports them as
-    // failed with the reason ("HEIC/HEIF support isn't included in this build").
-    "heic", "heif", // AVIF decoding is available in native builds with the codecs' `avif` feature.
+    // failed with the reason ("HEIC/HEIF support isn't included in this build"). `hif` is what
+    // Sony and Canon cameras name their HEIF stills (10-bit 4:2:2).
+    "heic", "heif", "hif", // AVIF decoding is available in native builds with the codecs' `avif` feature.
     "avif", "iiq", "crw", "mrw", "x3f", "kdc", "mos", "erf", "3fr", "fff", "mef",
 ];
 
@@ -47,7 +48,7 @@ pub fn accept_list() -> String {
         // Skip extensions a web user could pick but this build could not import.
         let pickable = match ext {
             "avif" => false,
-            "heic" | "heif" => heif_decodable,
+            "heic" | "heif" | "hif" => heif_decodable,
             _ => true,
         };
         if !pickable {
@@ -613,7 +614,7 @@ mod prepared_tests {
             .copied()
             .filter(|ext| match *ext {
                 "avif" => false,
-                "heic" | "heif" => heif_decodable,
+                "heic" | "heif" | "hif" => heif_decodable,
                 _ => true,
             })
             .collect()
@@ -644,7 +645,7 @@ mod prepared_tests {
     fn accept_list_offers_heic_heif_only_when_decodable() {
         let list = accept_list();
         let listed = lightcraft_codecs::Format::Heif.can_decode();
-        for ext in ["heic", "heif"] {
+        for ext in ["heic", "heif", "hif"] {
             assert_eq!(list.contains(&format!(".{ext}")), listed, "lowercase .{ext}");
             assert_eq!(list.contains(&format!(".{}", ext.to_uppercase())), listed, "uppercase .{ext}");
         }
