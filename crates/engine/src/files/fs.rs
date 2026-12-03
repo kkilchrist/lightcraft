@@ -113,13 +113,7 @@ pub fn fs_browse_probe() -> FileProbe {
             return probe(path);
         };
         let _permit = crate::memory::work_gate().acquire(usize::try_from(len).unwrap_or(usize::MAX));
-        let mut read_at = |offset: u64, buf: &mut [u8]| -> std::io::Result<()> {
-            use std::io::{Read, Seek, SeekFrom};
-            let mut f = &file;
-            f.seek(SeekFrom::Start(offset))?;
-            f.read_exact(buf)
-        };
-        let mut info = super::heif::browse_probe(path, len, &mut read_at)?;
+        let mut info = super::heif::browse_probe(path, len, &mut read_at(&file))?;
         info.file_modified = meta.as_ref().and_then(modified_iso);
         Ok(info)
     })
@@ -127,13 +121,42 @@ pub fn fs_browse_probe() -> FileProbe {
 
 /// The filesystem [`ReducedLoader`]: [`load_vec_reduced`] of the file, gated like [`fs_hooks`]' loader.
 pub fn fs_reduced_loader() -> ReducedLoader {
-    Arc::new(|path: &str, max_edge: usize, with: RawDecode<'_>| fs_load(path, max_edge, |bytes| load_vec_reduced(bytes, max_edge, with)))
+    Arc::new(|path: &str, max_edge: usize, with: RawDecode<'_>| {
+        if super::heif::is_heif_name(path)
+            && let Ok(file) = crate::read_file::open_for_read(path)
+            && let Some(len) = file.metadata().ok().filter(|m| m.is_file() && m.len() <= crate::read_file::MAX_MEDIA_BYTES).map(|m| m.len())
+        {
+            // a HEIF: its own thumbnail, read from the ranges it takes ([`super::heif::reduced`]); gated as `fs_load` gates
+            let gate = crate::memory::work_gate();
+            let weight = usize::try_from(len).unwrap_or(usize::MAX).saturating_mul(load_weight(max_edge));
+            let _permit = if crate::memory::is_background() { gate.acquire(weight) } else { gate.acquire_urgent(weight) };
+            let r = super::heif::reduced(path, len, max_edge, with, &mut read_at(&file));
+            crate::memory::release();
+            return r;
+        }
+        fs_load(path, max_edge, |bytes| load_vec_reduced(bytes, max_edge, with))
+    })
+}
+
+/// `read_at(offset, buf)` over an open file (see [`lightcraft_codecs::ReadAt`]).
+fn read_at(file: &std::fs::File) -> impl FnMut(u64, &mut [u8]) -> std::io::Result<()> + '_ {
+    move |offset, buf| {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = file;
+        f.seek(SeekFrom::Start(offset))?;
+        f.read_exact(buf)
+    }
+}
+
+/// How many times its file's size a load to `max_edge` counts for at the memory gate.
+fn load_weight(max_edge: usize) -> usize {
+    if max_edge <= crate::media::SourceLevel::Thumb.max_edge() { 3 } else { 6 }
 }
 
 /// Read `path` and `load` it, waiting on [`crate::memory::work_gate`] as [`fs_hooks`] explains.
 fn fs_load<T>(path: &str, max_edge: usize, load: impl FnOnce(Vec<u8>) -> Result<T, String>) -> Result<T, String> {
     let len = std::fs::metadata(path).map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX)).unwrap_or(0);
-    let weight = len.saturating_mul(if max_edge <= crate::media::SourceLevel::Thumb.max_edge() { 3 } else { 6 });
+    let weight = len.saturating_mul(load_weight(max_edge));
     let gate = crate::memory::work_gate();
     let _permit = if crate::memory::is_background() { gate.acquire(weight) } else { gate.acquire_urgent(weight) };
     let bytes = crate::read_file::read_regular(path, crate::read_file::MAX_MEDIA_BYTES).map_err(|e| format!("{path}: {e}"))?;

@@ -54,27 +54,51 @@ pub(crate) fn header(bytes: &[u8]) -> Result<(u32, u32, u16)> {
 pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     // The container alone: the declared size is checked before any pixel is decoded.
     let info = craft_heif::probe(bytes).map_err(err)?;
-    if (info.width as u64).saturating_mul(info.height as u64) > opts.max_pixels {
+    if too_large(&info, opts) {
         return Err(Error::TooLarge(info.width as u64, info.height as u64));
     }
-    let options = craft_heif::Options { max_pixels: opts.max_pixels, apply_transforms: true, ..Default::default() };
+    let options = heif_options(opts);
     // A small decode (a thumbnail or a cataloguing probe) uses the file's own thumbnail image when
     // it is at least as large as asked: iPhones store one of 320 × 240, and decoding it is a
     // hundredth of the work of the 12 MP photo.
-    let thumb = match opts.max_size {
-        Some((mw, mh)) if mw > 0 && mh > 0 && mw.max(mh) < info.width.max(info.height) => {
-            craft_heif::decode_thumbnail(bytes, mw.max(mh), &options).ok().flatten().filter(|t| {
-                // Only a thumbnail of the same picture: same orientation and aspect within 1 %.
-                let aspect = |w: u32, h: u32| w as f64 / h.max(1) as f64;
-                (aspect(t.width, t.height) / aspect(info.width, info.height) - 1.0).abs() < 0.01
-            })
-        }
-        _ => None,
-    };
-    let mut decoded = match thumb {
+    let thumb = thumbnail_edge(&info, opts)
+        .and_then(|edge| craft_heif::decode_thumbnail(bytes, edge, &options).ok().flatten().filter(|t| same_picture(t, &info)));
+    let decoded = match thumb {
         Some(t) => t,
         None => craft_heif::decode(bytes, &options).map_err(err)?,
     };
+    finish_heif(decoded, &info, opts)
+}
+
+#[cfg(feature = "heif")]
+fn too_large(info: &craft_heif::Info, opts: &DecodeOptions) -> bool {
+    (info.width as u64).saturating_mul(info.height as u64) > opts.max_pixels
+}
+
+#[cfg(feature = "heif")]
+fn heif_options(opts: &DecodeOptions) -> craft_heif::Options {
+    craft_heif::Options { max_pixels: opts.max_pixels, apply_transforms: true, ..Default::default() }
+}
+
+/// The long edge of the file's own thumbnail a decode with `opts` looks for: `Some` for a small
+/// decode, one asking for less than the photo's long edge.
+#[cfg(feature = "heif")]
+fn thumbnail_edge(info: &craft_heif::Info, opts: &DecodeOptions) -> Option<u32> {
+    match opts.max_size {
+        Some((mw, mh)) if mw > 0 && mh > 0 && mw.max(mh) < info.width.max(info.height) => Some(mw.max(mh)),
+        _ => None,
+    }
+}
+
+/// Only a thumbnail of the same picture stands in for it: same orientation and aspect within 1 %.
+#[cfg(feature = "heif")]
+fn same_picture(t: &craft_heif::Decoded, info: &craft_heif::Info) -> bool {
+    let aspect = |w: u32, h: u32| w as f64 / h.max(1) as f64;
+    (aspect(t.width, t.height) / aspect(info.width, info.height) - 1.0).abs() < 0.01
+}
+
+#[cfg(feature = "heif")]
+fn finish_heif(mut decoded: craft_heif::Decoded, info: &craft_heif::Info, opts: &DecodeOptions) -> Result<Decoded> {
     let raw = Raw {
         width: decoded.width as usize,
         height: decoded.height as usize,
@@ -97,7 +121,8 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     finish(F, raw, meta, (info.width, info.height), opts)
 }
 
-/// What a read of part of a HEIF file came to ([`crate::read_heif_header`]), and what it cost.
+/// What a read of part of a HEIF file came to ([`crate::read_heif_header`],
+/// [`crate::decode_heif_thumbnail`]), and what it cost.
 #[derive(Debug)]
 pub struct Ranged<T> {
     /// The result, or why the file has to be read whole instead (this is no error: the whole-file
@@ -123,6 +148,11 @@ pub(crate) fn read_header_ranges(_len: u64, _read_at: ReadAt<'_>) -> std::io::Re
     Ok(Ranged::whole(NOT_IN_BUILD))
 }
 
+#[cfg(not(feature = "heif"))]
+pub(crate) fn decode_thumbnail_ranges(_len: u64, _opts: &DecodeOptions, _read_at: ReadAt<'_>) -> std::io::Result<Ranged<Decoded>> {
+    Ok(Ranged::whole(NOT_IN_BUILD))
+}
+
 /// `craft_heif::read_probe`: `Ok(())` when the reads made through `read_at` are all that
 /// [`header`] and the metadata reader look at.
 #[cfg(feature = "heif")]
@@ -131,6 +161,27 @@ pub(crate) fn read_header_ranges(len: u64, read_at: ReadAt<'_>) -> std::io::Resu
     let result = match r.probe {
         craft_heif::Probed::Read { .. } => Ok(()),
         craft_heif::Probed::WholeFile(why) => Err(why),
+    };
+    Ok(Ranged { result, bytes_read: r.bytes_read, reads: r.reads })
+}
+
+/// [`decode`] of a file of `len` bytes, when it is a small decode the file's own thumbnail
+/// answers: read through `read_at` with `craft_heif::read_thumbnail`, so only the container, the
+/// thumbnail and the metadata are read. Anything else (the photo itself is to be decoded, or the
+/// thumbnail fails or is not the same picture) is left to the whole file.
+#[cfg(feature = "heif")]
+pub(crate) fn decode_thumbnail_ranges(len: u64, opts: &DecodeOptions, read_at: ReadAt<'_>) -> std::io::Result<Ranged<Decoded>> {
+    const PHOTO: &str = "the decode needs the photo itself, not its thumbnail";
+    let Some((mw, mh)) = opts.max_size.filter(|&(w, h)| w > 0 && h > 0) else { return Ok(Ranged::whole(PHOTO)) };
+    let r = craft_heif::read_thumbnail(len, mw.max(mh), &heif_options(opts), read_at)?;
+    let result = match r.thumbnail {
+        craft_heif::Ranged::WholeFile(why) => Err(why),
+        craft_heif::Ranged::Read { info: Ok(info), thumbnail: Ok(Some(t)) }
+            if !too_large(&info, opts) && thumbnail_edge(&info, opts).is_some() && same_picture(&t, &info) =>
+        {
+            finish_heif(t, &info, opts).map_err(|_| PHOTO)
+        }
+        craft_heif::Ranged::Read { .. } => Err(PHOTO),
     };
     Ok(Ranged { result, bytes_read: r.bytes_read, reads: r.reads })
 }

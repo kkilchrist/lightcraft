@@ -181,6 +181,18 @@ pub fn read_heif_header(len: u64, read_at: ReadAt<'_>) -> std::io::Result<Ranged
         .unwrap_or_else(|_| Ok(Ranged::whole("the header reader panicked")))
 }
 
+/// [`decode`] of a HEIF file of `len` bytes with `opts`, read through `read_at(offset, buf)` only
+/// where its own thumbnail lies (with the container and metadata), when that thumbnail is what
+/// `decode` of the whole file gives: a small decode the thumbnail covers. Otherwise
+/// [`Ranged::result`] is `Err` with why the whole file is needed. A reader error is returned as is.
+pub fn decode_heif_thumbnail(len: u64, opts: DecodeOptions, read_at: ReadAt<'_>) -> std::io::Result<Ranged<Decoded>> {
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| heif::decode_thumbnail_ranges(len, &opts, read_at)))
+        .unwrap_or_else(|_| Ok(Ranged::whole("the decoder panicked")))?;
+    // as `decode_unguarded` checks every decode
+    let result = r.result.and_then(|d| check_has_pixels(Format::Heif, &d.image).map(|()| d).map_err(|_| "the thumbnail has no pixels"));
+    Ok(Ranged { result, ..r })
+}
+
 /// A JPEG for display, fast: fitted within `max_w × max_h` (never enlarged) as 8-bit sRGB with its
 /// EXIF orientation (1..=8, not applied), the picture `decode(bytes, DecodeOptions::fit(..))
 /// .to_srgb8()` gives within a few levels, in about half the time for a large camera preview.

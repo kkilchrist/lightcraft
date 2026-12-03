@@ -277,9 +277,14 @@ fn load_bytes_now(
     }
     let d = lightcraft_codecs::decode(&bytes, fit_box(max_edge)).map_err(|e| e.to_string())?;
     drop(bytes);
+    Ok((decoded_image(&d, max_edge), None, SourceInfo::default(), false))
+}
+
+/// The working picture of a decoded image file (not a raw): fitted within `max_edge`, oriented.
+pub(super) fn decoded_image(d: &lightcraft_codecs::Decoded, max_edge: usize) -> Rgb32f {
     let img = d.to_working();
     let img = if img.width.max(img.height) > max_edge { fit(&img, max_edge, max_edge, Filter::Mitchell) } else { img };
-    Ok((img.into_oriented(Orientation::from_exif(d.orientation)), None, SourceInfo::default(), false))
+    img.into_oriented(Orientation::from_exif(d.orientation))
 }
 
 /// Which white-balance scale a raw is edited on, decided from the file alone, the way the catalog decides it from

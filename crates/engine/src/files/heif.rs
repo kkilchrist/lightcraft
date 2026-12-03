@@ -2,13 +2,19 @@
 //! each file whole: a camera HIF keeps everything that describes it (`ftyp`, `meta`, its Exif and
 //! XMP items) in a few small ranges, and its picture data, about 10 MB, needs no read to list it.
 //!
-//! Only a browse (Local) reads this way, and it leaves the photo without a content hash, which
+//! Grid thumbnails of HEIF files read the same way ([`reduced`]): the container, the file's own
+//! thumbnail and its metadata, when that thumbnail is what decoding the whole file would give.
+//!
+//! Only a browse (Local) probes this way, and it leaves the photo without a content hash, which
 //! needs every byte. A browsed photo is known by its path; it is hashed when it joins the library
 //! (`library.import` of it, Add to My Photos), where duplicates are looked for by content. Every
 //! other probe (imports, copies, backups, reloads) reads the whole file and hashes it as before.
 
-use super::ProbeInfo;
+use super::load::{decoded_image, load_vec_reduced};
+use super::preview::fit_box;
 use super::probe::{probe_bytes, probe_bytes_hashed};
+use super::{ProbeInfo, Rgb32f, SourceInfo};
+use crate::media::RawDecode;
 
 /// Whether `name` is named like a HEIF file. Only such files are tried in ranges; a HEIF under
 /// another name is read whole, as everything else is.
@@ -58,4 +64,33 @@ fn described_from_header(name: &str, len: u64, read_at: lightcraft_codecs::ReadA
             None
         }
     }
+}
+
+/// The grid-thumbnail load ([`crate::media::ReducedLoader`]) of a file of `len` bytes read through
+/// `read_at(offset, buf)`: a HEIF whose own thumbnail answers a decode to `max_edge` is decoded from
+/// the ranges that thumbnail, the container and the metadata take
+/// ([`lightcraft_codecs::decode_heif_thumbnail`]), which give what [`load_vec_reduced`] gives on the
+/// whole file. Anything else is read whole and loaded by [`load_vec_reduced`].
+pub(crate) fn reduced(
+    name: &str,
+    len: u64,
+    max_edge: usize,
+    with: RawDecode<'_>,
+    read_at: lightcraft_codecs::ReadAt<'_>,
+) -> Result<(Rgb32f, SourceInfo, bool), String> {
+    if is_heif_name(name)
+        && let Ok(read) = lightcraft_codecs::decode_heif_thumbnail(len, fit_box(max_edge), read_at)
+    {
+        match read.result {
+            Ok(decoded) => {
+                log::debug!("thumbnail {name}: HEIF thumbnail from {} of {len} bytes in {} reads", read.bytes_read, read.reads);
+                // (as the whole-file load does it: on a rayon worker)
+                return Ok(rayon::scope(|_| (decoded_image(&decoded, max_edge), SourceInfo::default(), false)));
+            }
+            Err(why) => log::debug!("thumbnail {name}: read whole ({why})"),
+        }
+    }
+    let mut bytes = vec![0u8; usize::try_from(len).map_err(|_| format!("{name}: file too large"))?];
+    read_at(0, &mut bytes).map_err(|e| format!("{name}: {e}"))?;
+    load_vec_reduced(bytes, max_edge, with)
 }

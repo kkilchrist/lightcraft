@@ -137,3 +137,32 @@ fn importing_browsed_heifs_finds_duplicates_by_content() {
     assert_eq!(at("DSC00004.HIF").content_hash, Some(hash_of(&fresh)));
     let _ = (std::fs::remove_dir_all(&kept), std::fs::remove_dir_all(&browsed));
 }
+
+/// A grid thumbnail of a HEIF reads under half of it when the file's own thumbnail covers it, and is
+/// the picture loading the whole file gives; a size the thumbnail doesn't cover reads the file whole.
+#[test]
+fn a_heif_grid_thumbnail_reads_only_its_own_thumbnail() {
+    if !heif_built() {
+        return;
+    }
+    let file = hif(4);
+    let thumb_edge = 384; // the thumbnail is half the 768 px photo
+    for (max_edge, covered) in [(thumb_edge / 2, true), (thumb_edge + 100, false)] {
+        let whole = crate::files::load_vec_reduced(file.clone(), max_edge, Default::default()).unwrap();
+        let mut read = 0u64;
+        let ranged = crate::files::reduced("DSC00005.HIF", file.len() as u64, max_edge, Default::default(), &mut |offset, buf: &mut [u8]| {
+            read += buf.len() as u64;
+            let at = usize::try_from(offset).unwrap();
+            buf.copy_from_slice(&file[at..at + buf.len()]);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((ranged.0.width, ranged.0.height, ranged.2), (whole.0.width, whole.0.height, whole.2), "max edge {max_edge}");
+        assert!(ranged.0.data == whole.0.data, "max edge {max_edge}: the same picture");
+        if covered {
+            assert!(read < file.len() as u64 / 2, "read {read} of {} bytes", file.len());
+        } else {
+            assert!(read >= file.len() as u64, "the photo itself is decoded: read whole");
+        }
+    }
+}
