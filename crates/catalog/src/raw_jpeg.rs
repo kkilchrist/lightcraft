@@ -43,7 +43,7 @@ impl RawJpegPair {
 }
 
 /// File extensions (lower case) of the rendered companions a camera writes next to a raw (`.hif`:
-/// Nikon's and Canon's HEIF).
+/// the HEIF of Nikon, Canon and Sony cameras).
 const COMPANION_EXTENSIONS: [&str; 5] = ["jpg", "jpeg", "heic", "heif", "hif"];
 
 /// Above this many stems asked about, the catalog scan looks each photo's stem up in a set (one

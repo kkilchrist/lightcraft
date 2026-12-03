@@ -16,7 +16,7 @@ pub const EXTENSIONS: &[&str] = &[
     "srw", "psd", "psb", "jxl", "gif", "bmp",
     // Decoded when built with the codecs' `heif` feature; otherwise the import reports them as
     // failed with the reason ("HEIC/HEIF support isn't included in this build").
-    // `.hif` is the name Nikon (Z 8, Z 9) and Canon give the HEIF they write next to a raw.
+    // `.hif` is the name Nikon (Z 8, Z 9), Canon and Sony give the HEIF they write next to a raw.
     "heic", "heif", "hif", // AVIF decoding is available in native builds with the codecs' `avif` feature.
     "avif", "iiq", "crw", "mrw", "x3f", "kdc", "mos", "erf", "3fr", "fff", "mef",
 ];
