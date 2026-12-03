@@ -226,3 +226,9 @@ eframe = { git = "https://github.com/storytold/egui.git", rev = "07c20531f89717e
 egui_demo_lib = { git = "https://github.com/storytold/egui.git", rev = "07c20531f89717e461c0f387dd1f9649553f9321" }
 egui_inspection = { git = "https://github.com/storytold/egui.git", rev = "07c20531f89717e461c0f387dd1f9649553f9321" }
 winit = { git = "https://github.com/storytold/winit.git", rev = "a517b3846ee8457d84ee4975110bfda6797c44dc" }
+
+# Fork only: craft-heif with heic-rs 0.1.5 (storytold/craft-libs#3029) and the HEVC-only thumbnail pick, for Sony/Canon HIF.
+# Drop once #3029 lands and the craft-libs rev moves. For local work on craft-heif, swap in
+# `path = "../../craft-libs/wt-hif/crates/heif"`.
+[patch."https://github.com/storytold/craft-libs"]
+craft-heif = { git = "https://github.com/kkilchrist/craft-libs", rev = "7fae4f8d509f64f2c9994b19fe5cf3b324cac643" }
