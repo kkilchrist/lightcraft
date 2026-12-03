@@ -1867,6 +1867,7 @@ dependencies = [
 [[package]]
 name = "craft-heif"
 version = "0.1.0"
+source = "git+https://github.com/kkilchrist/craft-libs?rev=4b5d6f4bb2ec41078b4e4951163ecfee6d6f244d#4b5d6f4bb2ec41078b4e4951163ecfee6d6f244d"
 dependencies = [
  "heic-rs",
  "rayon",
@@ -2047,6 +2048,7 @@ dependencies = [
 [[package]]
 name = "craft-metadata"
 version = "0.1.0"
+source = "git+https://github.com/kkilchrist/craft-libs?rev=4b5d6f4bb2ec41078b4e4951163ecfee6d6f244d#4b5d6f4bb2ec41078b4e4951163ecfee6d6f244d"
 dependencies = [
  "brotli-decompressor 6.0.1",
  "chrono",
@@ -2356,6 +2358,7 @@ dependencies = [
 [[package]]
 name = "craft-tiff"
 version = "0.1.0"
+source = "git+https://github.com/kkilchrist/craft-libs?rev=4b5d6f4bb2ec41078b4e4951163ecfee6d6f244d#4b5d6f4bb2ec41078b4e4951163ecfee6d6f244d"
 dependencies = [
  "serde",
  "thiserror 2.0.21",

@@ -227,11 +227,11 @@ egui_demo_lib = { git = "https://github.com/storytold/egui.git", rev = "07c20531
 egui_inspection = { git = "https://github.com/storytold/egui.git", rev = "07c20531f89717e461c0f387dd1f9649553f9321" }
 winit = { git = "https://github.com/storytold/winit.git", rev = "a517b3846ee8457d84ee4975110bfda6797c44dc" }
 
-# Fork only, local: craft-heif, craft-metadata and craft-tiff from the local craft-libs integration branch `a7v`
-# (worktree ../../craft-libs/wt-a7v): kkilchrist/craft-libs heif-header-probe (HEIF focus read #4981, ranged
-# thumbnail read #4978, header probe `craft_heif::read_probe`) merged with hif-422 (heic-rs 0.1.5 for 4:2:2
-# HIF, #3029; Sony's JPEG thumbnail passed over). To share it, push that branch and switch these to its rev.
+# Fork only: craft-heif, craft-metadata and craft-tiff from kkilchrist/craft-libs branch `a7v` (4b5d6f4): the HEIF
+# focus read (#4981), ranged thumbnails (#4992), the HEIF header probe (#4994), Sony frame numbers (#4996), heic-rs
+# 0.1.5 for 4:2:2 HIF (#3029) and Sony's JPEG thumbnail passed over. For local work on craft-libs, swap these for
+# `path = "../../craft-libs/wt-a7v/crates/<name>"`.
 [patch."https://github.com/storytold/craft-libs"]
-craft-heif = { path = "../../craft-libs/wt-a7v/crates/heif" }
-craft-metadata = { path = "../../craft-libs/wt-a7v/crates/metadata" }
-craft-tiff = { path = "../../craft-libs/wt-a7v/crates/tiff" }
+craft-heif = { git = "https://github.com/kkilchrist/craft-libs", rev = "4b5d6f4bb2ec41078b4e4951163ecfee6d6f244d" }
+craft-metadata = { git = "https://github.com/kkilchrist/craft-libs", rev = "4b5d6f4bb2ec41078b4e4951163ecfee6d6f244d" }
+craft-tiff = { git = "https://github.com/kkilchrist/craft-libs", rev = "4b5d6f4bb2ec41078b4e4951163ecfee6d6f244d" }
