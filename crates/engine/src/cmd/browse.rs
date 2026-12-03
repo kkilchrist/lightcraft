@@ -242,12 +242,16 @@ fn add_to_library(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"added": n}))
 }
 
-/// The content hash a browsed photo described from its header lacks (`files::fs_browse_probe`), worked out from its
-/// file as it joins the library: duplicate detection, copies and backups go by it. `None` when the photo has one, or its
-/// file can't be read (it joins without, as a photo whose file is offline would).
+/// The content hash a browsed HEIF described from its header lacks (`files::fs_header_probe`), worked out from its
+/// file as it joins the library: duplicate detection, copies and backups go by it. `None` when the photo has one, is
+/// not a HEIF (only those are browsed without a hash; other records keep joining as they are), or its file can't be
+/// read (it joins without, as a photo whose file is offline would).
 fn content_hash_op(s: &Session, id: PhotoId) -> Option<Op> {
     let p = s.catalog.photo(id).filter(|p| p.content_hash.is_none())?;
     let Source::File { path } = &p.source else { return None };
+    if !crate::files::is_heif_name(path) {
+        return None;
+    }
     let Some(hash) = crate::cmd::missing::file_hash(path) else {
         log::warn!("Add to My Photos: {path} could not be read to work out its content hash");
         return None;

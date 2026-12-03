@@ -412,3 +412,7 @@ pub struct ProbeInfo {
 }
 
 pub type FileProbe = Arc<dyn Fn(&str) -> Result<ProbeInfo, String> + Send + Sync>;
+
+/// A [`FileProbe`] that answers only for the files it can describe from part of them (`None` for
+/// the rest, which a whole-file probe reads): [`MediaCache::header_probe`](super::MediaCache::header_probe).
+pub type HeaderProbe = Arc<dyn Fn(&str) -> Option<Result<ProbeInfo, String>> + Send + Sync>;

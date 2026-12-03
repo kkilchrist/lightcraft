@@ -237,10 +237,11 @@ impl ImportJob {
         let fresh = opts.on_deleted == OnDeleted::Fresh;
         // browsing (Local, added where it is) may leave a file unhashed; anything that copies, backs up or joins the
         // library reads and hashes every file
-        let probe = if opts.local && mode == ImportMode::Add && backup_root.is_none() {
-            s.media.browse_probe.clone().or_else(|| s.media.file_probe.clone())
-        } else {
-            s.media.file_probe.clone()
+        let probe = match (s.media.header_probe.clone(), s.media.file_probe.clone()) {
+            (Some(header), Some(whole)) if opts.local && mode == ImportMode::Add && backup_root.is_none() => {
+                Some(std::sync::Arc::new(move |path: &str| header(path).unwrap_or_else(|| whole(path))) as crate::media::FileProbe)
+            }
+            (_, whole) => whole,
         };
         Ok(ImportJob {
             seq: Some(opts.rename_start.max(1)),

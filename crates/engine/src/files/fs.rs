@@ -1,7 +1,7 @@
 use super::load::{load_vec, load_vec_pair, load_vec_reduced};
 use super::preview::{fit_box, fs_preview_loader, preview_orientation};
 use super::probe::probe_bytes;
-use super::{Arc, DenoiseSpec, FileLoader, FileProbe, Filter, PairLoader, ReducedLoader, fit};
+use super::{Arc, DenoiseSpec, FileLoader, FileProbe, Filter, HeaderProbe, PairLoader, ReducedLoader, fit};
 use crate::media::RawDecode;
 
 /// The file's first [`lightcraft_raw::PREVIEW_PREFIX`] bytes (or the whole file when it is shorter),
@@ -98,24 +98,21 @@ pub fn fs_hooks() -> (FileLoader, FileProbe) {
     (loader, probe)
 }
 
-/// The filesystem probe for browsing a folder (Local, [`crate::media::MediaCache::browse_probe`]):
-/// [`super::heif::browse_probe`] of the file, which describes a HEIF from the few ranges that
-/// describe it and leaves it unhashed; everything else is read whole, as [`fs_hooks`]' probe reads it.
-pub fn fs_browse_probe() -> FileProbe {
+/// The filesystem header probe for browsing a folder (Local, [`crate::media::MediaCache::header_probe`]):
+/// [`super::heif::header_probe`] of the file, which describes a HEIF from the few ranges that describe
+/// it and leaves it unhashed. `None` for anything else, and for a file the whole read would refuse.
+pub fn fs_header_probe() -> HeaderProbe {
     Arc::new(|path: &str| {
-        let file = crate::read_file::open_for_read(path).map_err(|e| format!("{path}: {e}"))?;
-        let meta = file.metadata().ok();
-        let len = meta.as_ref().filter(|m| m.is_file() && m.len() <= crate::read_file::MAX_MEDIA_BYTES).map(std::fs::Metadata::len);
-        let Some(len) = len.filter(|_| super::heif::is_heif_name(path)) else {
-            // (not a HEIF, or a file the whole read refuses: it reports why)
-            let (_, probe) = fs_hooks();
-            drop(file);
-            return probe(path);
-        };
-        let _permit = crate::memory::work_gate().acquire(usize::try_from(len).unwrap_or(usize::MAX));
-        let mut info = super::heif::browse_probe(path, len, &mut read_at(&file))?;
-        info.file_modified = meta.as_ref().and_then(modified_iso);
-        Ok(info)
+        if !super::heif::is_heif_name(path) {
+            return None;
+        }
+        let file = crate::read_file::open_for_read(path).ok()?;
+        let meta = file.metadata().ok().filter(|m| m.is_file() && m.len() <= crate::read_file::MAX_MEDIA_BYTES)?;
+        let r = super::heif::header_probe(path, meta.len(), &mut read_at(&file))?;
+        Some(r.map(|mut info| {
+            info.file_modified = modified_iso(&meta);
+            info
+        }))
     })
 }
 
@@ -183,7 +180,7 @@ impl crate::Session {
         self.media.file_loader = Some(l);
         self.media.reduced_loader = Some(fs_reduced_loader());
         self.media.file_probe = Some(p);
-        self.media.browse_probe = Some(fs_browse_probe());
+        self.media.header_probe = Some(fs_header_probe());
         self.media.preview_loader = Some(fs_preview_loader());
         self.media.denoise.loader = Some(fs_pair_loader());
         #[cfg(target_os = "macos")]
