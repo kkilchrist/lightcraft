@@ -235,6 +235,13 @@ impl ImportJob {
             return Err(crate::cmd::bad("library.import", e));
         }
         let fresh = opts.on_deleted == OnDeleted::Fresh;
+        // browsing (Local, added where it is) may leave a file unhashed; anything that copies, backs up or joins the
+        // library reads and hashes every file
+        let probe = if opts.local && mode == ImportMode::Add && backup_root.is_none() {
+            s.media.browse_probe.clone().or_else(|| s.media.file_probe.clone())
+        } else {
+            s.media.file_probe.clone()
+        };
         Ok(ImportJob {
             seq: Some(opts.rename_start.max(1)),
             opts,
@@ -246,7 +253,7 @@ impl ImportJob {
             by_path: HashMap::new(),
             local_sizes: HashMap::new(),
             by_hash: HashMap::new(),
-            probe: s.media.file_probe.clone(),
+            probe,
             file_bytes: s.media.file_bytes.clone(),
             cache: std::mem::take(&mut s.import_probes),
             naming: s.xmp.naming,
@@ -357,7 +364,13 @@ impl ImportJob {
                 Some((id, true, hash)) if !local => match verdict {
                     // ✕ before its size was looked at: nothing is decided about it, so it isn't promoted
                     Some(BrowsedFile::Unchecked) => {}
+                    // replaced since it was browsed, or browsed without a content hash (described from its header): read
+                    // and hashed now, so the library looks for its content and keeps its hash
                     Some(BrowsedFile::Changed) => {
+                        changed.insert(f.clone(), id);
+                        todo.push(f);
+                    }
+                    Some(BrowsedFile::Unchanged) | None if hash.is_none() => {
                         changed.insert(f.clone(), id);
                         todo.push(f);
                     }

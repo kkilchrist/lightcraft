@@ -349,9 +349,12 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
     let browsed: Vec<(&str, u64)> =
         files.iter().filter_map(|f| by_path.get(Path::new(f)).filter(|(_, c, _)| c.local).map(|(_, c, _)| (f.as_str(), c.file_size))).collect();
     for ((f, _), checked) in browsed.iter().zip(browsed_files_changed(&browsed, &progress.cancel)) {
+        // a browsed record without a content hash (described from its header) is read like a replaced one: the review
+        // looks its content up in the library as it would the hash the record would otherwise have
+        let hashless = by_path.get(Path::new(f)).is_some_and(|(_, _, h)| h.is_none());
         match checked {
-            BrowsedFile::Unchanged => {}
-            BrowsedFile::Changed => {
+            BrowsedFile::Unchanged if !hashless => {}
+            BrowsedFile::Unchanged | BrowsedFile::Changed => {
                 if let Some((id, ..)) = by_path.remove(Path::new(f)) {
                     replaced.insert(PathBuf::from(f), id);
                 }

@@ -1,0 +1,139 @@
+//! Browsing a folder of HEIF files (Local) describes each from its header and leaves it unhashed; a
+//! browsed photo that joins the library is hashed then, so duplicate detection by content works as it
+//! did for a photo hashed at browse time.
+
+use serde_json::{Value, json};
+
+use crate::Session;
+
+fn temp_dir(tag: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("lc-browse-heif-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// Whether this build decodes HEIF; the tests below say so and stop when it doesn't.
+fn heif_built() -> bool {
+    let built = lightcraft_codecs::Format::Heif.can_decode();
+    if !built {
+        lightcraft_testkit::skip!(Input, "built without the codecs' `heif` feature");
+    }
+    built
+}
+
+/// A camera-like HEIF: a grid photo with Exif (camera, capture time) and XMP stored after its picture
+/// data, and a thumbnail; `shade` makes the pictures (and so the content) differ.
+fn hif(shade: u16) -> Vec<u8> {
+    use craft_heif::testdata::{Prop, Spec, build};
+    use craft_tiff::{ByteOrder, IfdBuilder, TiffWriter, Value as T, tags as t};
+    let mut exif = IfdBuilder::new();
+    exif.set(t::DATE_TIME_ORIGINAL, T::Ascii("2026:11:14 09:30:00".into()));
+    let mut ifd0 = IfdBuilder::new();
+    ifd0.set(t::MAKE, T::Ascii("SONY".into()));
+    ifd0.set(t::MODEL, T::Ascii("ILCE-7M5".into()));
+    ifd0.set_child(t::EXIF_IFD, exif);
+    let exif = TiffWriter::new(ByteOrder::Little, false).write(&[ifd0]).unwrap();
+    let xmp = b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmp:Rating=\"3\"/></rdf:RDF></x:xmpmeta>".to_vec();
+    let picture = move |x: u32, y: u32| [((x * 7 + y * 13 + u32::from(shade)) % 200 + 30) as u16, 110, 150];
+    let thumb = move |x: u32, y: u32| [((x + y + u32::from(shade)) % 200 + 30) as u16, 120, 140];
+    build(&Spec { props: vec![Prop::Irot(1)], exif: Some(exif), xmp: Some(xmp), thumbnail: Some(&thumb), ..Spec::new(768, 512, &picture) })
+}
+
+/// [`crate::files::browse_probe`] over `file` (named `name`), with the bytes it read.
+fn browse_probe_counting(name: &str, file: &[u8]) -> (Result<crate::media::ProbeInfo, String>, u64) {
+    let mut read = 0u64;
+    let r = crate::files::browse_probe(name, file.len() as u64, &mut |offset, buf: &mut [u8]| {
+        read += buf.len() as u64;
+        let at = usize::try_from(offset).unwrap();
+        buf.copy_from_slice(&file[at..at + buf.len()]);
+        Ok(())
+    });
+    (r, read)
+}
+
+fn hash_of(file: &[u8]) -> String {
+    lightcraft_preview::hash_bytes(file).to_string()
+}
+
+/// The browse probe of a HEIF reads under half of it and describes it as the whole-file probe does,
+/// without a content hash; the same bytes under another name are read whole and hashed.
+#[test]
+fn a_browsed_heif_is_described_from_part_of_it() {
+    if !heif_built() {
+        return;
+    }
+    let file = hif(0);
+    let whole = crate::files::probe_bytes("DSC00001.HIF", &file).unwrap();
+    assert!(whole.content_hash.is_some() && !whole.meta.camera.is_empty() && whole.captured.is_some() && whole.xmp.is_some());
+    let (browsed, read) = browse_probe_counting("DSC00001.HIF", &file);
+    let browsed = browsed.unwrap();
+    assert!(read < file.len() as u64 / 2, "read {read} of {} bytes", file.len());
+    assert_eq!(browsed.content_hash, None);
+    assert_eq!(format!("{browsed:?}"), format!("{:?}", crate::media::ProbeInfo { content_hash: None, ..whole.clone() }));
+
+    let (other, read) = browse_probe_counting("DSC00001.bin.jpg", &file);
+    assert_eq!(read, file.len() as u64, "not named as a HEIF: read whole");
+    assert_eq!(other.map(|i| i.content_hash), Ok(whole.content_hash));
+}
+
+/// `library.browse` leaves a HEIF unhashed, and Add to My Photos hashes it as it joins the library.
+#[test]
+fn a_browsed_heif_is_hashed_when_added_to_my_photos() {
+    if !heif_built() {
+        return;
+    }
+    let dir = temp_dir("add");
+    let file = hif(1);
+    std::fs::write(dir.join("DSC00002.HIF"), &file).unwrap();
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.browse", &json!({"path": dir.to_string_lossy()})).unwrap();
+    assert_eq!(r["new"], 1, "{r}");
+    let p = s.catalog.photos().next().unwrap().clone();
+    assert!(p.local && p.content_hash.is_none() && !p.meta.camera.is_empty(), "{p:?}");
+    s.execute("photo.addToLibrary", &json!({"ids": [p.id.0]})).unwrap();
+    let p = s.catalog.photo(p.id).unwrap();
+    assert!(!p.local);
+    assert_eq!(p.content_hash, Some(hash_of(&file)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Importing browsed HEIFs into the library finds the one whose content the library has (it stays a
+/// browsed photo) and gives the other its hash, in the review scan and in the import alike.
+#[test]
+fn importing_browsed_heifs_finds_duplicates_by_content() {
+    if !heif_built() {
+        return;
+    }
+    let (kept, browsed) = (temp_dir("lib"), temp_dir("card"));
+    let (twin, fresh) = (hif(2), hif(3));
+    std::fs::write(kept.join("DSC00003.HIF"), &twin).unwrap();
+    std::fs::write(browsed.join("DSC00003.HIF"), &twin).unwrap();
+    std::fs::write(browsed.join("DSC00004.HIF"), &fresh).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [kept.to_string_lossy()]})).unwrap();
+    s.execute("library.browse", &json!({"path": browsed.to_string_lossy()})).unwrap();
+    let in_card = |s: &Session| -> Vec<lightcraft_catalog::Photo> {
+        s.catalog
+            .photos()
+            .filter(|p| p.local || matches!(&p.source, lightcraft_catalog::Source::File { path } if path.contains("card")))
+            .map(|p| (**p).clone())
+            .collect()
+    };
+    assert!(in_card(&s).iter().all(|p| p.local && p.content_hash.is_none()));
+
+    let paths = [browsed.to_string_lossy().to_string()];
+    let review = crate::import::scan(&mut s, &paths);
+    let duplicate = |name: &str| review.iter().find(|c| c.name == name).and_then(|c| c.duplicate.clone());
+    assert_eq!(duplicate("DSC00003.HIF").as_deref(), Some("content"), "{review:?}");
+    assert_eq!(duplicate("DSC00004.HIF"), None, "{review:?}");
+
+    let r: Value = s.execute("library.import", &json!({"paths": paths})).unwrap();
+    assert_eq!(r["imported"].as_array().map(Vec::len), Some(1), "{r}");
+    let photos = in_card(&s);
+    let at = |name: &str| photos.iter().find(|p| matches!(&p.source, lightcraft_catalog::Source::File { path } if path.ends_with(name))).unwrap();
+    assert!(at("DSC00003.HIF").local, "the library has its content: it stays browsed");
+    assert!(!at("DSC00004.HIF").local);
+    assert_eq!(at("DSC00004.HIF").content_hash, Some(hash_of(&fresh)));
+    let _ = (std::fs::remove_dir_all(&kept), std::fs::remove_dir_all(&browsed));
+}

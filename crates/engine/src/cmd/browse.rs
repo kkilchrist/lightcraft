@@ -236,9 +236,31 @@ fn add_to_library(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({"added": 0}));
     }
     let n = ids.len();
-    let ops = ids.into_iter().map(|id| Op::SetLocal { id, local: false }).collect();
+    let mut ops: Vec<Op> = ids.iter().filter_map(|&id| content_hash_op(s, id)).collect();
+    ops.extend(ids.into_iter().map(|id| Op::SetLocal { id, local: false }));
     s.commit("Add to My Photos", Op::Batch { ops })?;
     Ok(json!({"added": n}))
+}
+
+/// The content hash a browsed photo described from its header lacks (`files::fs_browse_probe`), worked out from its
+/// file as it joins the library: duplicate detection, copies and backups go by it. `None` when the photo has one, or its
+/// file can't be read (it joins without, as a photo whose file is offline would).
+fn content_hash_op(s: &Session, id: PhotoId) -> Option<Op> {
+    let p = s.catalog.photo(id).filter(|p| p.content_hash.is_none())?;
+    let Source::File { path } = &p.source else { return None };
+    let Some(hash) = crate::cmd::missing::file_hash(path) else {
+        log::warn!("Add to My Photos: {path} could not be read to work out its content hash");
+        return None;
+    };
+    Some(Op::SetContent {
+        id,
+        width: p.width,
+        height: p.height,
+        file_size: p.file_size,
+        content_hash: Some(hash),
+        preview_only: p.preview_only.clone(),
+        preview_checked: p.preview_checked.clone(),
+    })
 }
 
 pub fn specs() -> Vec<CommandSpec> {
