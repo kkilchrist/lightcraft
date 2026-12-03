@@ -108,6 +108,9 @@ pub fn fs_header_probe() -> HeaderProbe {
         }
         let file = crate::read_file::open_for_read(path).ok()?;
         let meta = file.metadata().ok().filter(|m| m.is_file() && m.len() <= crate::read_file::MAX_MEDIA_BYTES)?;
+        // waits at the memory gate for the file's length, as `fs_hooks`' probe does: the ranged read and the probe each
+        // hold a buffer of the file's length (untouched pages are never written, but they are counted the same)
+        let _permit = crate::memory::work_gate().acquire(usize::try_from(meta.len()).unwrap_or(usize::MAX));
         let r = super::heif::header_probe(path, meta.len(), &mut read_at(&file))?;
         Some(r.map(|mut info| {
             info.file_modified = modified_iso(&meta);
