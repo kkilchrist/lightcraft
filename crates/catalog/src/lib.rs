@@ -29,6 +29,7 @@ mod log_writer;
 pub mod model;
 pub mod opened_folder;
 pub mod query;
+pub mod raw_jpeg;
 pub mod rules;
 pub mod safe_file;
 pub mod shared;
@@ -1746,6 +1747,8 @@ mod tests_log_thread;
 mod tests_looping_albums;
 #[cfg(test)]
 mod tests_opened_folder;
+#[cfg(test)]
+mod tests_raw_jpeg;
 #[cfg(test)]
 mod tests_repair;
 #[cfg(test)]

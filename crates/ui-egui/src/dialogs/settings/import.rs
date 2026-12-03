@@ -179,6 +179,18 @@ pub(super) fn import_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
             let _ = app.run("library.xmpPreferences", json!({"naming": naming}));
         }
     });
+    heading(ui, t, "Raw + JPEG");
+    let mut pair = d.pair_raw_jpeg;
+    if check(ui, "settings.importPairRawJpeg", &mut pair, "Stack JPEG files with the raw file of the same name") {
+        let _ = app.run("library.preferences", json!({"import": {"pairRawJpeg": pair}}));
+    }
+    hint(
+        ui,
+        t,
+        crate::i18n::tr(
+            "On import, a JPEG or HEIF with the same name as a raw in the same folder goes into a collapsed stack with the raw. The raw is on top, or the JPEG/HEIF when the raw shows only its embedded preview. Ratings, flags and deletes still apply to each file on its own. Photo › Stack › Stack RAW+JPEG Pairs does the same for photos already in the library.",
+        ),
+    );
     if !cfg!(target_arch = "wasm32") {
         heading(ui, t, "Dropped Files");
         check(ui, "settings.importDropped", &mut app.ui.settings.import_dropped_directly, "Import dropped files without review");
