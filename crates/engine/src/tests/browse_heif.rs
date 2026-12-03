@@ -40,10 +40,10 @@ fn hif(shade: u16) -> Vec<u8> {
     build(&Spec { props: vec![Prop::Irot(1)], exif: Some(exif), xmp: Some(xmp), thumbnail: Some(&thumb), ..Spec::new(768, 512, &picture) })
 }
 
-/// [`crate::files::browse_probe`] over `file` (named `name`), with the bytes it read.
-fn browse_probe_counting(name: &str, file: &[u8]) -> (Result<crate::media::ProbeInfo, String>, u64) {
+/// [`crate::files::header_probe`] over `file` (named `name`), with the bytes it read.
+fn header_probe_counting(name: &str, file: &[u8]) -> (Option<Result<crate::media::ProbeInfo, String>>, u64) {
     let mut read = 0u64;
-    let r = crate::files::browse_probe(name, file.len() as u64, &mut |offset, buf: &mut [u8]| {
+    let r = crate::files::header_probe(name, file.len() as u64, &mut |offset, buf: &mut [u8]| {
         read += buf.len() as u64;
         let at = usize::try_from(offset).unwrap();
         buf.copy_from_slice(&file[at..at + buf.len()]);
@@ -56,8 +56,8 @@ fn hash_of(file: &[u8]) -> String {
     lightcraft_preview::hash_bytes(file).to_string()
 }
 
-/// The browse probe of a HEIF reads under half of it and describes it as the whole-file probe does,
-/// without a content hash; the same bytes under another name are read whole and hashed.
+/// The browse header probe of a HEIF reads under half of it and describes it as the whole-file probe
+/// does, without a content hash; the same bytes under another name are left to the whole-file probe.
 #[test]
 fn a_browsed_heif_is_described_from_part_of_it() {
     if !heif_built() {
@@ -66,15 +66,13 @@ fn a_browsed_heif_is_described_from_part_of_it() {
     let file = hif(0);
     let whole = crate::files::probe_bytes("DSC00001.HIF", &file).unwrap();
     assert!(whole.content_hash.is_some() && !whole.meta.camera.is_empty() && whole.captured.is_some() && whole.xmp.is_some());
-    let (browsed, read) = browse_probe_counting("DSC00001.HIF", &file);
-    let browsed = browsed.unwrap();
+    let (browsed, read) = header_probe_counting("DSC00001.HIF", &file);
+    let browsed = browsed.expect("described from its header").unwrap();
     assert!(read < file.len() as u64 / 2, "read {read} of {} bytes", file.len());
     assert_eq!(browsed.content_hash, None);
-    assert_eq!(format!("{browsed:?}"), format!("{:?}", crate::media::ProbeInfo { content_hash: None, ..whole.clone() }));
-
-    let (other, read) = browse_probe_counting("DSC00001.bin.jpg", &file);
-    assert_eq!(read, file.len() as u64, "not named as a HEIF: read whole");
-    assert_eq!(other.map(|i| i.content_hash), Ok(whole.content_hash));
+    assert_eq!(format!("{browsed:?}"), format!("{:?}", crate::media::ProbeInfo { content_hash: None, ..whole }));
+    let (other, read) = header_probe_counting("DSC00001.bin.jpg", &file);
+    assert!(other.is_none() && read == 0, "not named as a HEIF: left to the whole-file probe");
 }
 
 /// `library.browse` leaves a HEIF unhashed, and Add to My Photos hashes it as it joins the library.

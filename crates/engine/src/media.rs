@@ -43,7 +43,7 @@ pub use render::{RenderJob, RenderResult, ScreenFrame, develop, develop_reportin
 use settings_hash::SETTINGS_HASH_ENTRIES;
 use settings_hash::SettingsHashes;
 pub use source::{
-    DISK_CACHE_BYTES, DISK_CACHE_PER_PHOTO, DecodedSource, DenoiseSpec, FACE_EDGE_STEP, FileLoader, FileProbe, MakeProduct, PairLoader,
+    DISK_CACHE_BYTES, DISK_CACHE_PER_PHOTO, DecodedSource, DenoiseSpec, FACE_EDGE_STEP, FileLoader, FileProbe, HeaderProbe, MakeProduct, PairLoader,
     PreviewLoader, ProbeInfo, RENDER_CACHE_VERSION, RawDecode, ReducedLoader, SourceLevel, SourceRef, THUMB_SIZES, Twin, default_disk_cache_bytes,
     face_edge, thumb_bucket,
 };
@@ -70,9 +70,10 @@ pub struct MediaCache {
     /// What grid thumbnails load files with (see [`ReducedLoader`]); `None`: [`Self::file_loader`].
     pub reduced_loader: Option<ReducedLoader>,
     pub file_probe: Option<FileProbe>,
-    /// [`Self::file_probe`] for browsing a folder (Local imports): may describe a file from part of
-    /// it and leave its `content_hash` unset (`files::fs_browse_probe`); `None` = `file_probe`.
-    pub browse_probe: Option<FileProbe>,
+    /// Tried before [`Self::file_probe`] when browsing a folder (Local imports): describes a file it
+    /// can from part of it, leaving its `content_hash` unset (`files::fs_header_probe`); every other
+    /// file goes to `file_probe`.
+    pub header_probe: Option<HeaderProbe>,
     pub preview_loader: Option<PreviewLoader>,
     /// Reads a photo file's bytes (Photo Merge); `None` = the local file system.
     pub file_bytes: Option<crate::merge::ByteReader>,

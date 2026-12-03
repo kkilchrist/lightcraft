@@ -12,36 +12,29 @@
 
 use super::load::{decoded_image, load_vec_reduced};
 use super::preview::fit_box;
-use super::probe::{probe_bytes, probe_bytes_hashed};
+use super::probe::probe_bytes_hashed;
 use super::{ProbeInfo, Rgb32f, SourceInfo};
 use crate::media::RawDecode;
 
 /// Whether `name` is named like a HEIF file. Only such files are tried in ranges; a HEIF under
 /// another name is read whole, as everything else is.
-pub(super) fn is_heif_name(name: &str) -> bool {
+pub(crate) fn is_heif_name(name: &str) -> bool {
     let ext = std::path::Path::new(name).extension().map(|e| e.to_string_lossy().to_ascii_lowercase());
     matches!(ext.as_deref(), Some("heic" | "heif" | "hif"))
 }
 
-/// [`probe_bytes`] for browsing, of a file of `len` bytes read through `read_at(offset, buf)`. A
-/// HEIF that [`lightcraft_codecs::read_heif_header`] can describe from ranges is described from
-/// what they hold, exactly as [`probe_bytes`] describes the whole file, but with no content hash.
-/// Anything else is read whole and hashed, as [`probe_bytes`] does.
-pub(crate) fn browse_probe(name: &str, len: u64, read_at: lightcraft_codecs::ReadAt<'_>) -> Result<ProbeInfo, String> {
-    if is_heif_name(name)
-        && let Some(info) = described_from_header(name, len, read_at)
-    {
-        return info;
-    }
-    let mut bytes = vec![0u8; usize::try_from(len).map_err(|_| format!("{name}: file too large"))?];
-    read_at(0, &mut bytes).map_err(|e| format!("{name}: {e}"))?;
-    probe_bytes(name, &bytes)
+/// The browse probe's answer for a file of `len` bytes read through `read_at(offset, buf)`, when it
+/// can give one from part of the file: a HEIF that [`lightcraft_codecs::read_heif_header`] can
+/// describe from ranges is described from what they hold, exactly as [`probe_bytes`] describes the
+/// whole file, but with no content hash. `None` for anything else: the session's own probe reads it.
+pub(crate) fn header_probe(name: &str, len: u64, read_at: lightcraft_codecs::ReadAt<'_>) -> Option<Result<ProbeInfo, String>> {
+    if is_heif_name(name) { described_from_header(name, len, read_at) } else { None }
 }
 
 /// The probe of a HEIF from the ranges its header read takes: a buffer of the file's length that
 /// holds what those reads returned, zeros elsewhere, is what [`probe_bytes_hashed`] looks at (the
-/// codec guarantees it gives the whole file's answer). `None` when the file has to be read whole,
-/// a read failing included (the whole read then reports it).
+/// codec guarantees it gives the whole file's answer, that of [`super::probe_bytes`]). `None` when
+/// the file has to be read whole, a read failing included (the whole read then reports it).
 fn described_from_header(name: &str, len: u64, read_at: lightcraft_codecs::ReadAt<'_>) -> Option<Result<ProbeInfo, String>> {
     let mut kept = vec![0u8; usize::try_from(len).ok()?];
     let read = {
