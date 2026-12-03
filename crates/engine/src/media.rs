@@ -70,6 +70,9 @@ pub struct MediaCache {
     /// What grid thumbnails load files with (see [`ReducedLoader`]); `None`: [`Self::file_loader`].
     pub reduced_loader: Option<ReducedLoader>,
     pub file_probe: Option<FileProbe>,
+    /// [`Self::file_probe`] for browsing a folder (Local imports): may describe a file from part of
+    /// it and leave its `content_hash` unset (`files::fs_browse_probe`); `None` = `file_probe`.
+    pub browse_probe: Option<FileProbe>,
     pub preview_loader: Option<PreviewLoader>,
     /// Reads a photo file's bytes (Photo Merge); `None` = the local file system.
     pub file_bytes: Option<crate::merge::ByteReader>,

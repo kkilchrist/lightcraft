@@ -97,6 +97,44 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     finish(F, raw, meta, (info.width, info.height), opts)
 }
 
+/// What a read of part of a HEIF file came to ([`crate::read_heif_header`]), and what it cost.
+#[derive(Debug)]
+pub struct Ranged<T> {
+    /// The result, or why the file has to be read whole instead (this is no error: the whole-file
+    /// path then gives the answer, or the error, it always gave).
+    pub result: std::result::Result<T, &'static str>,
+    /// Bytes read from the file.
+    pub bytes_read: u64,
+    /// Calls of the reader.
+    pub reads: u32,
+}
+
+impl<T> Ranged<T> {
+    pub(crate) fn whole(why: &'static str) -> Self {
+        Ranged { result: Err(why), bytes_read: 0, reads: 0 }
+    }
+}
+
+/// Fills its buffer with the file's bytes at the offset given.
+pub type ReadAt<'a> = &'a mut dyn FnMut(u64, &mut [u8]) -> std::io::Result<()>;
+
+#[cfg(not(feature = "heif"))]
+pub(crate) fn read_header_ranges(_len: u64, _read_at: ReadAt<'_>) -> std::io::Result<Ranged<()>> {
+    Ok(Ranged::whole(NOT_IN_BUILD))
+}
+
+/// `craft_heif::read_probe`: `Ok(())` when the reads made through `read_at` are all that
+/// [`header`] and the metadata reader look at.
+#[cfg(feature = "heif")]
+pub(crate) fn read_header_ranges(len: u64, read_at: ReadAt<'_>) -> std::io::Result<Ranged<()>> {
+    let r = craft_heif::read_probe(len, read_at)?;
+    let result = match r.probe {
+        craft_heif::Probed::Read { .. } => Ok(()),
+        craft_heif::Probed::WholeFile(why) => Err(why),
+    };
+    Ok(Ranged { result, bytes_read: r.bytes_read, reads: r.reads })
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{Format, sniff};

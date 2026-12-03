@@ -45,6 +45,7 @@ pub use encode::{
     ChromaSubsampling, EncodeImage, EncodeMeta, HDR_REFERENCE_WHITE_NITS, HLG_REFERENCE_PEAK_NITS, HdrTransfer, Samples, TiffCompression,
     encode_avif, encode_avif_hdr, encode_avif_pq, encode_jpeg, encode_png, encode_png_pq, encode_psd, encode_tiff, encode_webp_lossless, hlg_signal,
 };
+pub use heif::{Ranged, ReadAt};
 pub use jxl_encode::{JxlColour, JxlEffort, JxlOptions, encode_jxl};
 pub use sniff::{Format, sniff};
 pub use space::{NamedSpace, SourceSpace, SpaceOrigin, Trc};
@@ -167,6 +168,17 @@ pub(crate) fn mat_apply(m: &[[f32; 3]; 3], p: [f32; 3]) -> [f32; 3] {
 pub fn decode(bytes: &[u8], opts: DecodeOptions) -> Result<Decoded> {
     let format = sniff(bytes).ok_or(Error::UnknownFormat)?;
     std::panic::catch_unwind(|| decode_unguarded(bytes, format, &opts)).unwrap_or_else(|_| Err(Error::Malformed(format, "decoder panicked".into())))
+}
+
+/// Read a HEIF file of `len` bytes only where describing it looks (`ftyp`, `meta`, the grid
+/// descriptors and the Exif and XMP items, never a coded picture), through `read_at(offset, buf)`.
+/// `result: Ok(())` means a buffer of the file's length holding the bytes those reads returned (the
+/// rest anything) gives the whole file's [`read_header`] and HEIF metadata
+/// ([`Ranged::result`]'s `Err` says why the file has to be read whole: not HEIF, a header too large
+/// or scattered, or no HEIF decoder in this build). A reader error is returned as is.
+pub fn read_heif_header(len: u64, read_at: ReadAt<'_>) -> std::io::Result<Ranged<()>> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| heif::read_header_ranges(len, read_at)))
+        .unwrap_or_else(|_| Ok(Ranged::whole("the header reader panicked")))
 }
 
 /// A JPEG for display, fast: fitted within `max_w × max_h` (never enlarged) as 8-bit sRGB with its
