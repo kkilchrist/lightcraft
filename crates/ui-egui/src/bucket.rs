@@ -333,6 +333,8 @@ pub(crate) enum Upload {
     Failed(String),
     /// Stopped from its activity row.
     Cancelled,
+    /// Another LightCraft process on this computer (the app, the CLI, an agent) is uploading it.
+    Elsewhere,
 }
 
 impl Upload {
@@ -362,6 +364,7 @@ fn upload_from(state: lightcraft_engine::bucket::JobState) -> Upload {
         J::Waiting { reason } => Upload::Waiting(reason),
         J::Failed { error } => Upload::Failed(error),
         J::Cancelled => Upload::Cancelled,
+        J::Elsewhere => Upload::Elsewhere,
     }
 }
 
@@ -386,7 +389,7 @@ pub(crate) fn pending_originals(app: &LightcraftApp) -> Vec<PendingOriginal> {
         let Some(q) = app.session.bucket_uploads.as_ref() else { return Vec::new() };
         q.list()
             .into_iter()
-            .map(|(path, info, state)| PendingOriginal { path, name: info.name, size: info.size, state: upload_from(state) })
+            .map(|(path, info, state)| PendingOriginal { path, name: info.record.name, size: info.record.size, state: upload_from(state) })
             .collect()
     }
     #[cfg(target_arch = "wasm32")]
@@ -426,6 +429,7 @@ pub(crate) fn upload_text(u: &Upload) -> String {
         Upload::Waiting(why) => tr_format!("Waiting: {reason}", reason = upload_reason(why)),
         Upload::Failed(e) => tr_format!("Upload failed: {reason}", reason = upload_reason(e)),
         Upload::Cancelled => tr("Upload cancelled").to_string(),
+        Upload::Elsewhere => tr("Uploading in another LightCraft process").to_string(),
     }
 }
 
