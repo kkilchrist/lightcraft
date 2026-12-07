@@ -116,6 +116,7 @@ pub(crate) fn relink_op(id: PhotoId, path: &str) -> Op {
 fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.relink";
     let id = super::photo_id(p, C)?.or(s.active()).ok_or_else(|| bad(C, "no photo (give `id`)"))?;
+    crate::bucket::refuse_bucket_photos(s, &[id], "Locating the original on disk").map_err(|e| bad(C, e))?;
     let path = str_param(p, "path").ok_or_else(|| bad(C, "missing `path`"))?;
     let abs = std::path::absolute(path).map_err(|e| bad(C, e.to_string()))?;
     if !abs.is_file() {

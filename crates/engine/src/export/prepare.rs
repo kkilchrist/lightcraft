@@ -194,7 +194,8 @@ fn prepare_guarded(
 /// photo, and on the web, where an original lives in the browser's storage, not in a folder.
 fn original_folder(source: &lightcraft_catalog::Source) -> Option<String> {
     let lightcraft_catalog::Source::File { path } = source else { return None };
-    if cfg!(target_arch = "wasm32") {
+    // (an original in a bucket has no folder on disk to export into)
+    if cfg!(target_arch = "wasm32") || crate::bucket::is_bucket_path(path) {
         return None;
     }
     let dir = std::path::Path::new(path).parent()?.to_string_lossy().to_string();

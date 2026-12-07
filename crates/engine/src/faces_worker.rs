@@ -199,7 +199,8 @@ pub(crate) fn process(p: Prepared, embedder: &Embedder) -> Done {
         let from_preview = preview.and_then(|(path, load)| load(&path, EDGE)).filter(|img| img.width.max(img.height) >= MIN_PREVIEW_EDGE);
         let image = match from_preview {
             Some(img) => img,
-            None => match job.run().rendered {
+            // (the face scan is automatic: an original in a bucket is never downloaded for it)
+            None => match crate::bucket::without_downloads(|| job.run()).rendered {
                 Ok(rendered) => rendered.image,
                 Err(_) => return (fallback(todo), None),
             },

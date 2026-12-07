@@ -11,6 +11,8 @@ fn rename_args(s: &crate::Session, p: &Value, c: &str) -> Result<(Vec<lightcraft
     let template = str_param(p, "template").ok_or_else(|| bad(c, "missing `template`"))?.to_string();
     let start = p.get("start").and_then(Value::as_u64).unwrap_or(1);
     let ids = s.targets(p)?;
+    // (a key in a bucket is not a file name LightCraft can change)
+    crate::bucket::refuse_bucket_photos(s, &ids, "Renaming the file").map_err(|e| bad(c, e))?;
     // every number of the sequence `start..start + n` must fit
     let last = start.checked_add((ids.len() as u64).saturating_sub(1));
     let start = last.and_then(|l| usize::try_from(l).ok()).and_then(|_| usize::try_from(start).ok());

@@ -530,7 +530,10 @@ impl Session {
         let (key, mut d) = self.segment_key(id).ok_or("no such photo")?;
         let p = self.catalog.photo(id).ok_or("no such photo")?.clone();
         let missing = match &p.source {
-            lightcraft_catalog::Source::File { path } if !std::path::Path::new(path).exists() => Some(path.clone()),
+            // (an original in a bucket is never "missing": its render's own error says why it failed)
+            lightcraft_catalog::Source::File { path } if !crate::bucket::is_bucket_path(path) && !std::path::Path::new(path).exists() => {
+                Some(path.clone())
+            }
             _ => None,
         };
         let render = match region {

@@ -23,6 +23,8 @@ use std::path::Path;
 /// `label` names the thing in the error (a file name, a photo's name); an empty `label` uses
 /// the path's own file name.
 pub fn openable(path: &str, label: &str) -> Result<String, String> {
+    // an original in a bucket is no file another application (or the file manager) could be handed
+    crate::bucket::refuse_bucket_place(path, "Opening the original in another application or showing it in the file manager")?;
     let p = Path::new(path);
     let name = match label.trim() {
         "" => p.file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned()),

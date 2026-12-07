@@ -67,6 +67,8 @@ pub(super) fn show_in_finder(app: &mut LightcraftApp) -> Result<Value, String> {
         Some(lightcraft_engine::catalog::Source::File { path }) => path,
         _ => return Err("this photo has no file (demo scene)".into()),
     };
+    // an original in a bucket has no place in the file manager
+    lightcraft_engine::bucket::refuse_bucket_place(&path, "Showing the original in the file manager")?;
     let reveal = app.services.reveal.as_mut().ok_or("not available here")?;
     reveal(&path)?;
     Ok(json!({"path": path}))

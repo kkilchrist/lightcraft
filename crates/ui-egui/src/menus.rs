@@ -58,11 +58,9 @@ pub fn ui_enabled(app: &LightcraftApp, id: &str) -> bool {
         }
         "app.showInFinder" => {
             app.services.reveal.is_some()
-                && app
-                    .session
-                    .active()
-                    .and_then(|id| app.session.catalog.photo(id))
-                    .is_some_and(|p| matches!(p.source, lightcraft_engine::catalog::Source::File { .. }))
+                && app.session.active().and_then(|id| app.session.catalog.photo(id)).is_some_and(
+                    |p| matches!(&p.source, lightcraft_engine::catalog::Source::File { path } if !lightcraft_engine::bucket::is_bucket_path(path)),
+                )
         }
         "app.showInFolders" => show_in_folders_enabled(app, None),
         "app.openSamModelFolder" => app.session.segmenter.dir.is_some() && app.services.open_with.is_some(),

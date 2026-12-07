@@ -13,6 +13,10 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     let mut backups = Vec::new();
     let mut failed = Vec::new();
     let ids = s.targets(p)?;
+    // (a photo in a bucket has no sidecar: each is reported failed with the reason; only such photos: refused)
+    if !ids.is_empty() && ids.iter().all(|id| s.catalog.photo(*id).is_some_and(|ph| crate::bucket::photo_in_bucket(ph))) {
+        return Err(bad("photo.saveMetadataToFile", crate::bucket::refusal("Saving metadata to an XMP sidecar")));
+    }
     let owners = crate::sidecar::StemOwners::among(&s.catalog, &ids);
     for id in ids {
         match s.save_sidecar_with(id, &owners) {
@@ -37,7 +41,16 @@ fn read(s: &mut Session, p: &Value) -> Result<Value> {
     let mut read = Vec::new();
     let mut failed = Vec::new();
     let mut warnings = Vec::new();
-    for id in s.targets(p)? {
+    let ids = s.targets(p)?;
+    let in_bucket = |s: &Session, id: lightcraft_catalog::PhotoId| s.catalog.photo(id).is_some_and(|ph| crate::bucket::photo_in_bucket(ph));
+    if !ids.is_empty() && ids.iter().all(|id| in_bucket(s, *id)) {
+        return Err(bad("photo.readMetadataFromFile", crate::bucket::refusal("Reading metadata from an XMP sidecar")));
+    }
+    for id in ids {
+        if in_bucket(s, id) {
+            failed.push(json!({"id": id.0, "error": crate::bucket::refusal("Reading metadata from an XMP sidecar")}));
+            continue;
+        }
         match s.read_sidecar_op_with_warnings(id) {
             Ok(Some((op, from, mut photo_warnings))) => {
                 ops.push(op);

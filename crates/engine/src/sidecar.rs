@@ -954,10 +954,12 @@ fn stem_key_into(key: &mut String, original: &str) {
     }
 }
 
+/// The original a sidecar goes beside: `None` for a demo photo, and for one whose original is in a bucket (no XMP
+/// sidecar is written or read for it: its settings live in the library; automatic writing passes it by quietly).
 fn file_path(p: &Photo) -> Option<&str> {
     match &p.source {
-        Source::File { path } => Some(path),
-        Source::Demo { .. } => None,
+        Source::File { path } if !crate::bucket::is_bucket_path(path) => Some(path),
+        Source::File { .. } | Source::Demo { .. } => None,
     }
 }
 
@@ -1283,6 +1285,9 @@ impl Session {
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         if p.copy_of.is_some() {
             return Err(EngineError::Other(format!("{} is a virtual copy: its settings live only in the library", p.file_name)));
+        }
+        if crate::bucket::photo_in_bucket(p) {
+            return Err(EngineError::Other(crate::bucket::refusal("Saving metadata to an XMP sidecar")));
         }
         let orig = file_path(p).ok_or_else(|| EngineError::Other(format!("{} is not a file on disk", p.file_name)))?;
         // A relative path would be taken from the working directory.

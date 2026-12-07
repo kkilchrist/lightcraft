@@ -188,6 +188,11 @@ fn candidates(s: &Session, ids: Option<&[PhotoId]>) -> Vec<(PhotoId, String)> {
             return None;
         }
         let Source::File { path } = &ph.source else { return None };
+        // an original in a bucket is not read by this scan (it starts on its own when a library opens, and would ask
+        // the bucket about every photo): its focus point is what the import's probe read
+        if crate::bucket::is_bucket_path(path) {
+            return None;
+        }
         let ext = std::path::Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
         EXTENSIONS.contains(&ext.as_str()).then(|| (ph.id, path.clone()))
     };

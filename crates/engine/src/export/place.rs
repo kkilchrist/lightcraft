@@ -183,7 +183,7 @@ impl<'a> Placer<'a> {
             DestinationMode::SameAsOriginal => {
                 let Some(d) = source_dir else {
                     return Err(format!(
-                        "{name}: the photo has no folder on disk (a demo photo or one in the browser's storage), so it can't be exported to the same folder as its original; choose a specific folder"
+                        "{name}: the photo has no folder on disk (a demo photo, one in the browser's storage or one in a bucket), so it can't be exported to the same folder as its original; choose a specific folder"
                     ));
                 };
                 if !(self.exists)(d) {

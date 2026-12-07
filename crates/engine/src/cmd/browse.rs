@@ -279,6 +279,7 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| {
                 let from = str_param(p, "path").ok_or_else(|| bad("folder.rename", "missing path"))?.trim_end_matches(['/', '\\']).to_string();
                 refuse_protected_place("folder.rename", &from)?;
+                crate::bucket::refuse_bucket_place(&from, "Renaming or moving a folder").map_err(|e| bad("folder.rename", e))?;
                 let from = rewrite_case_only_library_path(s, &from);
                 let name = str_param(p, "name")
                     .map(str::trim)
@@ -299,6 +300,7 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| {
                 let from = str_param(p, "path").ok_or_else(|| bad("folder.move", "missing path"))?.trim_end_matches(['/', '\\']).to_string();
                 refuse_protected_place("folder.move", &from)?;
+                crate::bucket::refuse_bucket_place(&from, "Renaming or moving a folder").map_err(|e| bad("folder.move", e))?;
                 let from = rewrite_case_only_library_path(s, &from);
                 let into = str_param(p, "into").ok_or_else(|| bad("folder.move", "missing into"))?;
                 let into = spelling_in_open_library(s, into, false).map_err(|e| bad("folder.move", e))?;
@@ -444,6 +446,7 @@ fn create_folder(s: &mut Session, p: &Value) -> Result<Value> {
 fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.moveToFolder";
     let folder = folder_param(p, "folder").ok_or_else(|| bad(C, "missing folder"))?;
+    crate::bucket::refuse_bucket_place(folder, "Moving files into a bucket").map_err(|e| bad(C, e))?;
     let dir = Path::new(folder);
     if !dir.is_dir() {
         return Err(bad(C, format!("{folder} is not a folder (create it first with folder.create)")));
@@ -452,6 +455,7 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.is_empty() {
         return Err(bad(C, "no photos to move: select some or give ids"));
     }
+    crate::bucket::refuse_bucket_photos(s, &ids, "Moving the file to another folder").map_err(|e| bad(C, e))?;
     let mut plans: Vec<crate::rename::RenamePlan> = Vec::new();
     let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut moving: std::collections::HashSet<&str> = std::collections::HashSet::new();

@@ -502,7 +502,9 @@ impl Session {
             )));
         } else {
             // A new file under a free name (never replacing one), complete and synced before it appears.
-            let path = lightcraft_catalog::safe_file::write_new_unique(&mut output_names(first, job.kind.suffix()), &out.dng)
+            // (sources in a bucket: the result goes into the library's Originals folder; nothing is written to a bucket)
+            let beside = crate::bucket::output_beside(self, first).map_err(EngineError::Other)?;
+            let path = lightcraft_catalog::safe_file::write_new_unique(&mut output_names(&beside, job.kind.suffix()), &out.dng)
                 .map_err(|e| EngineError::Other(format!("could not write the merged DNG next to {first}: {e}")))?
                 .to_string_lossy()
                 .to_string();

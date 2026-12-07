@@ -26,11 +26,19 @@ fn dng_names(path: &str) -> impl Iterator<Item = std::path::PathBuf> {
 /// written to a temp file, synced, read back identical and only then given its name — never
 /// replacing an existing file. On any failure no DNG is left behind and the raw stays in use.
 pub(crate) fn write_dng_for(s: &Session, path: &str, packet: String) -> std::result::Result<String, String> {
-    write_dng_with(s.media.file_bytes.as_ref(), path, packet)
+    // an original in a bucket: the DNG is written into the library's Originals folder (nothing is written to a bucket)
+    let beside = crate::bucket::output_beside(s, path)?;
+    write_dng_beside(s.media.file_bytes.as_ref(), path, &beside, packet)
 }
 
 /// [`write_dng_for`] without the session (imports convert on a worker thread).
 pub(crate) fn write_dng_with(file_bytes: Option<&crate::merge::ByteReader>, path: &str, packet: String) -> std::result::Result<String, String> {
+    write_dng_beside(file_bytes, path, path, packet)
+}
+
+/// [`write_dng_with`], the DNG named after and written beside `beside` (the original itself, or where a file made from
+/// an original in a bucket goes).
+fn write_dng_beside(file_bytes: Option<&crate::merge::ByteReader>, path: &str, beside: &str, packet: String) -> std::result::Result<String, String> {
     let bytes = match file_bytes {
         Some(r) => r(path)?,
         None => std::fs::read(path).map_err(|e| format!("{path}: {e}"))?,
@@ -52,7 +60,7 @@ pub(crate) fn write_dng_with(file_bytes: Option<&crate::merge::ByteReader>, path
         return Err(format!("{path}: the DNG written for it doesn't hold the same raw data; the raw is kept"));
     }
     drop((raw, back));
-    let out = lightcraft_catalog::safe_file::write_new_unique(&mut dng_names(path), &dng)
+    let out = lightcraft_catalog::safe_file::write_new_unique(&mut dng_names(beside), &dng)
         .map_err(|e| format!("{path}: could not write its DNG ({e}); the raw is kept"))?;
     Ok(out.to_string_lossy().to_string())
 }
@@ -176,7 +184,11 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
     const C: &str = "photo.editExternal";
     let ph = s.catalog.photo(id).cloned().ok_or_else(|| bad(C, format!("no photo {}", id.0)))?;
     let dir = match &ph.source {
-        Source::File { path } => Path::new(path).parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default(),
+        // (an original in a bucket: the copy goes into the library's Originals folder, see `bucket::output_beside`)
+        Source::File { path } => {
+            let beside = crate::bucket::output_beside(s, path).map_err(|e| bad(C, e))?;
+            Path::new(&beside).parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default()
+        }
         Source::Demo { .. } => match super::str_param(p, "dir") {
             Some(d) => d.to_string(),
             None => return Err(bad(C, "a generated demo photo has no folder: give `dir`")),
@@ -422,6 +434,8 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     for id in s.targets(p)? {
         let Some(ph) = s.catalog.photo(id).map(|p| (**p).clone()) else { continue };
         let Source::File { path } = &ph.source else { return Err(bad(C, "a generated demo photo has no file to duplicate")) };
+        // (copying it would be a write to the bucket)
+        crate::bucket::refuse_bucket_place(path, "Duplicating the file").map_err(|e| bad(C, e))?;
         let src = Path::new(path);
         let stem = src.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "photo".into());
         let ext = src.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();

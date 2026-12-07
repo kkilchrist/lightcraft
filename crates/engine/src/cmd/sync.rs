@@ -7,7 +7,10 @@ use crate::sync::{SyncChoice, scan, synchronize};
 use crate::{Result, Session};
 
 fn path(p: &Value, c: &str) -> Result<String> {
-    str_param(p, "path").filter(|d| !d.trim().is_empty()).map(str::to_string).ok_or_else(|| bad(c, "missing `path`"))
+    let path = str_param(p, "path").filter(|d| !d.trim().is_empty()).map(str::to_string).ok_or_else(|| bad(c, "missing `path`"))?;
+    // a bucket's objects are listed by bucket.list, not scanned as a folder on disk
+    crate::bucket::refuse_bucket_place(&path, "Synchronizing a folder with the disk").map_err(|e| bad(c, e))?;
+    Ok(path)
 }
 
 pub fn specs() -> Vec<CommandSpec> {
