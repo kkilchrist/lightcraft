@@ -24,8 +24,11 @@ pub(crate) enum Where {
     PendingUpload,
     /// Being uploaded: bytes done of total.
     Uploading { done: u64, total: u64 },
-    /// In the cache, waiting to be uploaded, and its upload stopped: it failed, was cancelled, or can't start on this
-    /// computer ([`upload_of`] says why).
+    /// On this computer, waiting to be uploaded, and its upload can't start here yet (no upload profile, the bucket
+    /// isn't connected or approved on this computer: [`upload_of`] says why). It starts by itself once it can.
+    UploadWaiting,
+    /// On this computer, waiting to be uploaded, and its upload stopped: it failed or was cancelled ([`upload_of`] says
+    /// why); Try Again in Info or Bucket Uploads.
     UploadStopped,
     /// Not downloaded, and the bucket couldn't be reached a moment ago.
     Unreachable,
@@ -86,8 +89,11 @@ pub(crate) fn state_of(app: &LightcraftApp, photo: &Photo) -> Option<Where> {
             S::Local => Where::Local,
             S::Remote => Where::Remote,
             S::Downloading { done, total } => Where::Downloading { done, total },
-            S::PendingUpload if upload_of(app, path).is_some_and(|u| u.retryable()) => Where::UploadStopped,
-            S::PendingUpload => Where::PendingUpload,
+            S::PendingUpload => match upload_of(app, path) {
+                Some(Upload::Waiting(_)) => Where::UploadWaiting,
+                Some(u) if u.retryable() => Where::UploadStopped,
+                _ => Where::PendingUpload,
+            },
             S::Uploading { done, total } => Where::Uploading { done, total },
             S::Unreachable => Where::Unreachable,
         })
@@ -139,6 +145,7 @@ pub(crate) fn headline(state: Where) -> String {
         }
         Where::Downloading { .. } => tr("Downloading original…").to_string(),
         Where::PendingUpload => tr("Waiting to upload").to_string(),
+        Where::UploadWaiting => tr("Upload waiting").to_string(),
         Where::UploadStopped => tr("Upload stopped").to_string(),
         Where::Uploading { done, total } if total > 0 => tr_format!("Uploading original… {done} of {total} MB", done = mb(done), total = mb(total)),
         Where::Uploading { .. } => tr("Uploading original…").to_string(),
@@ -154,6 +161,9 @@ pub(crate) fn hint(state: Where) -> &'static str {
         Where::Downloading { .. } => "The Smart Preview is used until the download finishes.",
         Where::PendingUpload | Where::Uploading { .. } => {
             "Not in the bucket yet: the original is only on this computer until its upload is verified."
+        }
+        Where::UploadWaiting => {
+            "Not in the bucket yet: the original is only on this computer, and its upload starts once it can. Info and Bucket Uploads say what it waits for."
         }
         Where::UploadStopped => "Not in the bucket yet: the original is only on this computer. Info and Bucket Uploads say why and try again.",
         Where::Unreachable => "Photos with a Smart Preview can still be edited; LightCraft tries the bucket again shortly.",

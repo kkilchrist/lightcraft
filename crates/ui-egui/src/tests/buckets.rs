@@ -360,3 +360,50 @@ fn a_grid_thumbnail_downloads_a_small_original_within_the_limit() {
     assert_eq!(r.fake.whole_downloads(), 2, "downloaded once for it: {:?}", r.fake.calls());
     assert_eq!(state(&r, id), BucketState::Local, "into the cache of originals");
 }
+
+/// A reference the library brought that this computer hasn't approved: Buckets says so with Connect on This
+/// Computer…, and nothing is asked of the bucket until it is chosen; then the folder is listed.
+#[test]
+fn a_reference_this_computer_hasnt_approved_asks_before_any_request() {
+    let mut r = rig("approve", &["a.png"], &[], false);
+    r.h.app.session.bucket_unapproved = vec!["main".into()];
+    r.h.app.session.reload_buckets();
+    crate::panels::left::forget_bucket_listings(&r.h.view.ctx, None);
+    r.fake.clear_calls();
+    assert!(r.h.settle(T));
+    r.h.step();
+    assert!(has(&r.h, "source:bucketApprove:main"), "Connect on This Computer…");
+    assert!(r.h.painted_text().iter().any(|t| t.starts_with("Not connected")), "{:?}", r.h.painted_text());
+    assert!(r.fake.calls().is_empty(), "no request before it is approved: {:?}", r.fake.calls());
+
+    click(&mut r.h, "source:bucketApprove:main");
+    assert!(r.h.app.session.bucket_unapproved.is_empty(), "approved");
+    assert!(r.h.settle(T));
+    r.h.step();
+    assert!(!has(&r.h, "source:bucketApprove:main"));
+    assert!(!r.fake.calls().is_empty(), "listed once approved");
+}
+
+/// Settings ▸ Performance sets this computer's thumbnail download limit (`bucket.cache {thumbnailDownloadMb}`).
+#[test]
+fn settings_set_the_thumbnail_download_limit() {
+    let mut r = rig("settings-thumbs", &["a.png"], &[], false);
+    r.h.app.ui.dialog = Some(crate::state::Dialog::Settings { tab: "performance".into() });
+    r.h.step();
+    r.h.step();
+    assert!(has(&r.h, "button:settingsBucketThumbs-0"), "the choice is there");
+    // (scrolled to it: the bucket section is far down the page)
+    let window = r.h.app.widgets.iter().find(|(w, _)| w == "dialog:window").map(|(_, r)| *r).unwrap();
+    r.h.request("ui.move", json!({"x": window.center().x, "y": window.center().y}), T);
+    for _ in 0..8 {
+        r.h.request("ui.scroll", json!({"dy": -400.0}), T);
+        r.h.step();
+    }
+    assert!(r.h.settle(T));
+    click(&mut r.h, "button:settingsBucketThumbs-2");
+    let report = run(&mut r.h, "bucket.cache", json!({}));
+    assert_eq!(report["thumbnailDownloadMb"], 64, "{report}");
+    click(&mut r.h, "button:settingsBucketThumbs-0");
+    let report = run(&mut r.h, "bucket.cache", json!({}));
+    assert_eq!(report["thumbnailDownloadMb"], 0, "Never: {report}");
+}

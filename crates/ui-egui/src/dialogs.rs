@@ -2193,7 +2193,7 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
                 .color(t.text_dim),
             );
             if *uploads > 0 {
-                // the originals not uploaded yet stay pinned on this computer: their uploads wait for the bucket
+                // the originals not uploaded yet stay in the folder of originals waiting to upload: nothing is lost
                 let text = if *uploads == 1 {
                     crate::i18n::tr_format!(
                         "1 original imported into this bucket isn't uploaded yet. LightCraft's only copy of it is on this computer: it is kept, and its upload goes on once the bucket is connected again as “{id}”.",

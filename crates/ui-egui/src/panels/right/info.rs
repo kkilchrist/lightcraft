@@ -282,7 +282,8 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
 /// whatever the upload is doing, where it can't be missed (the one thing to know before deleting the source files).
 fn only_here_notice(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, p: &lightcraft_catalog::Photo) {
     use crate::bucket::Where;
-    if !matches!(crate::bucket::state_of(app, p), Some(Where::PendingUpload | Where::Uploading { .. } | Where::UploadStopped)) {
+    if !matches!(crate::bucket::state_of(app, p), Some(Where::PendingUpload | Where::Uploading { .. } | Where::UploadWaiting | Where::UploadStopped))
+    {
         return;
     }
     egui::Frame::new().stroke(egui::Stroke::new(1.0, t.caution)).corner_radius(6.0).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
@@ -303,7 +304,7 @@ fn bucket_lines(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, p: &ligh
     let Some(state) = crate::bucket::state_of(app, p) else { return };
     let path = crate::bucket::path_of(p).unwrap_or_default().to_string();
     let upload = crate::bucket::upload_of(app, &path);
-    let pending = matches!(state, Where::PendingUpload | Where::Uploading { .. } | Where::UploadStopped);
+    let pending = matches!(state, Where::PendingUpload | Where::Uploading { .. } | Where::UploadWaiting | Where::UploadStopped);
     // (a cached answer, checked off the UI thread: unknown counts as no Smart Preview)
     let avail = &app.session.media.availability;
     let smart = app.session.media.smart_dir.as_ref().is_some_and(|d| {
@@ -318,7 +319,7 @@ fn bucket_lines(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, p: &ligh
         Where::Unreachable => crate::i18n::tr("Bucket can't be reached · no Smart Preview").to_string(),
         Where::Local => crate::i18n::tr("Original in the bucket · a copy is on this computer").to_string(),
         // not in the bucket yet: what its upload is doing, read from the queue in memory
-        Where::PendingUpload | Where::Uploading { .. } | Where::UploadStopped => match (state, upload.as_ref()) {
+        Where::PendingUpload | Where::Uploading { .. } | Where::UploadWaiting | Where::UploadStopped => match (state, upload.as_ref()) {
             (Where::Uploading { done, total }, _) => crate::bucket::upload_text(&crate::bucket::Upload::Uploading { done, total }),
             (_, Some(u)) => crate::bucket::upload_text(u),
             _ => crate::bucket::headline(state),
@@ -326,7 +327,7 @@ fn bucket_lines(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, p: &ligh
         other => crate::bucket::headline(other),
     };
     ui.add_space(6.0);
-    let caution = matches!(state, Where::Unreachable | Where::UploadStopped) || (matches!(state, Where::Remote) && !smart);
+    let caution = matches!(state, Where::Unreachable | Where::UploadWaiting | Where::UploadStopped) || (matches!(state, Where::Remote) && !smart);
     let line = ui.add(egui::Label::new(egui::RichText::new(&text).color(if caution { t.caution } else { t.text_label })).wrap());
     crate::widgets::register_response("text:infoBucketState", line.rect, &line);
     crate::widgets::announce_live(&line);
@@ -337,7 +338,7 @@ fn bucket_lines(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, p: &ligh
         ui.add(
             egui::Label::new(
                 egui::RichText::new(crate::i18n::tr(
-                    "LightCraft keeps it in this computer's download folder until the bucket has it; uploads go on in the background and when the library next opens.",
+                    "LightCraft keeps it in this computer's folder of originals waiting to upload until the bucket has it; uploads go on in the background and when the library next opens.",
                 ))
                 .size(11.5)
                 .color(t.text_dim),
@@ -398,7 +399,7 @@ fn bucket_lines(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, p: &ligh
                 app.toast(ui.ctx(), e);
             }
         }
-        Where::PendingUpload | Where::Uploading { .. } | Where::UploadStopped => {
+        Where::PendingUpload | Where::Uploading { .. } | Where::UploadWaiting | Where::UploadStopped => {
             if upload.as_ref().is_some_and(crate::bucket::Upload::retryable)
                 && text_button(ui, "infoBucketRetry", crate::i18n::tr("Try Again"), false)
                     .on_hover_text(crate::i18n::tr("Upload this original again"))

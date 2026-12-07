@@ -94,6 +94,16 @@ pub(super) fn performance_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &To
 #[cfg(not(target_arch = "wasm32"))]
 const BUCKET_CACHE_MB: [u64; 6] = [5_000, 10_000, 20_000, 50_000, 100_000, 200_000];
 
+/// The largest originals a grid thumbnail may download whole, in MB (`bucket.cache {thumbnailDownloadMb}`; 0: never).
+#[cfg(not(target_arch = "wasm32"))]
+const THUMBNAIL_DOWNLOAD_MB: [u64; 5] = [0, 32, 64, 128, 256];
+
+/// "Never" for 0, else "64 MB".
+#[cfg(not(target_arch = "wasm32"))]
+fn thumb_label(mb: u64) -> String {
+    if mb == 0 { crate::i18n::tr("Never").to_string() } else { format!("{mb} MB") }
+}
+
 /// "20 GB" for 20 000 MB (the engine's limits are decimal: 20 000 MB is the default).
 #[cfg(not(target_arch = "wasm32"))]
 fn gb_label(mb: u64) -> String {
@@ -145,33 +155,84 @@ fn bucket_originals(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             "Originals opened or exported are kept on this computer up to this size; the ones used least recently go first. They stay in the bucket. A size the list doesn't offer is set with bucket.cache.",
         ),
     );
+    // the grid's thumbnails: the largest original one may download whole, in the background (bucket.cache)
+    let thumb_cur = cache["thumbnailDownloadMb"].as_u64().unwrap_or(64);
+    row(ui, t, crate::i18n::tr("Thumbnail downloads"), |ui| {
+        let labels: Vec<String> = THUMBNAIL_DOWNLOAD_MB.iter().map(|mb| thumb_label(*mb)).collect();
+        let mut opts: Vec<(u64, &str)> = THUMBNAIL_DOWNLOAD_MB.iter().zip(&labels).map(|(mb, l)| (*mb, l.as_str())).collect();
+        let custom = thumb_label(thumb_cur);
+        if !THUMBNAIL_DOWNLOAD_MB.contains(&thumb_cur) {
+            opts.push((thumb_cur, custom.as_str()));
+        }
+        let mut v = thumb_cur;
+        if choices(ui, "settingsBucketThumbs", &opts, &mut v) && super::controls::live(ui) {
+            if let Err(e) = app.run("bucket.cache", json!({"thumbnailDownloadMb": v})) {
+                app.toast(ui.ctx(), e);
+            }
+            forget(ui);
+            app.renderer.retry_bucket(None);
+        }
+    });
+    hint(
+        ui,
+        t,
+        crate::i18n::tr(
+            "A thumbnail that can't be read from part of the original (many raw formats) downloads the whole original, up to this size, into the downloads above. Never: those photos have no thumbnail until opened.",
+        ),
+    );
     let used = cache["usedBytes"].as_u64().unwrap_or(0);
     let files = cache["files"].as_u64().unwrap_or(0);
-    let pinned = cache["pinned"].as_u64().unwrap_or(0);
+    let waiting = cache["pendingFiles"].as_u64().unwrap_or(0);
     let mut cleared = None;
     row(ui, t, crate::i18n::tr("In use"), |ui| {
-        let mut text = crate::i18n::tr_format!("{mb} MB · {n} originals", mb = crate::bucket::mb(used), n = files);
-        if pinned > 0 {
-            text.push_str(&crate::i18n::tr_format!(" · {n} waiting to upload", n = pinned));
-        }
+        let text = crate::i18n::tr_format!("{mb} MB · {n} originals", mb = crate::bucket::mb(used), n = files);
         let r = ui.label(RichText::new(text).color(t.text));
         register(ui, "text:settingsBucketUsed", r.rect);
-        if super::controls::button(ui, "settingsBucketClear", "Clear Downloads", files > pinned) {
+        if super::controls::button(ui, "settingsBucketClear", "Clear Downloads", files > 0) {
             cleared = Some(app.run("bucket.evict", json!({})));
         }
     });
-    if pinned > 0 {
-        // why some (or all) stay: they aren't in the bucket yet
-        let text = crate::i18n::tr_format!(
-            "Clear Downloads never removes the {n} original{} waiting to upload: until each is in its bucket, this computer has LightCraft's only copy.",
-            crate::i18n::plural_s(pinned as usize),
-            n = pinned
-        );
+    if let Some(n) = cache["notice"].as_str() {
+        let r = ui.add(egui::Label::new(RichText::new(n).color(t.caution).size(11.5)).wrap());
+        crate::widgets::register_response("text:settingsBucketNotice", r.rect, &r);
+    }
+    // the originals imported into a bucket and not uploaded yet: a folder of their own, never cleared from here
+    if waiting > 0 || cache["pendingError"].is_string() || cache["pendingMissing"].as_u64().unwrap_or(0) > 0 {
+        row(ui, t, crate::i18n::tr("Waiting to upload"), |ui| {
+            let text = crate::i18n::tr_format!(
+                "{n} original{} · {mb} MB",
+                crate::i18n::plural_s(waiting as usize),
+                n = waiting,
+                mb = crate::bucket::mb(cache["pendingBytes"].as_u64().unwrap_or(0))
+            );
+            let r = ui.label(RichText::new(text).color(t.text));
+            register(ui, "text:settingsBucketPending", r.rect);
+        });
+        let mut notes = vec![crate::i18n::tr(
+            "Until each is in its bucket, this computer has LightCraft's only copy: Clear Downloads never touches them, and they upload in the background.",
+        )
+        .to_string()];
+        let missing = cache["pendingMissing"].as_u64().unwrap_or(0);
+        if missing > 0 {
+            notes.push(crate::i18n::tr_format!(
+                "{n} upload record{} without its original: kept; Bucket Uploads lists them.",
+                crate::i18n::plural_s(missing as usize),
+                n = missing
+            ));
+        }
+        if let Some(e) = cache["pendingError"].as_str() {
+            notes.push(e.to_string());
+        }
         let r = ui.horizontal(|ui| {
             ui.add_space(LABEL_W);
-            ui.add(egui::Label::new(RichText::new(text).color(t.caution).size(11.5)).wrap())
+            ui.add(egui::Label::new(RichText::new(notes.join(" ")).color(t.caution).size(11.5)).wrap())
         });
         crate::widgets::register_response("text:settingsBucketPinned", r.inner.rect, &r.inner);
+        if let Some(dir) = cache["pendingDir"].as_str() {
+            row(ui, t, crate::i18n::tr("Upload folder"), |ui| {
+                path_label(ui, "settingsBucketPendingFolder", dir, egui::TextStyle::Body.resolve(ui.style()), t.text, 0.0);
+            });
+        }
     }
     if let Some(r) = cleared {
         forget(ui);

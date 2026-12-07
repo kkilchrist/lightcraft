@@ -695,7 +695,7 @@ fn bucket_badge(ui: &mut egui::Ui, th: &Thumb, state: crate::bucket::Where, copy
         Where::PendingUpload => paint(&p, icon, Icon::Clock, Color32::WHITE),
         Where::Unreachable => paint(&p, icon, Icon::Warning, Color32::WHITE),
         // (its own shape: an upload that stopped, the reason in its tooltip and in Info)
-        Where::UploadStopped => paint(&p, icon, Icon::Info, Color32::WHITE),
+        Where::UploadStopped | Where::UploadWaiting => paint(&p, icon, Icon::Info, Color32::WHITE),
         Where::Downloading { done, total } | Where::Uploading { done, total } => {
             ring(&p, done, total);
             let small = br.shrink(br.width() * 0.3);

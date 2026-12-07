@@ -276,6 +276,21 @@ fn an_upload_that_cant_start_waits_with_its_reason_and_disconnect_names_the_uplo
     let pending = crate::bucket::pending_originals(&r.h.app);
     assert_eq!(pending.len(), 2);
     assert!(pending.iter().all(|o| matches!(&o.state, crate::bucket::Upload::Waiting(_))), "{pending:?}");
+    // an upload that can't start waits, said as such in Buckets, on its badge and in Info (never "stopped")
+    let ids = photos(&r.h);
+    let state = |r: &Rig, id: PhotoId| crate::bucket::state_of(&r.h.app, r.h.app.session.catalog.photo(id).unwrap());
+    assert!(ids.iter().all(|id| state(&r, *id) == Some(crate::bucket::Where::UploadWaiting)));
+    r.h.step();
+    let text = r.h.painted_text();
+    assert!(text.iter().any(|t| t == "2 Uploads Waiting"), "{text:?}");
+    assert!(!text.iter().any(|t| t.contains("Stopped")), "{text:?}");
+    run(&mut r.h, "library.select", json!({"ids": [ids[0].0]}));
+    run(&mut r.h, "panel.info", json!({}));
+    r.h.step();
+    r.h.step();
+    let text = r.h.painted_text();
+    assert!(text.iter().any(|t| t.starts_with("Waiting: ")), "Info says what it waits for: {text:?}");
+    assert!(!text.iter().any(|t| t.contains("Upload stopped")), "{text:?}");
     run(&mut r.h, "dialog.bucketUploads", json!({}));
     r.h.step();
     r.h.step();

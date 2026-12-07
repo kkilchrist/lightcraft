@@ -195,6 +195,8 @@ enum Meta {
     Add { id: String, prefix: String },
     /// List the folder again (and try the bucket now, past its offline wait).
     Retry { id: String, prefix: String },
+    /// Approve a reference the library brought (`bucket.approve`): until then nothing is asked of its bucket.
+    Approve { id: String },
 }
 
 fn open_key(id: &str, prefix: &str) -> egui::Id {
@@ -240,6 +242,27 @@ fn folder_rows(app: &LightcraftApp, ui: &egui::Ui, cx: &mut Ctx<'_>, r: &lightcr
         }
         cx.rows.push(row.key(format!("bucket{what}:{}\u{1f}{prefix}", r.id)));
     };
+    // a reference this library brought that this computer hasn't approved: nothing is listed (no request) until it is
+    if top && app.session.bucket_unapproved.contains(&r.id) {
+        note(
+            cx,
+            "Unapproved",
+            crate::i18n::tr("Not connected on this computer").to_string(),
+            Some(
+                crate::i18n::tr("This library names this bucket, but this computer hasn't connected to it yet: nothing is read from it until you do")
+                    .to_string(),
+            ),
+        );
+        let key = format!("bucketApprove:{}", r.id);
+        cx.rows.push(
+            SideRow::new(format!("bucketApprove:{}", r.id), "plus", crate::i18n::tr("Connect on This Computer…"))
+                .key(key.clone())
+                .depth(inner)
+                .tip(crate::i18n::tr("Use this bucket on this computer with the credentials profile the library names")),
+        );
+        cx.meta.insert(key, Meta::Approve { id: r.id.clone() });
+        return;
+    }
     match listing(ui.ctx(), app, &r.id, prefix) {
         Listed::Loading => note(cx, "Loading", crate::i18n::tr("Listing…").to_string(), None),
         Listed::Failed(why) => {
@@ -305,7 +328,8 @@ pub(super) fn bucket_rows(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let pending = crate::bucket::pending_originals(app);
     if !pending.is_empty() {
         let n = pending.len();
-        let stopped = pending.iter().filter(|o| o.state.retryable()).count();
+        // (one that can't start yet waits; one that failed or was cancelled stopped)
+        let stopped = pending.iter().filter(|o| matches!(o.state, crate::bucket::Upload::Failed(_) | crate::bucket::Upload::Cancelled)).count();
         // (short enough for the sidebar: the dialog has the rest)
         let label = if stopped == n {
             crate::i18n::tr_format!("{n} Upload{} Stopped", crate::i18n::plural_s(n), n = n)
@@ -377,6 +401,7 @@ fn apply_events(
                 }
                 Some(Meta::Add { id, prefix }) => add_folder(app, ui.ctx(), id, prefix),
                 Some(Meta::Retry { id, prefix }) => retry(app, ui.ctx(), id, Some(prefix)),
+                Some(Meta::Approve { id }) => approve(app, ui.ctx(), id),
                 None => {}
             },
             SideEvent::Menu { key, at } => {
@@ -387,6 +412,30 @@ fn apply_events(
         }
     }
     request
+}
+
+/// Approve reference `id` on this computer (`bucket.approve`: no request), then list it. A refusal (its profile isn't
+/// in this computer's credentials file, or names another bucket) opens Connect Bucket for it, with the reason.
+fn approve(app: &mut LightcraftApp, ctx: &egui::Context, id: &str) {
+    match app.run("bucket.approve", json!({"ref": id})) {
+        Ok(_) => {
+            forget_listings(ctx, Some(id));
+            crate::bucket::originals_changed(app);
+            app.renderer.retry_bucket(None);
+        }
+        Err(e) => {
+            let e = e.strip_prefix("bucket.approve: ").unwrap_or(&e).to_string();
+            let r = app.session.bucket_refs.iter().find(|r| r.id == id).cloned();
+            let params =
+                r.map_or(json!({}), |r| json!({"name": r.id, "readProfile": r.read_profile, "writeProfile": r.write_profile, "prefix": r.prefix}));
+            if app.run("dialog.connectBucket", params).is_err() {
+                app.toast(ctx, e);
+            } else {
+                app.toast(ctx, crate::i18n::tr_format!("Can't connect on this computer: {e}", e = e));
+            }
+        }
+    }
+    ctx.request_repaint();
 }
 
 /// List again: the folder (or every folder of the reference), trying the bucket now even inside its offline wait.
