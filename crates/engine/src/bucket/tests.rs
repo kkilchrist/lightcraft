@@ -147,7 +147,8 @@ fn a_background_raw_thumbnail_reads_ranges_only() {
 }
 
 /// A photo with no ranged route (a JPEG's pixels, a raw's full decode) answers `BUCKET_REMOTE` in the background and
-/// asks nothing of the bucket's object but its size.
+/// asks nothing of the bucket's object but its size: a full decode always, a thumbnail when this computer's thumbnail
+/// download limit is 0 (else see `a_thumbnail_downloads_a_small_original_whole_within_the_limit`).
 #[test]
 fn background_loads_of_a_remote_original_answer_remote() {
     let r = rig("remote");
@@ -157,9 +158,10 @@ fn background_loads_of_a_remote_original_answer_remote() {
     let full = r.s.media.file_loader.clone().unwrap();
     for key in ["shoot/a.jpg", "shoot/b.dng"] {
         let p = path(key);
-        let e = crate::memory::in_background(|| reduced(&p, 256, RawDecode::default())).map(|_| ()).unwrap_err();
-        assert_eq!(e, BUCKET_REMOTE, "{key}");
         let e = crate::bucket::without_downloads(|| full(&p, 256, RawDecode::default())).map(|_| ()).unwrap_err();
+        assert_eq!(e, BUCKET_REMOTE, "{key}");
+        r.store.set_thumbnail_download_limit(0);
+        let e = crate::memory::in_background(|| reduced(&p, 256, RawDecode::default())).map(|_| ()).unwrap_err();
         assert_eq!(e, BUCKET_REMOTE, "{key}");
     }
     assert_eq!(r.fake.whole_downloads(), 0, "{:?}", r.fake.calls());
@@ -668,7 +670,75 @@ fn a_grid_thumbnail_that_cant_be_made_is_an_error() {
     add(&mut r.s, &["shoot/a.jpg"]);
     let id = r.s.active().unwrap();
     r.s.execute("bucket.evict", &json!({})).unwrap();
+    r.s.execute("bucket.cache", &json!({"thumbnailDownloadMb": 0})).unwrap();
     let e = r.s.execute("photo.gridThumbnail", &json!({"id": id.0, "fresh": true})).unwrap_err();
     assert!(e.to_string().contains(BUCKET_REMOTE), "{e}");
     assert_ne!(e.kind(), crate::ErrorKind::BadParams);
+}
+
+/// A grid thumbnail with no stored thumbnail and no ranged route downloads the original whole in the background, when
+/// it is at most this computer's thumbnail download limit: into the cache of originals, counted as `thumbnail:whole`.
+/// Above the limit, or with it 0, the thumbnail is BUCKET_REMOTE and nothing is downloaded.
+#[test]
+fn a_thumbnail_downloads_a_small_original_whole_within_the_limit() {
+    let mut r = rig("thumb-whole");
+    r.fake.put("shoot/a.jpg", jpeg(96, 64, 3));
+    add(&mut r.s, &["shoot/a.jpg"]);
+    r.fake.whole_labels.lock().unwrap().clear();
+    let id = r.s.active().unwrap();
+    let thumb = |r: &mut Rig| r.s.execute("photo.gridThumbnail", &json!({"id": id.0, "fresh": true}));
+
+    // over the limit: refused, no download
+    r.s.execute("bucket.evict", &json!({})).unwrap();
+    r.store.set_thumbnail_download_limit(1000);
+    r.fake.clear_calls();
+    assert!(thumb(&mut r).unwrap_err().to_string().contains(BUCKET_REMOTE));
+    assert_eq!(r.fake.whole_downloads(), 0, "{:?}", r.fake.calls());
+
+    // the default limit: downloaded whole, once, into the cache, and counted as a thumbnail's
+    let report = r.s.execute("bucket.cache", &json!({"thumbnailDownloadMb": null})).unwrap();
+    assert_eq!(report["thumbnailDownloadFrom"], "default", "{report}");
+    assert_eq!(thumb(&mut r).unwrap()["ok"], true);
+    assert_eq!(r.fake.whole_downloads(), 1, "{:?}", r.fake.calls());
+    assert!(r.store.is_local(&path("shoot/a.jpg")), "kept in the cache of originals");
+    assert_eq!(*r.fake.whole_labels.lock().unwrap(), ["thumbnail:whole"], "counted as a thumbnail's");
+
+    // 0 = never, saved for this computer
+    r.s.execute("bucket.evict", &json!({})).unwrap();
+    let report = r.s.execute("bucket.cache", &json!({"thumbnailDownloadMb": 0})).unwrap();
+    assert_eq!(report["thumbnailDownloadMb"], 0, "{report}");
+    r.fake.clear_calls();
+    assert!(thumb(&mut r).is_err());
+    assert_eq!(r.fake.whole_downloads(), 0);
+}
+
+/// Whole downloads for grid thumbnails run at most THUMBNAIL_DOWNLOADS at once: a grid scrolled through a folder of
+/// small originals doesn't start one per cell.
+#[test]
+fn thumbnail_downloads_wait_their_turn() {
+    let r = rig("thumb-turns");
+    let keys = ["s/a.jpg", "s/b.jpg", "s/c.jpg"];
+    for (i, k) in keys.iter().enumerate() {
+        r.fake.put(k, jpeg(64, 48, i as u32));
+    }
+    r.fake.hold_downloads.store(true, Ordering::Relaxed);
+    let workers: Vec<_> = keys
+        .iter()
+        .map(|k| {
+            let (store, p) = (r.store.clone(), path(k));
+            std::thread::spawn(move || crate::memory::in_background(|| store.thumbnail_original(&p).map(|_| ())))
+        })
+        .collect();
+    let started = || r.fake.whole_downloads();
+    let t0 = std::time::Instant::now();
+    while started() < super::store::THUMBNAIL_DOWNLOADS && t0.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(started(), super::store::THUMBNAIL_DOWNLOADS, "the third waits: {:?}", r.fake.calls());
+    r.fake.hold_downloads.store(false, Ordering::Relaxed);
+    for w in workers {
+        let _ = w.join().unwrap();
+    }
+    assert_eq!(started(), 3, "then it runs");
 }

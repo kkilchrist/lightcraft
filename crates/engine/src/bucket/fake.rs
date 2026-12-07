@@ -41,6 +41,8 @@ pub struct FakeBucket {
     next_etag: Mutex<u64>,
     /// The `x-amz-meta-*` values each upload was sent with (lower-case names, no prefix), as HEAD returns them.
     metadata: Mutex<BTreeMap<String, Vec<(String, String)>>>,
+    /// The counting label each whole download was made under ([`super::BucketStore::labelled`]).
+    pub whole_labels: Mutex<Vec<String>>,
 }
 
 impl FakeBucket {
@@ -164,6 +166,7 @@ impl ObjectStore for FakeBucket {
 
     fn get_to_file(&self, key: &str, dest: &Path, progress: &mut dyn FnMut(u64, Option<u64>), cancel: &AtomicBool) -> Result<ObjectMeta, Error> {
         self.log(Call::Whole(key.to_string()))?;
+        self.whole_labels.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(super::store::current_label());
         let bytes = self
             .objects
             .lock()

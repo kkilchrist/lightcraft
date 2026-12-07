@@ -71,7 +71,12 @@ impl crate::Session {
             if let Some((file, _lease)) = st.local_file(path) {
                 return fs_preview(&file.to_string_lossy(), edge);
             }
-            st.labelled(&label("preview", path), || bucket_preview(path, edge))
+            if let Some(image) = st.labelled(&label("preview", path), || bucket_preview(path, edge)) {
+                return Some(image);
+            }
+            // no ranged route: the whole original when a thumbnail may download it (bounded, BucketStore::thumbnail_original)
+            let (file, _lease) = st.thumbnail_original(path).ok()?;
+            fs_preview(&file.to_string_lossy(), edge)
         }) as PreviewLoader);
 
         // grid thumbnails: a HEIF's own thumbnail by ranges; anything else needs the original
@@ -91,7 +96,7 @@ impl crate::Session {
             if crate::files::is_heif_name(path) {
                 return st.labelled(&label("thumbnail", path), || bucket_reduced(path, edge, with)).map_err(|e| worded(e, Path::new(""), path));
             }
-            let (file, _lease) = st.original(path)?;
+            let (file, _lease) = st.thumbnail_original(path)?;
             fs_reduced(&file.to_string_lossy(), edge, with).map_err(|e| worded(e, &file, path))
         }) as ReducedLoader);
 
@@ -212,6 +217,7 @@ impl crate::Session {
         let dir = self.bucket_cache_dir.clone().or_else(super::cache_root);
         let (machine, host) = self.bucket_machine();
         store.configure_cache(dir, super::machine::cache_limit_mb(machine.as_deref(), host).0);
+        store.set_thumbnail_download_limit(super::machine::thumbnail_download_mb(machine.as_deref()).0.saturating_mul(1 << 20));
         store.configure_pending(super::pending::pending_root(machine.as_deref(), host));
         // originals pinned for their upload resume (or wait, saying why) with this library's references
         if let Some(u) = &self.bucket_uploads {

@@ -39,6 +39,13 @@ const UNSAFE_KEY: &str = "the object key has a `.` or `..` segment or a control 
 /// The most pages [`BucketStore::list_all`] follows (a page holds up to 1000 entries).
 pub const MAX_LIST_PAGES: usize = 200;
 
+/// The largest original a grid thumbnail may download whole by default, in MB ([`BucketStore::thumbnail_original`]);
+/// `bucket.cache {thumbnailDownloadMb}` sets it per machine, 0 = never.
+pub const DEFAULT_THUMBNAIL_DOWNLOAD_MB: u64 = 64;
+
+/// Whole downloads for grid thumbnails at once, at most: a grid scrolled through a folder doesn't fill the link.
+pub const THUMBNAIL_DOWNLOADS: usize = 2;
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -236,7 +243,7 @@ thread_local! {
     static LABEL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
-fn current_label() -> String {
+pub(crate) fn current_label() -> String {
     LABEL.with(|l| l.borrow().clone()).unwrap_or_else(|| "other".into())
 }
 
@@ -263,6 +270,10 @@ pub struct BucketStore {
     pending: RwLock<PendingState>,
     /// References checked lately ([`Self::take_recent_check`]).
     checked: Mutex<HashMap<String, (Instant, usize, usize)>>,
+    /// The largest original a grid thumbnail may download whole, in bytes (0: never).
+    thumbnail_limit: AtomicU64,
+    /// Whole downloads for grid thumbnails running now, and their turn ([`THUMBNAIL_DOWNLOADS`]).
+    thumbnail_slots: (Mutex<usize>, std::sync::Condvar),
 }
 
 /// What a check of a reference is remembered by: its id, read profile (which names the bucket) and prefix.
@@ -332,6 +343,8 @@ impl BucketStore {
             unapproved: RwLock::new(Vec::new()),
             pending: RwLock::new(PendingState::default()),
             checked: Mutex::new(HashMap::new()),
+            thumbnail_limit: AtomicU64::new(DEFAULT_THUMBNAIL_DOWNLOAD_MB << 20),
+            thumbnail_slots: (Mutex::new(0), std::sync::Condvar::new()),
         }
     }
 
@@ -595,10 +608,62 @@ impl BucketStore {
         self.fetch(path)
     }
 
+    /// The largest original a grid thumbnail may download whole, in bytes (0: never).
+    pub fn set_thumbnail_download_limit(&self, bytes: u64) {
+        self.thumbnail_limit.store(bytes, Ordering::Relaxed);
+    }
+
+    pub fn thumbnail_download_limit(&self) -> u64 {
+        self.thumbnail_limit.load(Ordering::Relaxed)
+    }
+
+    /// `path`'s original for a grid thumbnail that has no stored thumbnail and no ranged route: as [`Self::original`],
+    /// and in the background too when the object is at most the thumbnail download limit
+    /// ([`Self::set_thumbnail_download_limit`]): downloaded whole into the cache of originals (counted as
+    /// `thumbnail:whole`), [`THUMBNAIL_DOWNLOADS`] at a time. A larger one, or with the limit 0, is [`BUCKET_REMOTE`].
+    pub fn thumbnail_original(self: &Arc<Self>, path: &str) -> Result<(PathBuf, Lease), String> {
+        if let Some(local) = self.local_file(path) {
+            return Ok(local);
+        }
+        if super::downloads_allowed() {
+            return self.fetch(path);
+        }
+        let limit = self.thumbnail_download_limit();
+        if limit == 0 {
+            return Err(BUCKET_REMOTE.to_string());
+        }
+        let l = Location::parse(path).ok_or_else(|| format!("{path}: not a bucket location"))?;
+        let remote = self.remote(&l.reference)?;
+        // (the size: listed when the photo was added, else one HEAD)
+        let size = match remote.known(&l.key) {
+            Some(o) => o.size,
+            None => self.labelled("thumbnail:whole", || self.object(&remote, &l)).map_err(|f| f.text(&remote.reference.display(&l.key)))?.size,
+        };
+        if size > limit {
+            return Err(BUCKET_REMOTE.to_string());
+        }
+        let (count, turn) = &self.thumbnail_slots;
+        let mut n = lock(count);
+        while *n >= THUMBNAIL_DOWNLOADS {
+            n = turn.wait(n).unwrap_or_else(PoisonError::into_inner);
+        }
+        *n += 1;
+        drop(n);
+        let got = self.fetch_as(path, Some("thumbnail:whole"));
+        *lock(count) -= 1;
+        turn.notify_one();
+        got
+    }
+
     /// Download `path`'s original into the cache now (whatever the thread), with a cancellable row on the activity
     /// stack (`bucketDownload`, in bytes); the cached file when it is there already. A cancelled or failed download
     /// leaves no file and no cache entry.
     pub fn fetch(self: &Arc<Self>, path: &str) -> Result<(PathBuf, Lease), String> {
+        self.fetch_as(path, None)
+    }
+
+    /// [`Self::fetch`], counted under `label` (else `original:<extension>`).
+    fn fetch_as(self: &Arc<Self>, path: &str, label: Option<&str>) -> Result<(PathBuf, Lease), String> {
         let l = Location::parse(path).ok_or_else(|| format!("{path}: not a bucket location"))?;
         let remote = self.remote(&l.reference)?;
         if !lightcraft_bucket::valid_key(&l.key) {
@@ -621,7 +686,7 @@ impl BucketStore {
         let known_size = remote.known(&l.key).map_or(0, |o| o.size);
         lock(&self.downloads).insert(path.to_string(), (0, known_size));
         task.progress(0, known_size);
-        let label = format!("original:{}", l.extension());
+        let label = label.map_or_else(|| format!("original:{}", l.extension()), str::to_string);
         let got = self.labelled(&label, || {
             self.call(&remote, |c| {
                 c.get_to_file(

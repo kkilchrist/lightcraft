@@ -1065,11 +1065,24 @@ fn cache(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("reset").and_then(Value::as_bool) == Some(true) {
         changed = Some(None);
     }
-    if let Some(mb) = changed {
+    let mut thumbs: Option<Option<u64>> = None;
+    if let Some(v) = p.get("thumbnailDownloadMb") {
+        thumbs = Some(if v.is_null() {
+            None
+        } else {
+            Some(v.as_u64().ok_or_else(|| bad(C, "`thumbnailDownloadMb` must be a whole number of MB, or null"))?)
+        });
+    }
+    if changed.is_some() || thumbs.is_some() {
         // this computer's setting, never the library's (a shared library must not empty other libraries' downloads)
         let dir = machine.as_deref().ok_or_else(|| bad(C, "no settings folder on this computer to keep the limit in"))?;
         let mut settings = crate::bucket::machine::read_settings(dir);
-        settings.cache_mb = mb;
+        if let Some(mb) = changed {
+            settings.cache_mb = mb;
+        }
+        if let Some(mb) = thumbs {
+            settings.thumbnail_download_mb = mb;
+        }
         crate::bucket::machine::write_settings(dir, &settings).map_err(|e| EngineError::Other(format!("{C}: {e}")))?;
         s.reload_buckets();
     }
@@ -1078,6 +1091,9 @@ fn cache(s: &mut Session, p: &Value) -> Result<Value> {
     v["limitMb"] = json!(r.limit_bytes / (1 << 20));
     v["limitFrom"] = json!(crate::bucket::machine::cache_limit_mb(machine.as_deref(), host).1);
     v["usedMb"] = json!(mb(r.used_bytes));
+    let (thumb_mb, thumb_from) = crate::bucket::machine::thumbnail_download_mb(machine.as_deref());
+    v["thumbnailDownloadMb"] = json!(thumb_mb);
+    v["thumbnailDownloadFrom"] = json!(thumb_from);
     Ok(v)
 }
 
@@ -1230,7 +1246,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Originals Cache",
             [],
             None,
-            "{limitMb?: whole MB (default 20000), reset?: bool (the default limit)} — with either, saved as this computer's setting (bucket-settings.json in its settings folder; never in a library: $LIGHTCRAFT_BUCKET_CACHE_MB overrides it) and applied (downloaded originals over the limit are evicted, least recently used first). The folder is this machine's ($LIGHTCRAFT_BUCKET_CACHE_DIR, else bucket-originals in its cache folder), never a library's; one with other files in it is refused (error) → {dir: path | null, limitBytes, usedBytes, files, pinned, limitMb, usedMb, limitFrom: env|settings|default, error?: why the folder is not in use}",
+            "{limitMb?: whole MB (default 20000), reset?: bool (the default limit), thumbnailDownloadMb?: whole MB | null (the largest original a grid thumbnail with no stored thumbnail and no ranged route may download whole, in the background; default 64, 0 = never, null = the default)} — with any, saved as this computer's setting (bucket-settings.json in its settings folder; never in a library: $LIGHTCRAFT_BUCKET_CACHE_MB overrides it) and applied (downloaded originals over the limit are evicted, least recently used first). The folder is this machine's ($LIGHTCRAFT_BUCKET_CACHE_DIR, else bucket-originals in its cache folder), never a library's; one with other files in it is refused (error) → {dir: path | null, limitBytes, usedBytes, files, pinned, limitMb, usedMb, limitFrom: env|settings|default, thumbnailDownloadMb, thumbnailDownloadFrom: settings|default, error?: why the folder is not in use}",
             has_bucket,
             cache
         ),

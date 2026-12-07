@@ -85,19 +85,44 @@ the file just downloaded.
 | Work | Original in the cache | Original only in the bucket |
 |---|---|---|
 | Rendering a photo with a smart preview | the original | the smart preview: no request |
+| Grid thumbnail of a raw with a smart preview | the cache file | the smart preview: no request |
 | Grid thumbnail of a raw (its embedded preview) | the cache file | ranged reads of the header and the preview |
 | Grid thumbnail of a HEIF | the cache file | ranged reads of its own thumbnail |
-| Other thumbnails, full decodes, in the background | the cache file | `BUCKET_REMOTE`: no download |
+| Other grid thumbnails (no ranged route) | the cache file | the whole original when it is at most the thumbnail download limit (default 64 MB); else `BUCKET_REMOTE` |
+| Full decodes in the background | the cache file | `BUCKET_REMOTE`: no download |
 | Opening, editing at 1:1, export, Convert to DNG, Photo Merge, AI Denoise, All Metadata (asked for) | the cache file | the original is downloaded first, with a `bucketDownload` row (bytes, cancellable) |
 | `bucket.add` (import in place) | the cache file | HEIF: ranged (`header`); raw: ranged headers (`planned`); else downloaded (`whole`) |
 
-Background work never downloads a whole original: the grid's thumbnails, the background preparation's builds, the
-smart-preview look refresh, the face scan. A photo with a smart preview renders from it while its original is only
+Background work never downloads a whole original (the background preparation's builds, the smart-preview look
+refresh, the face scan), with one bounded exception, the grid's thumbnails (below). A photo with a smart preview renders from it while its original is only
 in the bucket, as it does for an original on a drive that is offline.
 
 A ranged read sends `If-Match` with the ETag first seen: an object replaced in between is an error, never a mix of
 two versions. Small reads are gathered into 256 KiB blocks. In the background a file is not read past 75 % of its
 size in ranges; an interactive reader that asks for half of it or more gets the whole original downloaded instead.
+
+### Grid thumbnails
+
+A grid thumbnail is looked for in this order: the library's thumbnail cache; the smart preview, when the photo has
+one (no request); the original's own small picture by ranged reads (a raw's embedded preview, a HEIF's thumbnail);
+else the whole original, downloaded in the background only when its object is at most this computer's thumbnail
+download limit, and then rendered from the cache of originals like any cached original.
+
+- The limit is `bucket.cache {"thumbnailDownloadMb": N}` (default 64; `0` never downloads; `null` goes back to the
+  default), saved in `bucket-settings.json` in this computer's settings folder, never in a library.
+- At most 2 such downloads run at once; others wait their turn. They are counted under the label `thumbnail:whole`
+  in `bucket.stats`, go into the cache of originals (and its limit), and show a `bucketDownload` row.
+- The trade-off: a folder of formats the ranged readers can't serve (NEF, ORF, PEF, CRW, ERF, MRW, MEF, SRW, NRW,
+  and raws with no embedded preview, such as some DNGs) gets thumbnails by downloading each original once, about
+  10 to 50 MB each, where without it those cells stay empty until each original is opened. Above the limit (a
+  100 MB medium-format raw) the cell stays empty: open the photo, build its smart preview, or raise the limit.
+- A DNG with no preview at all (one uncompressed CFA image, as in some converted files) has no small picture to
+  read: its thumbnail needs the sensor data, so the whole original, within the limit.
+
+Thumbnails made from the bytes in hand are kept when a photo is added or imported (see `bucket.add` and
+`bucket.import`). The thumbnail cache is the library's (`thumbs/` in its cache folder): kept across restarts, at
+most the library's preview cache size (Settings, default the larger of 2 GB and 1.5 MB a photo), least recently
+used removed first when it is over, and emptied by clearing the preview cache.
 
 ### Reachability
 
@@ -426,7 +451,8 @@ The folder is not a library setting (`dir` is refused): set `LIGHTCRAFT_BUCKET_C
 
 Requests and bytes since the session started (or the last `reset`), in total, per operation and label, and for
 ranged reads the bytes fetched against the opened objects' sizes. Labels: `list`, `probe:<ext>`,
-`thumbnail:<ext>`, `preview:<ext>`, `original:<ext>`, `upload`, `upload:verify`, `other`.
+`thumbnail:<ext>`, `thumbnail:whole` (a grid thumbnail's bounded whole download), `preview:<ext>`, `original:<ext>`,
+`upload`, `upload:verify`, `other`.
 
 ```json
 → {"reset": true}

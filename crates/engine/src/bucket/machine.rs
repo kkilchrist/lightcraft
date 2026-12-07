@@ -36,6 +36,18 @@ pub struct Settings {
     /// The cache of originals' limit, in MB (`None`: the default).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_mb: Option<u64>,
+    /// The largest original a grid thumbnail may download whole, in MB (`None`: the default; 0: never).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thumbnail_download_mb: Option<u64>,
+}
+
+/// The largest original a grid thumbnail may download whole on this machine, in MB: the settings file's, else
+/// [`super::store::DEFAULT_THUMBNAIL_DOWNLOAD_MB`].
+pub fn thumbnail_download_mb(dir: Option<&Path>) -> (u64, LimitFrom) {
+    match dir.map(read_settings).and_then(|s| s.thumbnail_download_mb) {
+        Some(mb) => (mb, LimitFrom::Settings),
+        None => (super::store::DEFAULT_THUMBNAIL_DOWNLOAD_MB, LimitFrom::Default),
+    }
 }
 
 /// The settings in `dir` (a missing or unreadable file reads as none, logged).
