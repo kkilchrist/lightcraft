@@ -195,12 +195,35 @@ impl PendingDir {
         if let Some(why) = super::machine::missing_volume(dir) {
             return Err(why);
         }
+        let p = PendingDir { dir: dir.to_path_buf() };
         match std::fs::symlink_metadata(dir) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir_all(dir).map_err(|e| format!("{shown}: {e}"))?,
+            // (made when the first original is put there: opening a library makes no folder)
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(p),
             Err(e) => return Err(format!("{shown}: {e}")),
             Ok(m) if m.file_type().is_symlink() => return Err(format!("{shown} is a symbolic link: choose the folder it points to")),
             Ok(m) if !m.is_dir() => return Err(format!("{shown} isn't a folder")),
             Ok(_) => {}
+        }
+        p.ensure()?;
+        p.remove_stale_incoming();
+        Ok(p)
+    }
+
+    /// Make the folder (and its marker and sub-folders) when it isn't there yet; refuse one that isn't ours.
+    fn ensure(&self) -> Result<(), String> {
+        // (one at a time in this process: two imports staging at once would each find the other's half-made folder)
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = self.dir.as_path();
+        if std::fs::symlink_metadata(dir.join(MARKER)).is_ok_and(|m| m.is_file()) && dir.join(INCOMING).is_dir() && dir.join(BATCHES).is_dir() {
+            return Ok(());
+        }
+        let shown = dir.display();
+        if let Some(why) = super::machine::missing_volume(dir) {
+            return Err(why);
+        }
+        if std::fs::symlink_metadata(dir).is_err() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{shown}: {e}"))?;
         }
         let marker = dir.join(MARKER);
         if std::fs::symlink_metadata(&marker).map(|m| m.is_file()).unwrap_or(false) {
@@ -213,9 +236,7 @@ impl PendingDir {
         for sub in [INCOMING, BATCHES] {
             std::fs::create_dir_all(dir.join(sub)).map_err(|e| format!("{}: {e}", dir.join(sub).display()))?;
         }
-        let p = PendingDir { dir: dir.to_path_buf() };
-        p.remove_stale_incoming();
-        Ok(p)
+        Ok(())
     }
 
     pub fn dir(&self) -> &Path {
@@ -333,6 +354,7 @@ impl PendingDir {
         cancel: &AtomicBool,
         progress: Option<&AtomicU64>,
     ) -> Result<Staged, String> {
+        self.ensure()?;
         static N: AtomicU64 = AtomicU64::new(0);
         let tmp = self.dir.join(INCOMING).join(format!(
             "{}-{}-{}.partial",
@@ -375,6 +397,7 @@ impl PendingDir {
     /// Bring in a file already on this computer under a key it already has (an original an older version kept pinned in
     /// the cache): copied (the source stays until the caller removes it), and its record written.
     pub fn adopt(&self, src: &Path, mut record: Record) -> Result<Item, String> {
+        self.ensure()?;
         let id = item_id(record.destination.as_ref(), &record.reference, &record.key);
         if let Some(existing) = self.item(&id)
             && existing.file.is_file()
@@ -438,6 +461,7 @@ impl PendingDir {
     /// Record an import's files, for its manifest.
     pub fn write_batch(&self, batch: &str, record: &BatchRecord) -> Result<(), String> {
         let dir = self.batch_dir(batch).ok_or("a batch id is letters, digits and -")?;
+        self.ensure()?;
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let bytes = serde_json::to_vec_pretty(record).map_err(|e| e.to_string())?;
         lightcraft_catalog::safe_file::write_atomic(&dir.join("batch.json"), &bytes).map_err(|e| e.to_string())
@@ -541,6 +565,22 @@ mod tests {
     /// What a crash can leave is never lost or mistaken: a file with no record is kept and counted, a record whose file
     /// is gone is reported and never uploaded, a record that doesn't read is left as it is, and an old copy in progress
     /// is removed. One process holds an original at a time.
+    /// Opening the folder (every library open) makes nothing; the first original put there makes it, with its marker.
+    #[test]
+    fn the_folder_is_made_only_when_an_original_is_put_there() {
+        let d = dir("lazy");
+        let p = PendingDir::open(&d).unwrap();
+        assert!(!d.exists(), "not made by opening");
+        assert!(p.scan().items.is_empty());
+        let src = std::env::temp_dir().join(format!("lc-bucket-pending-lazy-src-{}.jpg", std::process::id()));
+        std::fs::write(&src, b"bytes").unwrap();
+        p.stage(&src, record(), |sha| format!("lib/originals/{}/{sha}.jpg", &sha[..2]), &AtomicBool::new(false), None).unwrap();
+        assert!(d.join(MARKER).is_file(), "made, with its marker");
+        assert_eq!(p.scan().items.len(), 1);
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_file(&src);
+    }
+
     #[test]
     fn what_a_crash_leaves_is_kept_and_reported() {
         let root = dir("crash");
