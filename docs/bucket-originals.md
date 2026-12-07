@@ -1,0 +1,304 @@
+# Originals in a bucket
+
+A library can keep photos whose original is an object in a bucket you own: AWS S3, Cloudflare R2, Backblaze B2 or
+another S3-compatible service. The catalog, edits, thumbnails and smart previews stay on this computer; the
+original is read from the bucket only when it is needed, in part (headers, embedded previews) or whole (into a
+local cache of originals). This is the read side: adding photos that are already in a bucket ("adopting" it).
+Uploading originals into a bucket is not built yet (see [Not yet](#not-yet)).
+
+Native builds only (desktop app, `lightcraft-cli`, MCP). The browser build has no bucket support.
+
+## Where a photo is
+
+A photo in a bucket has the catalog path
+
+```
+bucket://<reference>/<key>
+```
+
+`<reference>` is the id of one of the library's bucket references (1 to 32 of `a-z`, `0-9` and `-`); `<key>` is
+the object's full key, stored as it is (no percent-encoding: `/`, spaces, `#`, `?`, unicode and a key that looks
+like another URL all survive). `crates/engine/src/bucket/location.rs` holds the one parser and the one formatter.
+
+People and logs see the bucket's own address instead: `s3://<bucket>/<key>`, `r2://<bucket>/<key>` or
+`b2://<bucket>/<key>`, from the reference's provider. Never an `https://` URL, a signed URL or a credential.
+
+## References and credentials
+
+A library keeps its bucket references in its `prefs.json` (`buckets`), with the cache settings:
+
+```json
+{
+  "buckets": [
+    {"id": "main", "provider": "s3", "endpoint": null, "region": "us-west-2", "bucket": "my-photos",
+     "prefix": "", "readProfile": "s3-read", "writeProfile": "s3-upload"}
+  ],
+  "bucketCacheMb": 20000,
+  "bucketCacheDir": "/Volumes/Big/LightCraft originals"
+}
+```
+
+`readProfile` and `writeProfile` name sections of the credentials file on this computer; the library never holds
+a key. `prefix` is where the library's photos are in the bucket (what `bucket.list` and `bucket.add` start from);
+locations always hold the full key. The reference's `provider`, `endpoint`, `region` and `bucket` take precedence
+over the profile's.
+
+The credentials file is `$LIGHTCRAFT_BUCKET_CREDENTIALS` when that is set, else `bucket-credentials` in the
+configuration folder. It is an INI-like file of `[profile]` sections:
+
+```ini
+[s3-read]
+provider = s3          # s3 | r2 | b2 | other
+region = us-west-2
+bucket = my-photos
+key_id = ...
+secret = ...
+# endpoint = https://<account>.r2.cloudflarestorage.com   (R2, B2 and others)
+# addressing = path | virtual
+```
+
+Error messages name the file and the profile, never a line of it; `bucket.references` lists section names only.
+
+## The cache of originals
+
+Whole originals are downloaded into a cache folder: `bucketCacheDir`, else `bucket-originals` in the cache folder of
+this computer. Each key is a file `<reference>/<2 hex>/<sha256 of the key>.<extension>`; a download in progress is
+`*.partial` and never counts. `index.json` in the folder keeps each file's size, ETag, last use and pin, written
+atomically. After each download, the least recently used files are removed until the cache is under
+`bucketCacheMb` (default 20000 MB). Never removed: a file pinned as waiting for its upload, a file a load has open,
+the file just downloaded.
+
+## What is read from the bucket
+
+| Work | Original in the cache | Original only in the bucket |
+|---|---|---|
+| Rendering a photo with a smart preview | the original | the smart preview: no request |
+| Grid thumbnail of a raw (its embedded preview) | the cache file | ranged reads of the header and the preview |
+| Grid thumbnail of a HEIF | the cache file | ranged reads of its own thumbnail |
+| Other thumbnails, full decodes, in the background | the cache file | `BUCKET_REMOTE`: no download |
+| Opening, editing at 1:1, export, Convert to DNG, Photo Merge, AI Denoise, All Metadata (asked for) | the cache file | the original is downloaded first, with a `bucketDownload` row (bytes, cancellable) |
+| `bucket.add` (import in place) | the cache file | HEIF: ranged (`header`); raw: ranged headers (`planned`); else downloaded (`whole`) |
+
+Background work never downloads a whole original: the grid's thumbnails, the background preparation's builds, the
+smart-preview look refresh, the face scan. A photo with a smart preview renders from it while its original is only
+in the bucket, as it does for an original on a drive that is offline.
+
+A ranged read sends `If-Match` with the ETag first seen: an object replaced in between is an error, never a mix of
+two versions. Small reads are gathered into 256 KiB blocks. In the background a file is not read past 75 % of its
+size in ranges; an interactive reader that asks for half of it or more gets the whole original downloaded instead.
+
+### Reachability
+
+A request that finds the bucket unreachable (no connection, DNS, timeout) marks the reference unreachable for 15
+seconds: loads in that time fail at once with `BUCKET_OFFLINE` and send nothing. The first load after that tries
+again. Smart previews and cached originals keep working meanwhile.
+
+## States
+
+`bucket.status` reports each photo's state, from memory (no request):
+
+| `state` | Meaning |
+|---|---|
+| `local` | The original is in the cache. |
+| `remote` | Only in the bucket. |
+| `downloading` | Being downloaded: `done`, `total` bytes. |
+| `pendingUpload` | In the cache waiting for its upload (pinned). |
+| `uploading` | Being uploaded: `done`, `total` bytes (with an upload queue registered). |
+| `unreachable` | The reference is in its backoff after an unreachable answer. |
+
+## Errors a frontend matches
+
+The whole error string is one of these when it is about the bucket (`crates/engine/src/media/render.rs`):
+
+| Constant | Text |
+|---|---|
+| `BUCKET_REMOTE` | `the original is in the bucket; it isn't downloaded in the background` |
+| `BUCKET_OFFLINE` | `the bucket can't be reached` |
+| `BUCKET_CANCELLED` | `the download of the original was cancelled` |
+
+## What a photo in a bucket can't do
+
+These need a file on this computer and refuse with `<what> isn't available for a photo in a bucket`:
+
+| Feature | Command |
+|---|---|
+| Rename | `cmd:photo.rename`, `cmd:photo.renamePreview` |
+| Move to a folder | `cmd:photo.moveToFolder` (a bucket photo, or a `bucket://` destination) |
+| Rename or move a folder | `cmd:folder.rename`, `cmd:folder.move` (a `bucket://` folder) |
+| Synchronize a folder | `cmd:folder.scanChanges`, `cmd:folder.synchronize` (a `bucket://` folder) |
+| Duplicate the file | `cmd:photo.duplicate` |
+| Save or read an XMP sidecar | `cmd:photo.saveMetadataToFile`, `cmd:photo.readMetadataFromFile` (with local photos too: those are done and the bucket ones listed in `failed`) |
+| Locate the original | `cmd:photo.relink` |
+| Open in another application, show in the file manager | `cmd:app.showInFinder`, Open Original in Other Editor |
+| Export into the original's folder | `cmd:app.export` with `destinationMode: sameAsOriginal` |
+
+Automatic XMP writing passes a photo in a bucket by quietly (its settings live in the library). A photo in a bucket
+is never under Missing Photos and is not offered to Find Missing Photos. The focus-point scan leaves it out (its
+point is what the import read). Edit Copy for External Editor, Convert to DNG and Photo Merge write their file into
+`Originals/` in the library's folder instead of beside the original. Export of a photo in a bucket is made from its
+original, never from its smart preview: with the bucket unreachable it fails with `BUCKET_OFFLINE`.
+
+## Commands
+
+Every command below is in `lightcraft-cli run`, MCP and the desktop app's control channel. `ref` is a reference id.
+
+### `cmd:bucket.connect`
+
+Adds a reference (or replaces the one with the same id) after listing one page of the bucket at its prefix. What
+the call leaves out comes from the read profile.
+
+```json
+→ {"id": "main", "readProfile": "s3-read", "writeProfile": "s3-upload", "prefix": "adopt/"}
+← {"reference": {"id": "main", "provider": "s3", "endpoint": null, "region": "us-west-2",
+                 "bucket": "my-photos", "prefix": "adopt/", "readProfile": "s3-read", "writeProfile": "s3-upload"},
+   "display": "s3://my-photos/adopt/", "folders": 2, "objects": 0}
+```
+
+Optional: `provider`, `bucket`, `region`, `endpoint`. Errors: an unknown profile, an invalid id, a bucket that
+refuses the listing.
+
+### `cmd:bucket.disconnect`
+
+Removes the reference from `prefs.json` only. Photos stay; they load again once a reference with the same id is
+connected.
+
+```json
+→ {"ref": "main"}
+← {"removed": "main", "photos": 120}
+```
+
+### `cmd:bucket.references`
+
+```json
+→ {}
+← {"references": [{"id": "main", "provider": "s3", "endpoint": null, "region": "us-west-2", "bucket": "my-photos",
+                   "prefix": "adopt/", "readProfile": "s3-read", "writeProfile": "s3-upload",
+                   "display": "s3://my-photos/adopt/", "photos": 120, "offline": false}],
+   "credentialsFile": "/Users/me/.config/lightcraft/bucket-credentials",
+   "profiles": ["s3-read", "s3-upload"]}
+```
+
+### `cmd:bucket.list`
+
+One level by default (folders by `/`); `recursive: true` for everything under the prefix. At most `max` (10000)
+objects.
+
+```json
+→ {"ref": "main", "prefix": "adopt/test-shots/01-arw-compressed-hq-a/"}
+← {"ref": "main", "prefix": "adopt/test-shots/01-arw-compressed-hq-a/",
+   "display": "s3://my-photos/adopt/test-shots/01-arw-compressed-hq-a/",
+   "folders": [],
+   "objects": [{"key": "adopt/test-shots/01-arw-compressed-hq-a/DSC00001.ARW", "name": "DSC00001.ARW",
+                "size": 41323520, "photo": true, "inLibrary": null, "local": false}],
+   "truncated": false}
+```
+
+### `cmd:bucket.add`
+
+Adds objects as photos in place (import mode add: duplicates by path skipped, `preset` and `keywords` applied, one
+undo step). `keys` names objects; without it, the photo objects under `prefix` (one level unless `recursive`). A
+`bucketAdd` row on the activity stack counts the files and can stop the import.
+
+```json
+→ {"ref": "main", "prefix": "adopt/test-shots/01-arw-compressed-hq-a/"}
+← {"imported": [41, 42], "duplicates": [], "restored": [], "failed": [],
+   "files": [{"key": "adopt/test-shots/01-arw-compressed-hq-a/DSC00001.ARW",
+              "path": "bucket://main/adopt/test-shots/01-arw-compressed-hq-a/DSC00001.ARW",
+              "location": "s3://my-photos/adopt/test-shots/01-arw-compressed-hq-a/DSC00001.ARW",
+              "id": 41, "route": "planned", "bytes": 262144, "size": 41323520}],
+   "routes": {"planned": {"files": 2, "bytes": 524288, "objectBytes": 82647040}},
+   "cancelled": false}
+```
+
+`route` is how the file was described: `header` (a HEIF's boxes, ranged), `planned` (a raw's headers, ranged),
+`whole` (downloaded into the cache), `null` when it was not read (a duplicate). `bytes` is what was read for it.
+
+### `cmd:bucket.status`
+
+```json
+→ {"ids": [41, 7]}
+← {"photos": [{"id": 41, "state": "remote", "path": "bucket://main/adopt/…/DSC00001.ARW",
+               "location": "s3://my-photos/adopt/…/DSC00001.ARW", "ref": "main",
+               "key": "adopt/…/DSC00001.ARW", "smartPreview": false}],
+   "notInBucket": [7]}
+```
+
+A downloading photo adds `"done"` and `"total"` (bytes).
+
+### `cmd:bucket.fetch`
+
+Downloads the originals now, one after another, and returns when done. Each has a `bucketDownload` row (bytes); a
+`bucketFetch` row counts the photos. Cancelling either stops it.
+
+```json
+→ {"ids": [41, 42]}
+← {"fetched": [{"id": 41, "bytes": 41323520, "ms": 3120}], "alreadyLocal": [42], "failed": [], "notInBucket": []}
+```
+
+`failed` entries carry `error`, often one of the sentinels.
+
+### `cmd:bucket.evict`
+
+Removes cached originals (of `ids`, else all). The originals stay in the bucket.
+
+```json
+→ {"ids": [41]}
+← {"evicted": 1, "bytes": 41323520, "kept": []}
+```
+
+`kept` lists `{path, reason: pendingUpload | inUse}`.
+
+### `cmd:bucket.cache`
+
+Reports the cache; with `limitMb`, `dir` (absolute, created) or `reset`, saves the setting in `prefs.json` and
+applies it.
+
+```json
+→ {"limitMb": 5000, "dir": "/Volumes/Big/LightCraft originals"}
+← {"dir": "/Volumes/Big/LightCraft originals", "limitBytes": 5242880000, "usedBytes": 41323520, "files": 1,
+   "pinned": 0, "limitMb": 5000, "usedMb": 39.4, "customDir": true}
+```
+
+### `cmd:bucket.stats`
+
+Requests and bytes since the session started (or the last `reset`), in total, per operation and label, and for
+ranged reads the bytes fetched against the opened objects' sizes. Labels: `list`, `probe:<ext>`,
+`thumbnail:<ext>`, `preview:<ext>`, `original:<ext>`, `other`.
+
+```json
+→ {"reset": true}
+← {"total": {"requests": 14, "retries": 0, "errors": 0, "bytesDown": 812331, "bytesUp": 0, "wallMs": 2210},
+   "byOp": [{"op": "get-range", "label": "preview:arw", "requests": 6, "retries": 0, "errors": 0,
+             "bytesDown": 786432, "bytesUp": 0, "wallMs": 1650}],
+   "ranged": [{"label": "preview:arw", "opens": 3, "requests": 6, "bytesFetched": 786432,
+               "objectBytes": 123970560}],
+   "reset": true}
+```
+
+### `cmd:photo.gridThumbnail`
+
+Not bucket-specific: makes one photo's grid thumbnail as the grid does, as background work, so a script can see
+what the grid would show and what it cost.
+
+```json
+→ {"id": 41, "edge": 256, "fresh": true}
+← {"id": 41, "ok": true, "width": 256, "height": 171, "source": "embedded", "ms": 410}
+```
+
+## For an uploader and a UI
+
+- Pinning: `BucketStore::pin_pending_upload(path, src)` copies `src` into the cache as the original of `path`,
+  pinned (never evicted, state `pendingUpload`); `unpin(path)` once the object is verified in the bucket;
+  `pending_uploads()` lists the pinned paths (they survive a restart through `index.json`).
+- Progress: `register_upload_queue(Arc<dyn UploadQueue>)`. The queue reports `progress(path) -> (done, total)`
+  for `uploading`, and `resume(paths)` is handed the pending paths when it is registered.
+- A UI reads `bucket.status` for badges (no request), matches the three sentinels for its own text and icons, and
+  shows activity rows `bucketDownload` (Unit bytes), `bucketFetch` and `bucketAdd`.
+
+## Not yet
+
+- Importing local files with an upload (`bucket.import`), the upload queue, manifests.
+- A user interface: a sidebar section, a connect dialog, badges, settings. Everything is reachable by command.
+- An export from the smart preview when the bucket can't be reached (there is no proxy-size export option yet).
+- Writing XMP sidecars into the bucket.
+- The object index is kept in memory only: after a restart the first read of each object asks for its size.

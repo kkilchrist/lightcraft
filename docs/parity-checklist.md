@@ -53,14 +53,14 @@ every PR would edit and conflict on. A row marked ✅ that is wrong or incomplet
 | T. Share (SHARE) | 0 | 0 | 0 | 4 | — | — |
 | U. Map & location (MAP) | 1 | 1 | 0 | 0 | — | 1/1 (100%) |
 | V. Preferences (PREF) | 6 | 2 | 2 | 2 | 1/1 (100%) | 4/5 (80%) |
-| W. Cloud & AI infrastructure (CLOUD / AI) | 1 | 0 | 1 | 2 | — | — |
+| W. Cloud & AI infrastructure (CLOUD / AI) | 1 | 1 | 1 | 2 | — | — |
 | X. Cross-cutting behaviours (BEHAV) | 22 | 8 | 1 | 1 | 7/8 (88%) | 7/10 (70%) |
-| Y. Menus | 86 | 1 | 4 | 8 | 47/47 (100%) | 23/23 (100%) |
+| Y. Menus | 87 | 1 | 3 | 8 | 47/47 (100%) | 23/23 (100%) |
 | Z. Keyboard shortcuts (desktop) | 77 | 5 | 2 | 1 | 49/52 (94%) | 24/26 (92%) |
 | Lightroom Classic extras | 45 | 26 | 17 | 8 | — | 24/27 (89%) |
-| **Total** | 423 | 75 | 51 | 35 | 192/203 (95%) | 147/163 (90%) |
+| **Total** | 424 | 76 | 50 | 35 | 192/203 (95%) | 147/163 (90%) |
 
-Weighted completion (✅ = 1, 🟡 = ½, 🚫 left out): **83.9%** of 549 in-scope rows — P0 97.3% of 203 · P1 94.2% of 163 · P2 59.6% of 182.
+Weighted completion (✅ = 1, 🟡 = ½, 🚫 left out): **84.0%** of 550 in-scope rows — P0 97.3% of 203 · P1 94.2% of 163 · P2 60.1% of 183.
 <!-- /parity:summary -->
 
 ## Top gaps and shortcut notes
@@ -455,6 +455,7 @@ differences and missing bindings are in [ui-parity.md](ui-parity.md#shortcuts).
 |---|---|---|---|---|---|
 | LR-CLOUD-SYNC | Cloud sync | OOS | 🚫 | | |
 | LR-CLOUD-SMARTPREVIEW | Editable proxies | P2 | ✅ | `cmd:library.smartPreviews`, `cmd:library.smartPreviewsLocation`, `cmd:photo.smartPreview`, `crates/engine/src/smart.rs`, `crates/ui-egui/src/dialogs/settings.rs` | File ▸ Previews ▸ Build / Discard Smart Previews (on a worker thread, progress and Stop like Build Previews): ~1 MB proxies in the library; with the original offline the photo renders, edits and exports (at proxy size) from its proxy; Info shows the status; the proxy folder is chosen per library (Settings → Performance → Smart previews, saved in the library): the effective path, count and size are shown, changing it needs a choice for the proxies already built (move / leave / delete), and an unavailable or unwritable folder is an error, never a fallback to the library drive; proxies are written atomically and a damaged one (cut short by a crash or a full drive) doesn't count as built, is rebuilt (`repaired`) and is never moved over a good one (issue #106). Each proxy records the version of the camera-look fit that wrote it (`look_version`, `LOOK_VERSION` in `crates/engine/src/camera_preview.rs`, bumped whenever the fit changes); only raws with the per-file camera look go stale (JPEG / PNG / DNG proxies are never rebuilt for it); one from an older fit is rebuilt from its original by a background scan the first time the library is opened at a new version (a `look-version` marker in the proxy folder keeps it to once per version) and by Build Smart Previews, and kept as it is while the original is offline (`docs/camera-preview-colour.md`). The thumbnail cache stays in the library |
+| LR-CLOUD-BUCKET | Originals in your own storage bucket | P2 | 🟡 | `cmd:bucket.connect`, `cmd:bucket.disconnect`, `cmd:bucket.references`, `cmd:bucket.list`, `cmd:bucket.add`, `cmd:bucket.status`, `cmd:bucket.fetch`, `cmd:bucket.evict`, `cmd:bucket.cache`, `cmd:bucket.stats`, `cmd:photo.gridThumbnail`, `crates/engine/src/bucket.rs`, `crates/bucket/src/lib.rs`, `docs/bucket-originals.md` | Not a Lightroom feature (its cloud keeps originals in its own service). Read side: photos whose originals are objects in an S3, R2 or B2 bucket the user owns are added in place (`bucket://<reference>/<key>`), described from ranged reads where possible; grid thumbnails of raws and HEIFs from ranged reads; smart previews render with no request; interactive work downloads into a size-limited cache with activity rows; background work never downloads; an unreachable bucket backs off. Missing: importing with an upload, any UI (commands only) |
 | LR-AI-UPDATE-INDICATOR | AI-settings update indicator | P2 | ⬜ | | |
 | LR-AI-CREDITS | Generative credits | OOS | 🚫 | | |
 
