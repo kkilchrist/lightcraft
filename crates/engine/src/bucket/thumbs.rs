@@ -77,6 +77,8 @@ impl KeepThumbnails {
             };
             let r = if local { make() } else { super::without_downloads(|| crate::memory::in_background(make)) };
             let bytes = self.store.stats(false).0.total.bytes_down.saturating_sub(before);
+            // (the add's readers of this object are done: its blocks go)
+            self.store.release_shared(std::slice::from_ref(&one.path));
             let v = match r.rendered {
                 Ok(img) => {
                     let source = match r.quick {

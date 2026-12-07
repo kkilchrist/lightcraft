@@ -373,6 +373,22 @@ pub struct BucketAdd {
     known: std::collections::HashSet<String>,
     /// The objects left out because they need a whole download nobody agreed to: key and size.
     needs_download: Vec<(String, u64)>,
+    /// The objects whose blocks are kept between this add's readers.
+    shared: SharedRanges,
+}
+
+/// The objects an add reads through one set of blocks each ([`BucketStore::share_ranges`]): describing one and
+/// making its thumbnail ask for no block twice. Dropped, it lets go of the blocks of every path it still holds; the
+/// photos an add made are handed on to their thumbnails ([`crate::bucket::KeepThumbnails`], which lets go of each).
+struct SharedRanges {
+    store: Arc<BucketStore>,
+    paths: Vec<String>,
+}
+
+impl Drop for SharedRanges {
+    fn drop(&mut self) {
+        self.store.release_shared(&self.paths);
+    }
 }
 
 impl BucketAdd {
@@ -417,6 +433,7 @@ impl BucketAdd {
             })
             .collect();
         Ok(BucketAdd {
+            shared: SharedRanges { store: store.clone(), paths: Vec::new() },
             store,
             r,
             keys,
@@ -460,6 +477,9 @@ impl BucketAdd {
             let fresh: Vec<String> = paths.iter().filter(|p| !self.known.contains(*p)).cloned().collect();
             let handle = task.handle();
             let total = fresh.len() as u64;
+            // (each object's blocks are read once for the add: its description, then its thumbnail)
+            self.store.share_ranges(&fresh);
+            self.shared.paths = fresh.clone();
             let whole = self.store.probe_ahead(&fresh, &self.cancel, &|done| handle.progress(done as u64, total));
             let need = self.store.download_need(&whole);
             let mut held: std::collections::HashSet<&str> = std::collections::HashSet::new();
@@ -524,6 +544,8 @@ impl BucketAdd {
             s.selection = crate::Selection::single(PhotoId(*f));
         }
         let by_path = photos_by_path(s);
+        // (the photos added keep their blocks for their thumbnails, made next; the rest let go of theirs now)
+        self.shared.paths.retain(|p| !by_path.get(p).is_some_and(|id| imported.contains(&id.0)));
         let mut routes: std::collections::BTreeMap<&'static str, (u64, u64, u64)> = std::collections::BTreeMap::new();
         let files: Vec<Value> = paths
             .iter()

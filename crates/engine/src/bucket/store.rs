@@ -295,6 +295,28 @@ pub struct BucketStore {
     allowed: Mutex<HashMap<String, usize>>,
     /// Descriptions read ahead of an import ([`BucketStore::probe_ahead`]), by catalog path, until it takes them.
     probed: Mutex<HashMap<String, ProbeInfo>>,
+    /// The blocks read of the objects an add is reading, by catalog path, between its readers
+    /// ([`BucketStore::share_ranges`]).
+    shared: Mutex<HashMap<String, SharedBlocks>>,
+}
+
+/// The most bytes of blocks kept between the readers of objects being added ([`BucketStore::share_ranges`]).
+pub const SHARED_RANGES_MAX: u64 = 512 << 20;
+
+/// How long blocks kept for an add stay when nothing let go of them (an add that never made its thumbnails).
+const SHARED_RANGES_AGE: Duration = Duration::from_secs(600);
+
+/// One object's blocks between readers: of the version `etag`, by block number.
+struct SharedBlocks {
+    etag: String,
+    blocks: HashMap<u64, Vec<u8>>,
+    since: Instant,
+}
+
+impl SharedBlocks {
+    fn bytes(&self) -> u64 {
+        self.blocks.values().map(|b| b.len() as u64).sum()
+    }
 }
 
 /// The whole originals an action would download: those not on this computer, with their sizes.
@@ -405,6 +427,7 @@ impl BucketStore {
             thumbnail_slots: (Mutex::new(0), std::sync::Condvar::new()),
             allowed: Mutex::new(HashMap::new()),
             probed: Mutex::new(HashMap::new()),
+            shared: Mutex::new(HashMap::new()),
         }
     }
 
@@ -916,13 +939,15 @@ impl BucketStore {
         let remote = self.remote(&l.reference).map_err(io)?;
         let info = self.object(&remote, &l).map_err(|f| io(f.text(&remote.reference.display(&l.key))))?;
         let background = !super::downloads_allowed();
+        // (what another reader of this add read already)
+        let blocks = self.take_shared(path, &info.etag);
         Ok(Box::new(BucketRange {
             store: self.clone(),
             remote,
             path: path.to_string(),
             location: l,
             info,
-            blocks: HashMap::new(),
+            blocks,
             fetched: 0,
             requests: 0,
             background,
@@ -980,6 +1005,72 @@ impl BucketStore {
         let mut whole = whole.into_inner().unwrap_or_else(PoisonError::into_inner);
         whole.sort();
         whole.into_iter().map(|(_, p)| p).collect()
+    }
+
+    /// Keep the blocks read of each of `paths` between its readers, until [`Self::release_shared`]: an add describes
+    /// an object and then makes its thumbnail from the same header and preview, each through its own open file, and
+    /// asks for no block twice. At most [`SHARED_RANGES_MAX`] bytes are kept in all (past it a later reader asks
+    /// again), and what an add left behind goes after [`SHARED_RANGES_AGE`].
+    pub fn share_ranges(&self, paths: &[String]) {
+        let mut shared = lock(&self.shared);
+        shared.retain(|_, e| e.since.elapsed() < SHARED_RANGES_AGE);
+        for p in paths {
+            shared.entry(p.clone()).or_insert_with(|| SharedBlocks { etag: String::new(), blocks: HashMap::new(), since: Instant::now() });
+        }
+    }
+
+    /// Let go of the blocks kept for `paths` ([`Self::share_ranges`]).
+    pub fn release_shared(&self, paths: &[String]) {
+        let mut shared = lock(&self.shared);
+        for p in paths {
+            shared.remove(p);
+        }
+    }
+
+    /// The bytes of blocks kept between readers now ([`Self::share_ranges`]).
+    pub fn shared_range_bytes(&self) -> u64 {
+        lock(&self.shared).values().map(SharedBlocks::bytes).sum()
+    }
+
+    /// The blocks kept of `path` at version `etag`, for a reader that opens it (it gives them back when it closes).
+    fn take_shared(&self, path: &str, etag: &str) -> HashMap<u64, Vec<u8>> {
+        let mut shared = lock(&self.shared);
+        match shared.get_mut(path) {
+            Some(e) if e.etag == etag => std::mem::take(&mut e.blocks),
+            // (another version's blocks are of no use to anyone now)
+            Some(e) => {
+                e.blocks.clear();
+                HashMap::new()
+            }
+            None => HashMap::new(),
+        }
+    }
+
+    /// A reader of `path` at version `etag` closes: its blocks are kept for the next one, while the path is shared and
+    /// there is room.
+    fn give_shared(&self, path: &str, etag: &str, blocks: HashMap<u64, Vec<u8>>) {
+        if blocks.is_empty() {
+            return;
+        }
+        let mut shared = lock(&self.shared);
+        let kept: u64 = shared.values().map(SharedBlocks::bytes).sum();
+        let Some(e) = shared.get_mut(path) else { return };
+        if e.etag != etag {
+            e.blocks.clear();
+            e.etag = etag.to_string();
+        }
+        let mut room = SHARED_RANGES_MAX.saturating_sub(kept);
+        for (i, block) in blocks {
+            if e.blocks.contains_key(&i) {
+                continue;
+            }
+            let n = block.len() as u64;
+            if n > room {
+                continue;
+            }
+            room -= n;
+            e.blocks.insert(i, block);
+        }
     }
 
     /// Drop the descriptions [`Self::probe_ahead`] kept for `paths` that no import took.
@@ -1598,6 +1689,7 @@ impl RangeFile for BucketRange {
 
 impl Drop for BucketRange {
     fn drop(&mut self) {
+        self.store.give_shared(&self.path, &self.info.etag, std::mem::take(&mut self.blocks));
         let mut ranged = lock(&self.store.ranged);
         let t = ranged.entry(self.label.clone()).or_default();
         t.opens += 1;

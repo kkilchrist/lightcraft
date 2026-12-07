@@ -188,7 +188,10 @@ When photos are added (`bucket.add`) or imported (`bucket.import`), each one's g
 bytes are in hand and kept at every grid size: from the original when it is on this computer (an import, an add
 that downloaded it whole), else from ranged reads only (a raw's embedded preview, a HEIF's thumbnail; never a whole
 download). Each file of the answer says so: `"thumbnail": {"stored": true, "source": "embedded", "bytesDown": 0}`
-(`source`: `cached`, `embedded`, `rendered`; `stored: false` with `error` when it couldn't be made). The window does
+(`source`: `cached`, `embedded`, `rendered`; `stored: false` with `error` when it couldn't be made). Describing an
+object and making its thumbnail read through one set of blocks for the add, so no block of it is asked for twice
+(a raw's header and embedded preview are the same bytes for both); the blocks are let go as each thumbnail is made,
+and at most 512 MiB of them are kept at once (past that a later reader asks again). The window does
 the same off its UI thread for those commands, for Import into Bucket and for its sidebar's Add to My Photos (which
 is `bucket.add` in its steps). The thumbnail cache is the library's (`thumbs/` in its cache folder): kept across restarts, at
 most the library's preview cache size (Settings, default the larger of 2 GB and 1.5 MB a photo), least recently

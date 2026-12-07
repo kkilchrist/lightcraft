@@ -963,6 +963,36 @@ fn an_added_photo_keeps_its_grid_thumbnail() {
     assert!(r.fake.calls().is_empty(), "{:?}", r.fake.calls());
 }
 
+/// One `bucket.add` asks for no byte of an object twice: describing a raw and making its grid thumbnail read the same
+/// header and preview, through one set of blocks kept for the add. After the add those blocks are gone.
+#[test]
+fn an_add_reads_no_range_twice() {
+    let mut r = rig("add-once");
+    let fixture = crate::files::tests::Fixture { dng: true, sony: true, ..Default::default() };
+    let keys = ["shoot/a.dng", "shoot/b.dng", "shoot/c.dng"];
+    for (i, k) in keys.iter().enumerate() {
+        r.fake.put(k, crate::files::tests::tiff_with_preview_strip(&jpeg(256, 172, i as u32), 3_000_000, fixture));
+    }
+    let added = add(&mut r.s, &keys);
+    assert_eq!(added["imported"].as_array().unwrap().len(), 3, "{added}");
+    for f in added["files"].as_array().unwrap() {
+        assert_eq!((f["route"].as_str(), f["thumbnail"]["stored"].as_bool()), (Some("planned"), Some(true)), "{f}");
+    }
+    assert_eq!(r.fake.whole_downloads(), 0, "{:?}", r.fake.calls());
+    for k in keys {
+        let mut ranges: Vec<(u64, u64)> = r
+            .fake
+            .calls()
+            .iter()
+            .filter_map(|c| if let Call::Range { key, offset, len } = c { (key == k).then_some((*offset, *len)) } else { None })
+            .collect();
+        ranges.sort();
+        assert!(!ranges.is_empty(), "{k}: read by ranges");
+        assert!(ranges.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0), "{k}: a range was asked for twice: {ranges:?}");
+    }
+    assert_eq!(r.store.shared_range_bytes(), 0, "the add's blocks are let go when it ends");
+}
+
 /// Writing the cache's index (which waits for another process's hold on `index.lock`) never holds up a look at what is
 /// cached: the grid asks for every photo it draws.
 #[test]
