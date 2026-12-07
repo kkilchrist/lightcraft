@@ -218,6 +218,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
         "folders": page.common_prefixes,
         "objects": objects,
         "truncated": truncated,
+        "skippedKeys": page.skipped_keys,
     }))
 }
 
@@ -944,7 +945,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "List a Bucket",
             [],
             None,
-            "{ref, prefix?: default the reference's prefix, recursive?: false (one level: folders by `/`), max?: 10000} → {ref, prefix, display, folders: [prefix ending in /], objects: [{key, name, size, photo: bool (an extension LightCraft imports), inLibrary: photo id | null, local: bool (in the cache)}], truncated: bool}",
+            "{ref, prefix?: default the reference's prefix, recursive?: false (one level: folders by `/`), max?: 10000} → {ref, prefix, display, folders: [prefix ending in /], objects: [{key, name, size, photo: bool (an extension LightCraft imports), inLibrary: photo id | null, local: bool (in the cache)}], truncated: bool (more than max objects or folders, or more than 200 pages), skippedKeys: n (keys with a `.`/`..` segment or a control character, left out: no request can name them)}",
             has_bucket,
             list
         ),

@@ -31,6 +31,11 @@ pub struct FakeBucket {
     pub hold_uploads: AtomicBool,
     /// Uploads fail with HTTP 500 (after being logged).
     pub fail_uploads: AtomicBool,
+    /// Listings never end: every page is `1000` folders of its own and a continuation token, a new one each page, or
+    /// the same one every time when this holds `Some(true)`.
+    pub endless_listing: Mutex<Option<bool>>,
+    /// Pages listed (with `endless_listing`).
+    pub pages_listed: std::sync::atomic::AtomicUsize,
     /// The bucket this fake says it is ([`ObjectStore::destination`]); `None`: `s3` `photos-1` at the S3 default.
     pub identity: Mutex<Option<super::Destination>>,
     next_etag: Mutex<u64>,
@@ -105,6 +110,12 @@ impl FakeBucket {
 impl ObjectStore for FakeBucket {
     fn list(&self, prefix: &str, delimiter: Option<char>, _continuation: Option<&str>) -> Result<ListPage, Error> {
         self.log(Call::List(prefix.to_string()))?;
+        if let Some(repeat) = *self.endless_listing.lock().unwrap_or_else(PoisonError::into_inner) {
+            let n = self.pages_listed.fetch_add(1, Ordering::Relaxed);
+            let common_prefixes = (0..1000).map(|i| format!("{prefix}p{n}-{i}/")).collect();
+            let next_token = Some(if repeat { "again".to_string() } else { format!("t{n}") });
+            return Ok(ListPage { common_prefixes, next_token, ..ListPage::default() });
+        }
         let mut page = ListPage::default();
         for (k, (b, e)) in self.objects.lock().unwrap_or_else(PoisonError::into_inner).iter() {
             let Some(rest) = k.strip_prefix(prefix) else { continue };

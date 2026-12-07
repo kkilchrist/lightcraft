@@ -31,6 +31,12 @@ pub const BLOCK: u64 = 256 * 1024;
 /// would otherwise download the original block by block.
 const BACKGROUND_SHARE_PCT: u64 = 75;
 
+/// Why a key no request may name is refused ([`lightcraft_bucket::valid_key`]).
+const UNSAFE_KEY: &str = "the object key has a `.` or `..` segment or a control character: no request can name it";
+
+/// The most pages [`BucketStore::list_all`] follows (a page holds up to 1000 entries).
+pub const MAX_LIST_PAGES: usize = 200;
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -392,6 +398,9 @@ impl BucketStore {
 
     /// What is known of `l`'s object: from a listing or an earlier `HEAD`, else a `HEAD` now.
     fn object(&self, remote: &Remote, l: &Location) -> Result<ObjectInfo, Failure> {
+        if !lightcraft_bucket::valid_key(&l.key) {
+            return Err(Failure::Other(UNSAFE_KEY.into()));
+        }
         if let Some(o) = remote.known(&l.key) {
             return Ok(o);
         }
@@ -421,23 +430,35 @@ impl BucketStore {
         Ok(page)
     }
 
-    /// Every page of [`Self::list`], up to `max` objects (`truncated` when there were more).
+    /// Every page of [`Self::list`], up to `max` objects and `max` folders, over at most [`MAX_LIST_PAGES`] pages
+    /// (`truncated` when there were more). A listing that hands back a continuation token it gave before is an error:
+    /// a service (or something in between) that does that would be followed forever.
     pub fn list_all(&self, id: &str, prefix: &str, delimiter: Option<char>, max: usize) -> Result<(ListPage, bool), String> {
         let mut all = ListPage::default();
         let mut token: Option<String> = None;
-        loop {
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for _ in 0..MAX_LIST_PAGES {
             let page = self.list(id, prefix, delimiter, token.as_deref())?;
             all.objects.extend(page.objects);
             all.common_prefixes.extend(page.common_prefixes);
+            all.skipped_keys += page.skipped_keys;
             token = page.next_token;
-            if all.objects.len() >= max {
+            if all.objects.len() >= max || all.common_prefixes.len() >= max {
+                let more = token.is_some() || all.objects.len() > max || all.common_prefixes.len() > max;
                 all.objects.truncate(max);
-                return Ok((all, token.is_some()));
+                all.common_prefixes.truncate(max);
+                return Ok((all, more));
             }
-            if token.is_none() {
-                return Ok((all, false));
+            match &token {
+                None => return Ok((all, false)),
+                Some(t) if !seen.insert(t.clone()) => {
+                    let shown = self.remote(id).map(|r| r.reference.display(prefix)).unwrap_or_default();
+                    return Err(format!("{shown}: the listing repeated a continuation token (stopped)"));
+                }
+                Some(_) => {}
             }
         }
+        Ok((all, token.is_some()))
     }
 
     /// Check `r` can be reached and read: one page of its listing at its prefix, with a connection of its own (the
@@ -482,6 +503,9 @@ impl BucketStore {
     pub fn fetch(self: &Arc<Self>, path: &str) -> Result<(PathBuf, Lease), String> {
         let l = Location::parse(path).ok_or_else(|| format!("{path}: not a bucket location"))?;
         let remote = self.remote(&l.reference)?;
+        if !lightcraft_bucket::valid_key(&l.key) {
+            return Err(format!("{}: {UNSAFE_KEY}", remote.reference.display(&l.key)));
+        }
         let gate = lock(&self.inflight).entry(path.to_string()).or_default().clone();
         let _one = lock(&gate);
         if let Some(local) = self.local_file(path) {

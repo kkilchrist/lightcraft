@@ -477,3 +477,21 @@ fn features_that_need_a_local_file_refuse_bucket_photos() {
     r.s.execute("photo.moveToFolder", &json!({"ids": [local.0], "folder": target})).unwrap();
     assert!(crate::open_path::openable(&local_dir.join("l.jpg").to_string_lossy(), "").is_ok() || !local_dir.join("l.jpg").exists());
 }
+
+/// A listing is followed for a bounded number of pages and folders, and one that repeats its continuation token stops
+/// with an error: a service that never ends a listing can't keep a command (or the sidebar) going forever.
+#[test]
+fn a_listing_that_never_ends_is_cut_short() {
+    let r = rig("endless");
+    *r.fake.endless_listing.lock().unwrap() = Some(false);
+    let (page, truncated) = r.store.list_all("main", "", Some('/'), 10_000).unwrap();
+    assert!(truncated);
+    assert!(page.common_prefixes.len() <= 10_000, "{}", page.common_prefixes.len());
+    let pages = r.fake.pages_listed.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(pages <= super::store::MAX_LIST_PAGES, "{pages}");
+    *r.fake.endless_listing.lock().unwrap() = Some(true);
+    r.fake.pages_listed.store(0, std::sync::atomic::Ordering::Relaxed);
+    let e = r.store.list_all("main", "", Some('/'), usize::MAX).unwrap_err();
+    assert!(e.contains("repeated"), "{e}");
+    assert!(r.fake.pages_listed.load(std::sync::atomic::Ordering::Relaxed) <= 2);
+}
