@@ -61,15 +61,17 @@ impl Provider {
                 egress_note: "AWS S3: about $0.09/GB out to the internet (first 100 GB a month free)",
             },
             Provider::R2 => Capabilities {
+                // measured (live smoke test, Dec 2026): 412 PreconditionFailed
                 conditional_put: true,
-                // assumption: R2's API token permissions are read-only or read and write; there is no write-only one
+                // assumption: R2's API token permissions are read-only or read and write, no write-only one
+                // (the smoke test's write token could also read)
                 write_only_key: false,
                 display_scheme: "r2://",
                 // assumption: from Cloudflare's published pricing at the time of writing
                 egress_note: "Cloudflare R2: no egress fees",
             },
             Provider::B2 => Capabilities {
-                // assumption: B2's S3 API is not documented to honour If-None-Match on PUT; see the live smoke test
+                // measured (live smoke test, Dec 2026): B2 answers `If-None-Match: *` with 501 NotImplemented
                 conditional_put: false,
                 // B2 application keys take separate capabilities (writeFiles without readFiles/listFiles)
                 write_only_key: true,
