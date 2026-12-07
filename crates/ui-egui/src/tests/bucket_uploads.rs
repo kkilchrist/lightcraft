@@ -225,6 +225,9 @@ fn a_failed_upload_says_why_and_try_again_in_bucket_uploads_sends_it() {
     let first = path_of(&r.h, ids[0]);
     assert!(has(&r.h, &format!("text:bucketUpload:{first}")), "each original is listed");
     assert!(has(&r.h, &format!("button:bucketUploadRetry:{first}")), "a failed one can be tried again");
+    let text = r.h.painted_text();
+    assert!(text.iter().any(|t| t.contains("folder of originals waiting to upload")), "where the only copy is: {text:?}");
+    assert!(!text.iter().any(|t| t.contains("download folder")), "not the download cache: {text:?}");
 
     // Try Again for one sends that one only
     r.fake.fail_uploads.store(false, Ordering::Relaxed);

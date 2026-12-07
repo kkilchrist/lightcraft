@@ -275,7 +275,7 @@ pub(crate) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, confi
         ui,
         t,
         crate::i18n::tr(
-            "The photos join My Photos now and their originals are copied into the bucket in the background. The files you choose stay where they are: nothing is deleted. Until an original is uploaded, LightCraft's only copy of it is in this computer's download folder; uploads that don't finish go on when the library next opens.",
+            "The photos join My Photos now and their originals are copied into the bucket in the background. The files you choose stay where they are: nothing is deleted. Until an original is uploaded, LightCraft's only copy of it is in this computer's folder of originals waiting to upload; uploads that don't finish go on when the library next opens.",
         ),
     );
 

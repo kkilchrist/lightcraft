@@ -37,7 +37,7 @@ pub(crate) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         ui.add(
             egui::Label::new(
                 egui::RichText::new(crate::i18n::tr(
-                    "Until an original is uploaded, LightCraft's only copy of it is in this computer's download folder. Uploads go on in the background and when the library next opens; the stop button on the upload's activity row stops them.",
+                    "Until an original is uploaded, LightCraft's only copy of it is in this computer's folder of originals waiting to upload (not the download cache: clearing downloads never removes it). Uploads go on in the background and when the library next opens; the stop button on the upload's activity row stops them.",
                 ))
                 .color(t.caution)
                 .size(11.5),
