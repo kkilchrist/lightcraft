@@ -79,6 +79,22 @@ pub struct ObjectMeta {
     pub metadata: Vec<(String, String)>,
 }
 
+/// How [`Client::put_file_with`] uploads.
+#[derive(Clone, Copy)]
+pub struct PutOptions<'a> {
+    pub content_type: &'a str,
+    /// `x-amz-meta-<name>` values (see [`Client::put_file`]).
+    pub metadata: &'a [(String, String)],
+    /// Refuse to replace an existing object (`If-None-Match: *`; only where
+    /// [`crate::Capabilities::conditional_put`]).
+    pub if_none_match: bool,
+    /// Told the body bytes sent so far and the file's length as the upload goes (from 0 again
+    /// when a failed try is retried).
+    pub progress: Option<&'a (dyn Fn(u64, u64) + Sync)>,
+    /// Raised: the upload stops with [`Error::Cancelled`].
+    pub cancel: Option<&'a AtomicBool>,
+}
+
 /// What a `PUT` returned.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PutResult {
@@ -480,28 +496,44 @@ impl Client {
         metadata: &[(String, String)],
         if_none_match: bool,
     ) -> Result<PutResult, Error> {
-        let mut headers = vec![("content-type".to_string(), content_type.to_string())];
-        for (k, v) in metadata {
+        self.put_file_with(key, src, &PutOptions { content_type, metadata, if_none_match, progress: None, cancel: None })
+    }
+
+    /// [`Client::put_file`] with progress and a cancel flag ([`PutOptions`]). A raised flag stops
+    /// the upload within a quarter of a second, before or while the body is sent
+    /// ([`Error::Cancelled`]): the service then has no new object (a `PUT` is all or nothing).
+    pub fn put_file_with(&self, key: &str, src: &Path, opts: &PutOptions) -> Result<PutResult, Error> {
+        let cancel = opts.cancel.unwrap_or(&self.never);
+        let mut headers = vec![("content-type".to_string(), opts.content_type.to_string())];
+        for (k, v) in opts.metadata {
             let name_ok = !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
             if !name_ok || !v.bytes().all(|b| (0x20..0x7f).contains(&b)) {
                 return Err(Error::Config(format!("metadata `{k}`: the name must be letters, digits, `-` or `_` and the value printable ASCII")));
             }
             headers.push((format!("x-amz-meta-{}", k.to_ascii_lowercase()), v.trim().to_string()));
         }
-        if if_none_match {
+        if opts.if_none_match {
             headers.push(("if-none-match".into(), "*".into()));
         }
         let (len, hash) = hash_file(src)?;
-        let body = Body::File { path: src, len };
-        self.run(OpKind::Put, !if_none_match, &self.never, |tally| {
-            let r =
-                self.send(tally, Call { headers: headers.clone(), body: &body, payload_hash: &hash, ..Call::new("PUT", Some(key)) }, &self.never)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        let report = |sent: u64| {
+            if let Some(p) = opts.progress {
+                p(sent, len);
+            }
+        };
+        let body = Body::File { path: src, len, progress: Some(&report) };
+        self.run(OpKind::Put, !opts.if_none_match, cancel, |tally| {
+            report(0);
+            let r = self.send(tally, Call { headers: headers.clone(), body: &body, payload_hash: &hash, ..Call::new("PUT", Some(key)) }, cancel)?;
             if r.status != 200 {
                 return Err(self.fail(r, Some(key), tally));
             }
             let etag = r.header("etag").map(xml::unquote_etag);
             let mut r = r;
-            let _ = r.read_to_end(MAX_ERROR_BODY, &self.limits(&self.never));
+            let _ = r.read_to_end(MAX_ERROR_BODY, &self.limits(cancel));
             tally.down += r.body_read;
             self.pool.release(r);
             Ok(PutResult { etag })

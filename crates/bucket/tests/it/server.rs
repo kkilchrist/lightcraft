@@ -1,12 +1,14 @@
 //! A tiny in-memory S3-compatible HTTP/1.1 server for the tests: path-style addressing, keep-alive,
 //! GET (with `Range` and `If-Match`), HEAD, PUT (with `If-None-Match: *`), paged ListObjectsV2,
-//! 403/404 XML errors, and faults on demand (503s, dropped connections, stalls, cut-short bodies).
+//! 403/404 XML errors, and faults on demand (503s, dropped connections, stalls, cut-short bodies,
+//! slow uploads, a provider without conditional writes, a bucket that stores or reports the wrong
+//! thing). Also used by `crates/bucket-upload`'s tests (through `#[path]`).
 //! It does not check signatures; it records every request's line and headers.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -54,6 +56,18 @@ pub struct State {
     pub drop_next: AtomicUsize,
     /// Read this many next requests and never answer.
     pub stall_next: AtomicUsize,
+    /// Read request bodies slowly (16 KiB every 20 ms), so an upload is still sending when a test
+    /// cancels it.
+    pub slow_puts: AtomicBool,
+    /// Answer a PUT with `If-None-Match` with 501 NotImplemented, as Backblaze B2 does.
+    pub no_conditional_put: AtomicBool,
+    /// Keep one byte less of each uploaded body than was sent (a bucket that stored the wrong size).
+    pub truncate_puts: AtomicBool,
+    /// Answer GET and HEAD with this ETag instead of the object's.
+    pub lie_etag: Mutex<Option<String>>,
+    /// Make each new object's ETag from its bytes (an MD5 hex, as S3 does for a simple upload);
+    /// `None`: a counter.
+    pub etag_of: Mutex<Option<fn(&[u8]) -> String>>,
     etags: AtomicUsize,
 }
 
@@ -84,7 +98,7 @@ impl Server {
     }
 
     pub fn put(&self, key: &str, data: &[u8]) -> String {
-        let etag = self.state.new_etag();
+        let etag = self.state.new_etag(data);
         let obj = Obj { data: data.to_vec(), etag: etag.clone(), content_type: "application/octet-stream".into(), meta: vec![] };
         self.state.objects.lock().unwrap().insert(key.to_string(), obj);
         etag
@@ -100,8 +114,11 @@ impl Server {
 }
 
 impl State {
-    fn new_etag(&self) -> String {
-        format!("etag{:08x}", self.etags.fetch_add(1, Ordering::SeqCst) + 1)
+    fn new_etag(&self, data: &[u8]) -> String {
+        match *self.etag_of.lock().unwrap() {
+            Some(f) => f(data),
+            None => format!("etag{:08x}", self.etags.fetch_add(1, Ordering::SeqCst) + 1),
+        }
     }
 }
 
@@ -170,9 +187,14 @@ fn serve(mut c: TcpStream, s: &State) {
             lines.filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim().to_string(), v.trim().to_string())).collect();
         let rec = Recorded { method, target, headers };
         let len: usize = rec.header("content-length").map(|v| v.parse().unwrap()).unwrap_or(0);
+        let slow = s.slow_puts.load(Ordering::SeqCst);
         while buf.len() < len {
             let mut tmp = [0u8; 65536];
-            match c.read(&mut tmp) {
+            if slow {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let want = if slow { 16 * 1024 } else { tmp.len() };
+            match c.read(&mut tmp[..want]) {
                 Ok(0) | Err(_) => return,
                 Ok(n) => buf.extend_from_slice(&tmp[..n]),
             }
@@ -213,6 +235,9 @@ fn handle(c: &mut TcpStream, s: &State, rec: &Recorded, body: Vec<u8>) -> std::i
         "GET" if key.is_empty() => list(c, s, &query),
         "PUT" => {
             let mut objects = s.objects.lock().unwrap();
+            if rec.header("if-none-match").is_some() && s.no_conditional_put.load(Ordering::SeqCst) {
+                return respond(c, 501, &xml, xml_error("NotImplemented").as_bytes(), false);
+            }
             if rec.header("if-none-match") == Some("*") && objects.contains_key(&key) {
                 return respond(c, 412, &xml, xml_error("PreconditionFailed").as_bytes(), false);
             }
@@ -221,16 +246,23 @@ fn handle(c: &mut TcpStream, s: &State, rec: &Recorded, body: Vec<u8>) -> std::i
                 .iter()
                 .filter_map(|(k, v)| k.to_ascii_lowercase().strip_prefix("x-amz-meta-").map(|n| (n.to_string(), v.clone())))
                 .collect();
-            let etag = s.new_etag();
+            let etag = s.new_etag(&body);
             let content_type = rec.header("content-type").unwrap_or("binary/octet-stream").to_string();
+            let mut body = body;
+            if s.truncate_puts.load(Ordering::SeqCst) {
+                body.pop();
+            }
             objects.insert(key, Obj { data: body, etag: etag.clone(), content_type, meta });
             drop(objects);
             respond(c, 200, &[("ETag", format!("\"{etag}\""))], b"", false)
         }
         "GET" | "HEAD" => {
-            let Some(o) = s.objects.lock().unwrap().get(&key).cloned() else {
+            let Some(mut o) = s.objects.lock().unwrap().get(&key).cloned() else {
                 return respond(c, 404, &xml, xml_error("NoSuchKey").as_bytes(), head_only);
             };
+            if let Some(e) = s.lie_etag.lock().unwrap().clone() {
+                o.etag = e;
+            }
             if rec.header("if-match").is_some_and(|m| m.trim_matches('"') != o.etag) {
                 return respond(c, 412, &xml, xml_error("PreconditionFailed").as_bytes(), head_only);
             }

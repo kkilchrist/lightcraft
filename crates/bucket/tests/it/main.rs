@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use lightcraft_bucket::{Client, Config, Counters, Credentials, Error, OpKind, Profile, Provider, Secret};
+use lightcraft_bucket::{Client, Config, Counters, Credentials, Error, OpKind, Profile, Provider, PutOptions, Secret};
 use server::{BUCKET, FORBIDDEN, SHORT, SLOW, Server};
 
 const SECRET: &str = "TestSecret/with+chars=EXAMPLE";
@@ -318,6 +318,48 @@ fn a_cancelled_or_broken_download_leaves_no_file() {
     assert!(!dir.join("missing.partial").exists());
     // the same client still works afterwards
     assert_eq!(c.get_range("ok", 0, 4).unwrap(), b"fine");
+}
+
+/// An upload reports its progress as the body goes out, and a cancel raised in the middle of it
+/// stops it at once and leaves no object; the same client uploads afterwards.
+#[test]
+fn an_upload_reports_progress_and_a_cancel_leaves_no_object() {
+    let s = Server::start();
+    s.state.slow_puts.store(true, Ordering::SeqCst);
+    let c = client(&s);
+    let dir = tmp("put-cancel");
+    let src = dir.join("big");
+    let data: Vec<u8> = (0..4_000_000u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&src, &data).unwrap();
+    let cancel = AtomicBool::new(false);
+    let seen = std::sync::Mutex::new(Vec::new());
+    let progress = |sent: u64, total: u64| {
+        seen.lock().unwrap().push((sent, total));
+        if sent >= 512 * 1024 {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    };
+    let opts = PutOptions { content_type: "image/x-test", metadata: &[], if_none_match: false, progress: Some(&progress), cancel: Some(&cancel) };
+    let start = Instant::now();
+    let r = c.put_file_with("big", &src, &opts);
+    assert!(matches!(r, Err(Error::Cancelled)), "{r:?}");
+    assert!(start.elapsed() < Duration::from_secs(4), "the cancel stopped the upload ({:?})", start.elapsed());
+    let seen = seen.lock().unwrap().clone();
+    assert!(seen.iter().all(|(_, total)| *total == data.len() as u64), "the total is the file's length");
+    assert!(seen.windows(2).all(|w| w[0].0 <= w[1].0), "progress only grows within a try");
+    let last = seen.last().map_or(0, |p| p.0);
+    assert!(last > 0 && last < data.len() as u64, "{last}");
+    // (the server sees the connection close before the body ends)
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(s.object("big").is_none(), "a cancelled upload leaves no object");
+    s.state.slow_puts.store(false, Ordering::SeqCst);
+    let done = std::sync::atomic::AtomicU64::new(0);
+    let progress = |sent: u64, _: u64| done.store(sent, Ordering::Relaxed);
+    let never = AtomicBool::new(false);
+    let opts = PutOptions { content_type: "image/x-test", metadata: &[], if_none_match: false, progress: Some(&progress), cancel: Some(&never) };
+    c.put_file_with("big", &src, &opts).unwrap();
+    assert_eq!(done.load(Ordering::Relaxed), data.len() as u64);
+    assert_eq!(s.object("big").map(|o| o.data.len()), Some(data.len()));
 }
 
 #[test]

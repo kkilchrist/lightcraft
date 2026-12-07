@@ -73,10 +73,11 @@ pub(crate) struct Request<'a> {
 /// A request body.
 pub(crate) enum Body<'a> {
     Empty,
-    /// The whole file, which must be `len` bytes long.
+    /// The whole file, which must be `len` bytes long. `progress` is told the bytes sent so far as they go.
     File {
         path: &'a Path,
         len: u64,
+        progress: Option<&'a dyn Fn(u64)>,
     },
 }
 
@@ -592,8 +593,8 @@ fn exchange(mut conn: Conn, t: &Target, head: &[u8], body: &Body, is_head: bool,
         e => Fail::Final(e),
     };
     conn.stream.write_all(head, limits).map_err(stale)?;
-    if let Body::File { path, len } = body
-        && let Err(e) = send_file(&mut conn, path, *len, limits, sent)
+    if let Body::File { path, len, progress } = body
+        && let Err(e) = send_file(&mut conn, path, *len, limits, sent, *progress)
     {
         // the server may have answered early (403, 412) and closed: that answer is the result
         if matches!(e, HttpError::Closed(_))
@@ -615,7 +616,7 @@ fn exchange(mut conn: Conn, t: &Target, head: &[u8], body: &Body, is_head: bool,
     read_head(conn, t, is_head, limits).map_err(Fail::Final)
 }
 
-fn send_file(conn: &mut Conn, path: &Path, len: u64, limits: &Limits, sent: &mut u64) -> Result<(), HttpError> {
+fn send_file(conn: &mut Conn, path: &Path, len: u64, limits: &Limits, sent: &mut u64, progress: Option<&dyn Fn(u64)>) -> Result<(), HttpError> {
     let mut f = File::open(path).map_err(|e| HttpError::File(format!("{}: {e}", path.display())))?;
     let mut buf = vec![0u8; 256 * 1024];
     while *sent < len {
@@ -626,6 +627,9 @@ fn send_file(conn: &mut Conn, path: &Path, len: u64, limits: &Limits, sent: &mut
         }
         conn.stream.write_all(buf.get(..n).unwrap_or_default(), limits)?;
         *sent += n as u64;
+        if let Some(p) = progress {
+            p(*sent);
+        }
     }
     Ok(())
 }
