@@ -173,6 +173,30 @@ impl crate::Session {
         self.reload_buckets();
     }
 
+    /// The approvals file of this computer ([`super::approvals`]).
+    pub fn bucket_approvals_file(&self) -> Option<std::path::PathBuf> {
+        self.bucket_machine().0.map(|d| super::approvals::file_in(&d))
+    }
+
+    /// The ids of the library's references this computer hasn't approved as they are now.
+    pub fn unapproved_bucket_refs(&self) -> Vec<String> {
+        let library = super::approvals::library_key(self);
+        let file = self.bucket_approvals_file();
+        self.bucket_refs
+            .iter()
+            .filter(|r| !file.as_deref().is_some_and(|f| super::approvals::is_approved(f, &library, r)))
+            .map(|r| r.id.clone())
+            .collect()
+    }
+
+    /// Record `r` (one of the library's references) as approved on this computer and use it.
+    pub fn approve_bucket_ref(&mut self, r: &super::BucketRef) -> Result<(), String> {
+        let file = self.bucket_approvals_file().ok_or("no settings folder on this computer to keep the approval in")?;
+        super::approvals::approve(&file, &super::approvals::library_key(self), r)?;
+        self.bucket_unapproved.retain(|id| *id != r.id);
+        Ok(())
+    }
+
     /// This computer's folder for its own bucket files, and whether the host chose it ([`super::machine::machine_dir`]).
     pub fn bucket_machine(&self) -> (Option<std::path::PathBuf>, bool) {
         super::machine::machine_dir(self.bucket_machine_dir.as_deref(), self.bucket_cache_dir.as_deref())
@@ -182,7 +206,9 @@ impl crate::Session {
     /// reference or setting changed). No effect without [`crate::Session::with_bucket`].
     pub fn reload_buckets(&mut self) {
         let Some(store) = &self.bucket else { return };
-        store.set_references(&self.bucket_refs);
+        let approved: Vec<super::BucketRef> = self.bucket_refs.iter().filter(|r| !self.bucket_unapproved.contains(&r.id)).cloned().collect();
+        store.set_references(&approved);
+        store.set_unapproved(&self.bucket_unapproved);
         let dir = self.bucket_cache_dir.clone().or_else(super::cache_root);
         let (machine, host) = self.bucket_machine();
         store.configure_cache(dir, super::machine::cache_limit_mb(machine.as_deref(), host).0);

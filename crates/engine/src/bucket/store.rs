@@ -230,6 +230,8 @@ pub struct BucketStore {
     uploads: Mutex<Option<Arc<dyn UploadQueue>>>,
     /// The credentials file in use instead of [`super::credentials_path`] (tests, scripts that pass one).
     credentials: Mutex<Option<PathBuf>>,
+    /// The library's references this computer hasn't approved: named in their refusals.
+    unapproved: RwLock<Vec<String>>,
 }
 
 /// A download's place in [`BucketStore::inflight`]: one download per photo at a time. The entry goes when the last
@@ -291,6 +293,7 @@ impl BucketStore {
             backoff: Mutex::new(OFFLINE_BACKOFF),
             uploads: Mutex::new(None),
             credentials: Mutex::new(None),
+            unapproved: RwLock::new(Vec::new()),
         }
     }
 
@@ -334,6 +337,11 @@ impl BucketStore {
         }
     }
 
+    /// The ids of the library's references that wait for this computer's approval (not in use: no request).
+    pub fn set_unapproved(&self, ids: &[String]) {
+        *self.unapproved.write().unwrap_or_else(PoisonError::into_inner) = ids.to_vec();
+    }
+
     pub fn references(&self) -> Vec<BucketRef> {
         let mut v: Vec<BucketRef> = self.refs.read().unwrap_or_else(PoisonError::into_inner).values().map(|r| r.reference.clone()).collect();
         v.sort_by(|a, b| a.id.cmp(&b.id));
@@ -352,12 +360,15 @@ impl BucketStore {
     }
 
     fn remote(&self, id: &str) -> Result<Arc<Remote>, String> {
-        self.refs
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(id)
-            .cloned()
-            .ok_or_else(|| format!("this library has no bucket reference `{id}` (bucket.references lists them)"))
+        if let Some(r) = self.refs.read().unwrap_or_else(PoisonError::into_inner).get(id) {
+            return Ok(r.clone());
+        }
+        if self.unapproved.read().unwrap_or_else(PoisonError::into_inner).iter().any(|u| u == id) {
+            return Err(format!(
+                "bucket reference `{id}` of this library isn't approved on this computer: connect it here first (bucket.approve or bucket.connect)"
+            ));
+        }
+        Err(format!("this library has no bucket reference `{id}` (bucket.references lists them)"))
     }
 
     /// `path` as people see it (`s3://bucket/key`).

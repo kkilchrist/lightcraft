@@ -563,6 +563,9 @@ pub struct Session {
     /// upload), as the host sets it; `None`: [`bucket::machine::machine_dir`] decides (the settings folder, or
     /// `bucket-machine` beside a cache folder the host chose).
     pub bucket_machine_dir: Option<std::path::PathBuf>,
+    /// Ids of the library's bucket references this computer hasn't approved (found in its prefs.json when it opened;
+    /// [`bucket::approvals`]): they make no request until `bucket.connect` or `bucket.approve`.
+    pub bucket_unapproved: Vec<String>,
     /// Reads originals from buckets: installed by [`Session::with_bucket`], shared with the file hooks it wraps.
     #[cfg(not(target_arch = "wasm32"))]
     pub bucket: Option<Arc<bucket::BucketStore>>,
@@ -704,6 +707,7 @@ impl Session {
             bucket_refs: Vec::new(),
             bucket_cache_dir: None,
             bucket_machine_dir: None,
+            bucket_unapproved: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             bucket: None,
             #[cfg(not(target_arch = "wasm32"))]

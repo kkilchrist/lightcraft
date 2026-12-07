@@ -20,6 +20,8 @@ pub use location::{BucketRef, Location, SCHEME, display_path, is_bucket_path, va
 pub use crate::media::{BUCKET_CANCELLED, BUCKET_OFFLINE, BUCKET_REMOTE};
 
 #[cfg(not(target_arch = "wasm32"))]
+pub mod approvals;
+#[cfg(not(target_arch = "wasm32"))]
 mod cache;
 #[cfg(not(target_arch = "wasm32"))]
 mod hooks;

@@ -403,8 +403,15 @@ fn lenient_buckets<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Resul
     let mut out: Vec<crate::bucket::BucketRef> = Vec::new();
     for v in values {
         match serde_json::from_value::<crate::bucket::BucketRef>(v) {
-            Ok(r) if crate::bucket::valid_ref_id(&r.id) && crate::bucket::valid_prefix(&r.prefix) && !out.iter().any(|o| o.id == r.id) => out.push(r),
-            Ok(r) => log::warn!("prefs.json buckets: skipped a reference with id `{}`", r.id),
+            Ok(r) if !crate::bucket::valid_ref_id(&r.id) => log::warn!("prefs.json buckets: skipped a reference with an invalid id `{}`", r.id),
+            Ok(r) if !crate::bucket::valid_prefix(&r.prefix) => {
+                log::warn!("prefs.json buckets: skipped reference `{}`: its prefix climbs out or holds control characters", r.id)
+            }
+            Ok(r) if r.provider.trim().is_empty() || r.bucket.trim().is_empty() => {
+                log::warn!("prefs.json buckets: skipped reference `{}`: it records no provider or bucket", r.id)
+            }
+            Ok(r) if out.iter().any(|o| o.id == r.id) => log::warn!("prefs.json buckets: skipped a second reference `{}`", r.id),
+            Ok(r) => out.push(r),
             Err(e) => log::warn!("prefs.json buckets: skipped an entry: {e}"),
         }
     }
@@ -927,8 +934,8 @@ impl Session {
         }
         self.refresh_view();
         self.bucket_refs = prefs.buckets;
-        #[cfg(not(target_arch = "wasm32"))]
-        self.reload_buckets();
+        // (used once the library is in place: their approval is per library folder)
+        self.bucket_unapproved = self.bucket_refs.iter().map(|r| r.id.clone()).collect();
         self.smart_previews_dir = prefs.smart_previews_dir.filter(|_| on_disk).map(PathBuf::from);
         if let Some(d) = &self.smart_previews_dir {
             self.media.smart_dir = Some(d.clone());
@@ -1023,6 +1030,13 @@ impl Session {
             folder,
             lock: lock.take(),
         });
+        // the library's bucket references wait for this computer's approval: a library is shared, its prefs.json isn't
+        // this computer's to trust
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.bucket_unapproved = self.unapproved_bucket_refs();
+            self.reload_buckets();
+        }
         // forget untouched Local records of folders not browsed for a while (journaled at once)
         if self.forget_local_days > 0 {
             let plan = self.forget_local(false, None);

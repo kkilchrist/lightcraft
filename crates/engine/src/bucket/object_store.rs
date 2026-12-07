@@ -99,15 +99,18 @@ pub(crate) fn profile_for(r: &BucketRef, name: &str, file: Option<&Path>) -> Res
     // (the error names the file and the profile, never a line of it)
     let mut p = lightcraft_bucket::load_profile(Some(&file), name).map_err(|e| format!("credentials: {e}"))?;
     p.prefix = None;
+    // a reference always records where it expects the bucket (bucket.connect does): one that doesn't is refused,
+    // never matched against whatever the profile says
+    if r.provider.trim().is_empty() || r.bucket.trim().is_empty() {
+        return Err(format!("bucket reference '{}' records no provider or bucket: connect it again on this computer (bucket.connect)", r.id));
+    }
     let actual = normal_endpoint(&p.endpoint_url().map_err(|e| e.to_string())?);
     let mismatch = |what: &str| format!("bucket reference '{}' doesn't match the credentials profile '{name}' on this computer ({what})", r.id);
-    if !r.provider.trim().is_empty() {
-        let provider = lightcraft_bucket::Provider::parse(r.provider.trim()).ok_or_else(|| mismatch("provider"))?;
-        if provider != p.provider {
-            return Err(mismatch("provider"));
-        }
+    let provider = lightcraft_bucket::Provider::parse(r.provider.trim()).ok_or_else(|| mismatch("provider"))?;
+    if provider != p.provider {
+        return Err(mismatch("provider"));
     }
-    if !r.bucket.trim().is_empty() && r.bucket.trim() != p.bucket {
+    if r.bucket.trim() != p.bucket {
         return Err(mismatch("bucket"));
     }
     // a recorded endpoint is compared as an address; none recorded stands for the provider's default one

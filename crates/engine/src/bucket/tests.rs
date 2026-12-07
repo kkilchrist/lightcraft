@@ -364,7 +364,7 @@ fn a_reference_cant_redirect_the_machines_credentials() {
     for same in [
         base.clone(),
         BucketRef { endpoint: Some("HTTPS://S3.US-WEST-2.AMAZONAWS.COM/".into()), ..base.clone() },
-        BucketRef { provider: String::new(), bucket: String::new(), ..base.clone() },
+        BucketRef { provider: "S3".into(), ..base.clone() },
     ] {
         assert_eq!(super::check_against_profile(&same, &creds), Ok(()), "{same:?}");
     }
@@ -375,12 +375,15 @@ fn a_reference_cant_redirect_the_machines_credentials() {
         BucketRef { endpoint: Some("http://127.0.0.1:9".into()), ..base.clone() },
         BucketRef { endpoint: Some("https://evil.example.com".into()), ..base.clone() },
         BucketRef { provider: "r2".into(), ..base.clone() },
+        // a reference that records no bucket or provider is refused, never matched to whatever the profile says
+        BucketRef { provider: String::new(), bucket: String::new(), ..base.clone() },
+        BucketRef { bucket: " ".into(), ..base.clone() },
     ] {
         let e = super::check_against_profile(&other, &creds).unwrap_err();
-        assert!(e.contains("doesn't match the credentials profile 's3-read'"), "{e}");
+        assert!(e.contains("doesn't match the credentials profile 's3-read'") || e.contains("records no provider or bucket"), "{e}");
         // the store refuses it the same way, without a request (an attempt would fail as unreachable instead)
         let e = store.check_reference(&other).map(|_| ()).unwrap_err();
-        assert!(e.contains("doesn't match"), "{e}");
+        assert!(e.contains("doesn't match") || e.contains("records no provider or bucket"), "{e}");
         assert_eq!(store.counters().snapshot().total.requests, 0);
     }
 }
@@ -549,4 +552,50 @@ fn the_cache_limit_is_the_machines_and_a_library_cant_set_it() {
     t.open_library(r.lib.join("Library"), false).unwrap();
     assert!(store.is_local(&path("lib/kept.jpg")), "nothing was evicted by the library's setting");
     assert_eq!(t.execute("bucket.cache", &json!({})).unwrap()["limitMb"], 777);
+}
+
+/// A reference found in a library's prefs.json makes no request on a computer that hasn't approved it (a shared or
+/// crafted library would otherwise use this computer's credentials): bucket.references says needsApproval, loads and
+/// listings are refused with the reason, and bucket.approve (checked against the profile, no request) lets it in. One
+/// that records no provider or bucket is skipped when the library opens.
+#[test]
+fn a_reference_from_a_library_waits_for_this_computers_approval() {
+    let mut r = rig("approval");
+    let creds = r.lib.join("credentials");
+    std::fs::write(&creds, "[test]\nprovider = s3\nregion = us-east-1\nbucket = photos-1\nkey_id = k\nsecret = s\n").unwrap();
+    r.fake.put("lib/a.jpg", jpeg(32, 24, 1));
+    r.s.save_prefs().unwrap();
+    let prefs_path = r.lib.join("Library").join("prefs.json");
+    let mut prefs: Value = serde_json::from_slice(&std::fs::read(&prefs_path).unwrap()).unwrap();
+    prefs["buckets"].as_array_mut().unwrap().push(json!({"id": "blank", "readProfile": "test"}));
+    std::fs::write(&prefs_path, serde_json::to_vec(&prefs).unwrap()).unwrap();
+    let (store, cache) = (r.store.clone(), r.lib.join("cache"));
+    drop(std::mem::take(&mut r.s));
+    // another computer's view: its own machine folder, no approvals
+    let mut t = Session::new().with_fs();
+    t.bucket_cache_dir = Some(cache);
+    t.bucket_machine_dir = Some(r.lib.join("other-machine"));
+    store.set_credentials_file(creds);
+    store.set_connector(r.fake.connector());
+    t.install_bucket(store.clone());
+    t.open_library(r.lib.join("Library"), false).unwrap();
+    assert!(t.bucket_refs.iter().all(|b| b.id != "blank"), "a reference with no provider or bucket is skipped");
+    let refs = t.execute("bucket.references", &json!({})).unwrap();
+    assert_eq!(refs["references"][0]["needsApproval"], true, "{refs}");
+    r.fake.clear_calls();
+    let e = t.execute("bucket.list", &json!({"ref": "main"})).unwrap_err().to_string();
+    assert!(e.contains("isn't approved on this computer"), "{e}");
+    assert!(store.fetch(&path("lib/a.jpg")).is_err());
+    assert!(r.fake.calls().is_empty(), "no request: {:?}", r.fake.calls());
+    let a = t.execute("bucket.approve", &json!({"ref": "main"})).unwrap();
+    assert_eq!(a["approved"], "main");
+    assert!(r.fake.calls().is_empty(), "approving makes no request");
+    assert_eq!(t.execute("bucket.references", &json!({})).unwrap()["references"][0]["needsApproval"], false);
+    t.execute("bucket.list", &json!({"ref": "main"})).unwrap();
+    // the approval is this computer's: it holds when the library opens again here
+    drop(t);
+    let mut u = Session::new().with_fs();
+    u.bucket_machine_dir = Some(r.lib.join("other-machine"));
+    u.open_library(r.lib.join("Library"), false).unwrap();
+    assert!(u.bucket_unapproved.is_empty(), "{:?}", u.bucket_unapproved);
 }

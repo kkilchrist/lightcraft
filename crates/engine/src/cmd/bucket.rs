@@ -86,8 +86,9 @@ fn connect(s: &mut Session, p: &Value) -> Result<Value> {
     r.region = Some(profile.region.clone()).filter(|v| !v.is_empty());
     r.endpoint = profile.endpoint.clone();
     let checked = BucketRef {
-        provider: stated.provider.clone(),
-        bucket: stated.bucket.clone(),
+        // (what the call doesn't state is the profile's, recorded as such)
+        provider: Some(stated.provider.clone()).filter(|v| !v.is_empty()).unwrap_or_else(|| r.provider.clone()),
+        bucket: Some(stated.bucket.clone()).filter(|v| !v.is_empty()).unwrap_or_else(|| r.bucket.clone()),
         // (an endpoint the call doesn't state isn't checked)
         endpoint: stated.endpoint.clone().or_else(|| r.endpoint.clone()),
         ..r.clone()
@@ -105,6 +106,8 @@ fn connect(s: &mut Session, p: &Value) -> Result<Value> {
     s.bucket_refs.push(r.clone());
     s.bucket_refs.sort_by(|a, b| a.id.cmp(&b.id));
     save_or_restore(s, |s| s.bucket_refs = before)?;
+    // connecting on this computer is its approval of the reference
+    s.approve_bucket_ref(&r).map_err(|e| bad(C, e))?;
     s.reload_buckets();
     Ok(json!({
         "reference": r,
@@ -120,8 +123,30 @@ fn disconnect(s: &mut Session, p: &Value) -> Result<Value> {
     let before = s.bucket_refs.clone();
     s.bucket_refs.retain(|o| o.id != r.id);
     save_or_restore(s, |s| s.bucket_refs = before)?;
+    if let Some(file) = s.bucket_approvals_file()
+        && let Err(e) = crate::bucket::approvals::forget(&file, &crate::bucket::approvals::library_key(s), &r.id)
+    {
+        log::warn!("bucket.disconnect: {e}");
+    }
+    s.bucket_unapproved.retain(|id| *id != r.id);
     s.reload_buckets();
     Ok(json!({"removed": r.id, "photos": photos_of(s, &r.id)}))
+}
+
+/// Approve one of the library's references on this computer as it is recorded (a library opened here for the first
+/// time, or one whose prefs.json changed): checked against the credentials profiles it names, without a request.
+fn approve(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "bucket.approve";
+    let r = reference(s, p, C)?;
+    let file =
+        s.bucket.as_ref().and_then(|st| st.credentials_file()).ok_or_else(|| bad(C, "no credentials file: set LIGHTCRAFT_BUCKET_CREDENTIALS"))?;
+    crate::bucket::check_against_profile(&r, &file).map_err(|e| bad(C, e))?;
+    if let Some(w) = &r.write_profile {
+        lightcraft_bucket::load_profile(Some(&file), w).map_err(|e| bad(C, format!("credentials (writeProfile): {e}")))?;
+    }
+    s.approve_bucket_ref(&r).map_err(|e| bad(C, e))?;
+    s.reload_buckets();
+    Ok(json!({"approved": r.id, "reference": r, "display": r.display(&r.prefix)}))
 }
 
 fn references(s: &mut Session, _: &Value) -> Result<Value> {
@@ -134,6 +159,7 @@ fn references(s: &mut Session, _: &Value) -> Result<Value> {
             v["display"] = json!(r.display(&r.prefix));
             v["photos"] = json!(photos_of(s, &r.id));
             v["offline"] = json!(store.as_ref().is_some_and(|st| st.in_backoff(&r.id)));
+            v["needsApproval"] = json!(s.bucket_unapproved.contains(&r.id));
             v
         })
         .collect();
@@ -926,11 +952,20 @@ pub fn specs() -> Vec<CommandSpec> {
             disconnect
         ),
         cmd!(
+            query "bucket.approve",
+            "Connect a Bucket on This Computer",
+            [],
+            None,
+            "{ref} — approves one of the library's bucket references on this computer as the library records it (a library from elsewhere, or one whose prefs.json changed: bucket.references says needsApproval). Its read profile must match the bucket it records (and its write profile must exist) in this computer's credentials file; no request is made. Recorded in bucket-approvals.json in this computer's settings folder, never in the library → {approved: id, reference, display}",
+            has_bucket,
+            approve
+        ),
+        cmd!(
             read "bucket.references",
             "Bucket References",
             [],
             None,
-            "{} → {references: [{id, provider, endpoint, region, bucket, prefix, readProfile, writeProfile, display, photos: n in the library, offline: bool (in the backoff after an unreachable answer)}], credentialsFile: path | null, profiles: [section names of the credentials file]}",
+            "{} → {references: [{id, provider, endpoint, region, bucket, prefix, readProfile, writeProfile, display, photos: n in the library, offline: bool (in the backoff after an unreachable answer), needsApproval: bool (found in the library's prefs.json, not approved on this computer: no request until bucket.approve or bucket.connect)}], credentialsFile: path | null, profiles: [section names of the credentials file]}",
             super::always,
             references
         ),
