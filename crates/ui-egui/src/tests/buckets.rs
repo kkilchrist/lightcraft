@@ -247,11 +247,13 @@ fn the_loupe_shows_the_download_and_offers_it_again_once_cancelled() {
     let downloading = r.h.step_until(T, |h| has(h, "loupe:bucket") && h.app.session.activity.list().iter().any(|t| t.kind == "bucketDownload"));
     assert!(downloading, "the download shows in the loupe and on the activity stack");
     assert!(matches!(state(&r, id), BucketState::Downloading { .. }));
-    let row = r.h.app.session.activity.list().into_iter().find(|t| t.kind == "bucketDownload").unwrap();
-    run(&mut r.h, "activity.cancel", json!({"id": row.id}));
-    r.fake.hold_downloads.store(false, Ordering::Relaxed);
+    // (each load that waits for the original has its row: all of them are stopped, as ✕ on each would)
+    for row in r.h.app.session.activity.list().into_iter().filter(|t| t.kind == "bucketDownload") {
+        run(&mut r.h, "activity.cancel", json!({"id": row.id}));
+    }
     let cancelled = r.h.step_until(T, |h| h.app.renderer.failure_of(Slot::Main, id) == Some(BUCKET_CANCELLED) && has(h, "loupe:bucket"));
     assert!(cancelled, "the cancel is said, with the way on: {:?}", r.h.app.renderer.failure_of(Slot::Main, id));
+    r.fake.hold_downloads.store(false, Ordering::Relaxed);
 
     // the pill's Download Original: downloaded this time, and the photo renders
     click(&mut r.h, "loupe:bucket");

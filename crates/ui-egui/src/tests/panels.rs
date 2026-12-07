@@ -231,7 +231,7 @@ fn folded_sections_of_an_older_settings_file_stay_folded() {
     assert!(ui.sidebar_section_collapsed("byDate") && ui.sidebar_section_collapsed("keywords") && !ui.sidebar_section_collapsed("albums"));
     let saved = serde_json::to_value(&ui).unwrap();
     assert!(saved.get("collapsedSidebar").is_none(), "{saved}");
-    assert_eq!(saved["sidebar"][2], json!({"id": "byDate", "hidden": false, "collapsed": true}));
+    assert_eq!(saved["sidebar"][3], json!({"id": "byDate", "hidden": false, "collapsed": true}), "after Albums, Local and Buckets");
 }
 
 /// Given a settings file whose sidebar arrangement is damaged, when it is loaded, then the rest of
@@ -573,6 +573,8 @@ fn a_section_moves_up_and_down_from_its_menu() {
     // (Local is not on every platform: taken out, so the same sections are there everywhere)
     exec(&mut h, "view.sidebarSection", json!({"section": "local", "show": false}));
     exec(&mut h, "view.sidebarSection", json!({"section": "folders", "show": false}));
+    // (Buckets too: a session without a bucket store doesn't draw it, so a move past it would show nothing)
+    exec(&mut h, "view.sidebarSection", json!({"section": "buckets", "show": false}));
     assert_eq!(sections_drawn(&h), ["albums", "byDate", "keywords"]);
     right_click(&mut h, "sidebarSection:keywords");
     click(&mut h, "sidebarMenu:moveUp");

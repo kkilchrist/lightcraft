@@ -131,6 +131,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "file.addFolder",
             "@Import from Device",
             "file.importLightroom",
+            "dialog.connectBucket",
             "---",
             "app.newLibrary",
             "app.openLibrary",
