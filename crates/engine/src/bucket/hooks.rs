@@ -166,6 +166,9 @@ impl crate::Session {
             Ok(info)
         }) as FileProbe);
 
+        let uploads = super::Uploads::new(store.clone(), self.activity.clone());
+        store.register_upload_queue(Arc::new(uploads.clone()));
+        self.bucket_uploads = Some(uploads);
         self.bucket = Some(store);
         self.reload_buckets();
     }
@@ -177,6 +180,10 @@ impl crate::Session {
         store.set_references(&self.bucket_refs);
         let dir = self.bucket_cache_dir.clone().or_else(super::cache_root);
         store.configure_cache(dir, self.bucket_cache_mb.unwrap_or(super::cache::DEFAULT_LIMIT_MB));
+        // originals pinned for their upload resume (or wait, saying why) with this library's references
+        if let Some(u) = &self.bucket_uploads {
+            u.reload();
+        }
         // what was answered before is stale: ask the probe again
         let probe = self.media.availability.probe();
         self.media.availability.set_probe(probe);

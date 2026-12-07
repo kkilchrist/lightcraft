@@ -1,0 +1,296 @@
+//! `bucket.import` and the upload queue against the in-memory bucket ([`super::fake::FakeBucket`]): nothing is read
+//! from the bucket for an import, the photo works at once from its pinned original, the states it goes through, the
+//! pin while it waits, restarts, a missing write profile, duplicates, failures and cancelling.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use lightcraft_catalog::PhotoId;
+use lightcraft_codecs::{ChromaSubsampling, EncodeImage, EncodeMeta, Samples, encode_jpeg};
+use serde_json::{Value, json};
+
+use super::fake::{Call, FakeBucket};
+use super::{BucketRef, BucketState, BucketStore, Connector, ObjectStore};
+use crate::Session;
+
+fn reference() -> BucketRef {
+    BucketRef {
+        id: "main".into(),
+        provider: "s3".into(),
+        bucket: "photos-1".into(),
+        prefix: "lib/".into(),
+        read_profile: "read".into(),
+        write_profile: Some("upload".into()),
+        ..Default::default()
+    }
+}
+
+/// A connector to `fake` that refuses the write profile while `write_ok` is down (as a credentials file without it).
+fn connector(fake: &Arc<FakeBucket>, write_ok: &Arc<AtomicBool>) -> Connector {
+    let (fake, ok) = (fake.clone(), write_ok.clone());
+    Arc::new(move |r: &BucketRef, _| {
+        if r.read_profile == "upload" && !ok.load(Ordering::Relaxed) {
+            return Err("credentials: no profile 'upload' in /x/credentials".to_string());
+        }
+        Ok(fake.clone() as Arc<dyn ObjectStore>)
+    })
+}
+
+struct Rig {
+    s: Session,
+    store: Arc<BucketStore>,
+}
+
+/// A session on the library in `dir` (created when new), its cache in `dir/cache`, reaching `fake`.
+fn session(dir: &Path, fake: &Arc<FakeBucket>, write_ok: &Arc<AtomicBool>) -> Rig {
+    let mut s = Session::new().with_fs();
+    s.open_library(dir.join("Library"), false).unwrap();
+    let store = Arc::new(BucketStore::with_connector(s.activity.clone(), connector(fake, write_ok)));
+    s.install_bucket(store.clone());
+    s.bucket_refs = vec![reference()];
+    s.bucket_cache_dir = Some(dir.join("cache"));
+    s.reload_buckets();
+    Rig { s, store }
+}
+
+fn jpeg(w: u32, h: u32, seed: u32) -> Vec<u8> {
+    let rgb: Vec<u8> = (0..w * h * 3).map(|i| ((i * 13 + seed * 7) % 251) as u8).collect();
+    encode_jpeg(&EncodeImage::new(w, h, 3, Samples::U8(&rgb)), 90, ChromaSubsampling::S420, &EncodeMeta::default()).unwrap()
+}
+
+/// A folder of `n` JPEGs of their own content.
+fn photos(dir: &Path, n: u32) -> PathBuf {
+    let src = dir.join("card");
+    std::fs::create_dir_all(&src).unwrap();
+    for i in 0..n {
+        std::fs::write(src.join(format!("IMG_{i:04}.JPG")), jpeg(96, 64, i + 1)).unwrap();
+    }
+    src
+}
+
+fn import(s: &mut Session, paths: &[&Path], extra: Value) -> Value {
+    let mut p = json!({"ref": "main", "paths": paths.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>()});
+    if let (Some(o), Some(e)) = (p.as_object_mut(), extra.as_object()) {
+        o.extend(e.clone());
+    }
+    s.execute("bucket.import", &p).unwrap()
+}
+
+fn uploads(s: &mut Session, p: Value) -> Value {
+    s.execute("bucket.uploads", &p).unwrap()
+}
+
+fn ids(r: &Value) -> Vec<PhotoId> {
+    r["imported"].as_array().unwrap().iter().map(|v| PhotoId(v.as_u64().unwrap())).collect()
+}
+
+fn path_of(s: &Session, id: PhotoId) -> String {
+    match &s.catalog.photo(id).unwrap().source {
+        lightcraft_catalog::Source::File { path } => path.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn no_reads(fake: &FakeBucket) {
+    assert!(!fake.calls().iter().any(|c| matches!(c, Call::Whole(_) | Call::Range { .. } | Call::List(_))), "{:?}", fake.calls());
+}
+
+fn until(mut f: impl FnMut() -> bool) -> bool {
+    (0..2000).any(|_| {
+        if f() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        false
+    })
+}
+
+/// An import with upload reads nothing from the bucket: the photos (named as their files), thumbnails and smart
+/// previews come from the local files, pinned in the cache; they render while the upload is held; the state goes
+/// pendingUpload/uploading → local, the objects are in the bucket under content names and a manifest follows.
+#[test]
+fn an_import_with_upload_reads_nothing_from_the_bucket_and_works_at_once() {
+    let dir = crate::tests_xmp::temp_dir("bucket-import");
+    let (fake, ok) = (FakeBucket::new(), Arc::new(AtomicBool::new(true)));
+    let mut r = session(&dir, &fake, &ok);
+    let src = photos(&dir, 3);
+    fake.hold_uploads.store(true, Ordering::Relaxed);
+    let out = import(&mut r.s, &[&src], json!({"smartPreviews": true}));
+    let ids = ids(&out);
+    assert_eq!(ids.len(), 3, "{out}");
+    assert_eq!(out["smartPreviews"]["built"], 3, "{out}");
+    assert!(out["undo"].as_str().unwrap().contains("ever deleted"));
+    // named as the files were; at their content's key
+    let ph = r.s.catalog.photo(ids[0]).unwrap();
+    assert!(ph.file_name.starts_with("IMG_"), "{}", ph.file_name);
+    let path = path_of(&r.s, ids[0]);
+    assert!(path.starts_with("bucket://main/lib/originals/") && path.ends_with(".jpg"), "{path}");
+    // waiting or being uploaded; pinned; renders from the cache with the bucket held
+    let states: Vec<BucketState> = ids.iter().map(|id| r.store.state(&path_of(&r.s, *id))).collect();
+    assert!(states.iter().all(|s| matches!(s, BucketState::PendingUpload | BucketState::Uploading { .. })), "{states:?}");
+    assert!(until(|| ids.iter().any(|id| matches!(r.store.state(&path_of(&r.s, *id)), BucketState::Uploading { .. }))));
+    assert!(r.s.activity.list().iter().any(|t| t.kind == "bucketUpload"));
+    r.s.media.forget(ids[0]);
+    r.s.render_now(ids[0], 48, 32).expect("renders from the pinned original");
+    no_reads(&fake);
+    // released: verified, unpinned, local
+    fake.hold_uploads.store(false, Ordering::Relaxed);
+    let u = uploads(&mut r.s, json!({"wait": true}));
+    assert_eq!((u["pending"].as_u64(), u["finished"].as_bool()), (Some(0), Some(true)), "{u}");
+    for id in &ids {
+        let p = path_of(&r.s, *id);
+        assert_eq!(r.store.state(&p), BucketState::Local);
+        assert!(fake.has(super::Location::parse(&p).unwrap().key.as_str()));
+    }
+    assert!(until(|| uploads(&mut r.s, json!({}))["imports"].as_array().is_some_and(|a| !a.is_empty())));
+    let report = &uploads(&mut r.s, json!({}))["imports"][0];
+    assert_eq!(report["uploaded"], 3, "{report}");
+    let manifest = report["manifest"].as_str().unwrap().to_string();
+    assert!(manifest.starts_with("lib/manifests/") && fake.has(&manifest), "{manifest}");
+    no_reads(&fake);
+    assert!(until(|| !r.s.activity.list().iter().any(|t| t.kind == "bucketUpload")), "the row goes when the uploads end");
+    drop(r);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A pinned original is never evicted while it waits, even far past the cache's limit; once verified it is.
+#[test]
+fn a_pinned_original_outlives_the_cache_limit_until_its_upload() {
+    let dir = crate::tests_xmp::temp_dir("bucket-import-pin");
+    let (fake, ok) = (FakeBucket::new(), Arc::new(AtomicBool::new(true)));
+    let mut r = session(&dir, &fake, &ok);
+    r.s.execute("bucket.cache", &json!({"limitMb": 0})).unwrap();
+    let src = photos(&dir, 2);
+    fake.hold_uploads.store(true, Ordering::Relaxed);
+    let ids = ids(&import(&mut r.s, &[&src], json!({})));
+    // a download makes the cache evict down to its limit: the pinned files stay
+    fake.put("lib/other.jpg", jpeg(32, 32, 9));
+    let _ = r.store.fetch(&super::Location::new("main", "lib/other.jpg").to_path());
+    let ev = r.s.execute("bucket.evict", &json!({})).unwrap();
+    assert!(ev["kept"].as_array().unwrap().iter().filter(|k| k["reason"] == "pendingUpload").count() == 2, "{ev}");
+    assert!(ids.iter().all(|id| r.store.is_local(&path_of(&r.s, *id))));
+    fake.hold_uploads.store(false, Ordering::Relaxed);
+    uploads(&mut r.s, json!({"wait": true}));
+    let ev = r.s.execute("bucket.evict", &json!({})).unwrap();
+    assert!(ev["evicted"].as_u64().unwrap() >= 2, "{ev}");
+    assert!(ids.iter().all(|id| !r.store.is_local(&path_of(&r.s, *id))));
+    drop(r);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Without the write profile on this computer the uploads wait, saying why; a later session with it (a restart)
+/// resumes them from the cache, writes the import's manifest, and nothing was read from the bucket.
+#[test]
+fn uploads_wait_for_a_write_profile_and_resume_after_a_restart() {
+    let dir = crate::tests_xmp::temp_dir("bucket-import-restart");
+    let (fake, ok) = (FakeBucket::new(), Arc::new(AtomicBool::new(false)));
+    let mut r = session(&dir, &fake, &ok);
+    let src = photos(&dir, 2);
+    let ids = ids(&import(&mut r.s, &[&src], json!({})));
+    assert!(until(|| uploads(&mut r.s, json!({}))["uploads"].as_array().unwrap().iter().all(|u| u["state"] == "waiting")));
+    let u = uploads(&mut r.s, json!({}));
+    assert_eq!(u["pending"], 2);
+    assert!(u["uploads"][0]["reason"].as_str().unwrap().contains("upload"), "{u}");
+    assert!(ids.iter().all(|id| r.store.state(&path_of(&r.s, *id)) == BucketState::PendingUpload));
+    assert_eq!(fake.puts(), 0);
+    // a library whose reference of the same id is another bucket never gets them
+    ok.store(true, Ordering::Relaxed);
+    r.s.bucket_refs = vec![BucketRef { bucket: "photos-2".into(), ..reference() }];
+    r.s.reload_buckets();
+    let u = uploads(&mut r.s, json!({"wait": true}));
+    assert!(u["uploads"].as_array().unwrap().iter().all(|x| x["reason"].as_str().is_some_and(|t| t.contains("belongs to"))), "{u}");
+    assert_eq!(fake.puts(), 0);
+    ok.store(false, Ordering::Relaxed);
+    r.s.bucket_refs = vec![reference()];
+    r.s.reload_buckets();
+    let paths: Vec<String> = ids.iter().map(|id| path_of(&r.s, *id)).collect();
+    drop(r);
+    // the next session has the profile
+    ok.store(true, Ordering::Relaxed);
+    let mut r = session(&dir, &fake, &ok);
+    let u = uploads(&mut r.s, json!({"wait": true}));
+    assert_eq!(u["pending"], 0, "{u}");
+    assert_eq!(fake.puts(), 3, "two originals and the manifest: {:?}", fake.calls());
+    for p in &paths {
+        assert_eq!(r.store.state(p), BucketState::Local);
+    }
+    assert!(until(|| uploads(&mut r.s, json!({}))["imports"][0]["manifest"].is_string()), "the import's manifest survives the restart");
+    no_reads(&fake);
+    drop(r);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file already in the library is a duplicate and isn't uploaded again; nor is a second copy in the same import.
+#[test]
+fn a_duplicate_is_reported_and_not_uploaded_again() {
+    let dir = crate::tests_xmp::temp_dir("bucket-import-dup");
+    let (fake, ok) = (FakeBucket::new(), Arc::new(AtomicBool::new(true)));
+    let mut r = session(&dir, &fake, &ok);
+    let src = photos(&dir, 1);
+    import(&mut r.s, &[&src], json!({"wait": true}));
+    let puts = fake.puts();
+    let copy = dir.join("copy");
+    std::fs::create_dir_all(&copy).unwrap();
+    std::fs::copy(src.join("IMG_0000.JPG"), copy.join("renamed.jpg")).unwrap();
+    let out = import(&mut r.s, &[&src, &copy], json!({"wait": true}));
+    assert!(out["imported"].as_array().unwrap().is_empty(), "{out}");
+    assert_eq!(out["duplicates"].as_array().unwrap().len(), 2, "{out}");
+    assert_eq!(out["uploads"]["queued"], 0);
+    assert_eq!(fake.puts(), puts, "nothing uploaded again");
+    assert!(out["files"][0]["upload"]["state"] == "duplicate", "{out}");
+    drop(r);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A failing upload is reported with its error and stays pinned; a retry finishes it.
+#[test]
+fn a_failed_upload_is_reported_and_retried() {
+    let dir = crate::tests_xmp::temp_dir("bucket-import-fail");
+    let (fake, ok) = (FakeBucket::new(), Arc::new(AtomicBool::new(true)));
+    let mut r = session(&dir, &fake, &ok);
+    let src = photos(&dir, 1);
+    fake.fail_uploads.store(true, Ordering::Relaxed);
+    let out = import(&mut r.s, &[&src], json!({"wait": true}));
+    assert_eq!(out["files"][0]["upload"]["state"], "failed", "{out}");
+    assert!(out["files"][0]["upload"]["error"].as_str().unwrap().contains("500"), "{out}");
+    let u = uploads(&mut r.s, json!({}));
+    assert_eq!(u["uploads"][0]["state"], "failed");
+    let id = PhotoId(out["imported"][0].as_u64().unwrap());
+    assert_eq!(r.store.state(&path_of(&r.s, id)), BucketState::PendingUpload);
+    fake.fail_uploads.store(false, Ordering::Relaxed);
+    let u = uploads(&mut r.s, json!({"retry": true, "wait": true}));
+    assert_eq!((u["retried"].as_u64(), u["pending"].as_u64()), (Some(1), Some(0)), "{u}");
+    assert_eq!(r.store.state(&path_of(&r.s, id)), BucketState::Local);
+    drop(r);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Cancelling the `bucketUpload` row stops the uploads; they stay pinned, listed as cancelled, until a retry.
+#[test]
+fn cancelling_the_upload_row_keeps_the_originals_pinned() {
+    let dir = crate::tests_xmp::temp_dir("bucket-import-cancel");
+    let (fake, ok) = (FakeBucket::new(), Arc::new(AtomicBool::new(true)));
+    let mut r = session(&dir, &fake, &ok);
+    let src = photos(&dir, 6);
+    fake.hold_uploads.store(true, Ordering::Relaxed);
+    let ids = ids(&import(&mut r.s, &[&src], json!({})));
+    let row = (0..2000)
+        .find_map(|_| {
+            std::thread::sleep(Duration::from_millis(5));
+            r.s.activity.list().into_iter().find(|t| t.kind == "bucketUpload")
+        })
+        .expect("an upload row");
+    r.s.activity.cancel(row.id).unwrap();
+    let u = uploads(&mut r.s, json!({"wait": true}));
+    assert_eq!(u["pending"], 6, "{u}");
+    assert!(u["uploads"].as_array().unwrap().iter().all(|x| x["state"] == "cancelled"), "{u}");
+    assert!(ids.iter().all(|id| r.store.state(&path_of(&r.s, *id)) == BucketState::PendingUpload));
+    assert!(fake.calls().iter().all(|c| !matches!(c, Call::Put(k) if fake.has(k))), "nothing reached the bucket");
+    fake.hold_uploads.store(false, Ordering::Relaxed);
+    let u = uploads(&mut r.s, json!({"retry": true, "wait": true}));
+    assert_eq!(u["pending"], 0, "{u}");
+    drop(r);
+    let _ = std::fs::remove_dir_all(&dir);
+}

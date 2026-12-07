@@ -564,6 +564,9 @@ pub struct Session {
     /// Reads originals from buckets: installed by [`Session::with_bucket`], shared with the file hooks it wraps.
     #[cfg(not(target_arch = "wasm32"))]
     pub bucket: Option<Arc<bucket::BucketStore>>,
+    /// The upload queue of `bucket.import`, registered with [`Session::bucket`]'s store.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub bucket_uploads: Option<bucket::Uploads>,
 }
 
 impl Default for Session {
@@ -701,6 +704,8 @@ impl Session {
             bucket_cache_dir: None,
             #[cfg(not(target_arch = "wasm32"))]
             bucket: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            bucket_uploads: None,
         }
     }
 

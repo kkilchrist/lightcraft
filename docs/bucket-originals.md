@@ -3,8 +3,9 @@
 A library can keep photos whose original is an object in a bucket you own: AWS S3, Cloudflare R2, Backblaze B2 or
 another S3-compatible service. The catalog, edits, thumbnails and smart previews stay on this computer; the
 original is read from the bucket only when it is needed, in part (headers, embedded previews) or whole (into a
-local cache of originals). This is the read side: adding photos that are already in a bucket ("adopting" it).
-Uploading originals into a bucket is not built yet (see [Not yet](#not-yet)).
+local cache of originals). Photos get there two ways: adding photos that are already in a bucket ("adopting" it,
+`bucket.add`), or importing local files while their originals are copied into the bucket (`bucket.import`, see
+[Importing with upload](#importing-with-upload)).
 
 Native builds only (desktop app, `lightcraft-cli`, MCP). The browser build has no bucket support.
 
@@ -116,6 +117,85 @@ again. Smart previews and cached originals keep working meanwhile.
 | `pendingUpload` | In the cache waiting for its upload (pinned). |
 | `uploading` | Being uploaded: `done`, `total` bytes (with an upload queue registered). |
 | `unreachable` | The reference is in its backoff after an unreachable answer. |
+
+## Importing with upload
+
+`bucket.import` imports local files (files and folders, folders walked as `library.import` walks them) as photos
+whose original is an object the import puts in the bucket:
+
+1. Each file is read once for its size, SHA-256 and MD5.
+2. Its catalog path is the object it will be: `bucket://<reference>/<prefix>originals/<first 2 hex of the
+   SHA-256>/<SHA-256>.<extension in lower case>` (no `.<extension>` when the name has none of plain letters and
+   digits). The photo keeps its file name (`IMG_0001.JPG`); the key never holds any of it.
+3. The file is copied into the cache of originals and pinned (`pendingUpload`): never evicted, whatever the cache's
+   limit, until its upload is verified.
+4. The normal import runs on those paths (mode add: presets, keywords, duplicates, one undo step). Everything it
+   reads (the header, the thumbnail, the metadata, and with `smartPreviews: true` the smart preview) comes from the
+   pinned copy: no request to the bucket. The photo is usable at once.
+5. The upload runs in the background (below). Once the object is verified the pin comes off and the copy stays in the
+   cache as an ordinary original (`local`), evicted like any other when the cache is over its limit.
+
+A file whose content is already in the library has the same object name, so it is a duplicate (`reason: path`, or
+`content` for a second copy in the same import) and is not uploaded again. Files the import doesn't add (failed,
+duplicates) give their pins back.
+
+Undo of the import removes the photos from the library only. Uploads already queued go on, and nothing in the bucket
+is ever deleted (no command deletes an object; the client has no delete).
+
+### The upload queue
+
+At most 4 uploads at once, with one `bucketUpload` row on the activity stack (Unit bytes, the file being sent as its
+detail, cancellable) while any runs. For each original:
+
+- The object is looked up first with the reference's read profile (`HEAD`): one there with the same size, and the same
+  MD5 when its ETag is one, is the same file (same name, same content) and counts as `skipped`. One that differs is a
+  conflict and is never replaced.
+- The upload is signed with the reference's write profile. On S3 and R2 it also carries `If-None-Match: *`, so the
+  service itself refuses to replace an object; B2 answers that header with 501, so it is never sent there (the lookup
+  before is what keeps an object on B2).
+- After it, the object is looked up again with the read profile: its size must be the file's, and its ETag, when it is
+  an MD5 (a simple upload on S3, R2 and B2), the file's MD5. Then it is unpinned.
+- Requests are counted in `bucket.stats` under the labels `upload` (the uploads) and `upload:verify` (the lookups).
+
+The queue keeps what it knows of each file (original name, capture date, size, SHA-256, its import and the bucket it
+goes to) in `uploads.json` in the cache folder, beside the pins (both are per machine). When a library opens, every
+original pinned for its upload is queued again: uploads resume after a restart. One that can't start waits, with the
+reason in `bucket.uploads`: the library has no reference of that id, the reference has no write profile, the
+credentials file on this computer lacks it, or the reference of that id is now another bucket (an upload never goes
+to another library's bucket). Failed and cancelled uploads stay pinned and are tried again with
+`bucket.uploads {"retry": true}` or when the library next opens.
+
+### Object metadata
+
+| `x-amz-meta-` | Value |
+|---|---|
+| `original-name` | The file name, `%XX`-encoded outside printable ASCII and for `%` itself (UTF-8 bytes), at most 1 KB |
+| `capture-date` | The capture time as the catalog has it (`2026-12-07T10:00:00`), when known |
+| `content-sha256` | The SHA-256 of the bytes (also the object's name) |
+
+### Manifests
+
+When every file of an import is in the bucket (uploaded or found there), and at least one was uploaded, one manifest
+is written last: `<prefix>manifests/<UTC time, YYYYMMDDTHHMMSSZ>-<8 hex>.json`, never over an existing object (the
+same conditional write and lookup as originals). A re-run of the same import uploads nothing and writes none.
+
+```json
+{"format": "lightcraft-upload-manifest", "version": 1, "id": "6ba5d31c", "created": "2026-12-07T11:35:24Z",
+ "files": [{"key": "photos/originals/52/52a3…9645.arw", "name": "DSC00001.ARW", "size": 41323520,
+            "sha256": "52a3…9645", "captured": "2026-12-02T21:34:10"}]}
+```
+
+An import with a file that failed writes its manifest once a retry has put that file in the bucket (in that session or
+a later one).
+
+### Providers
+
+- **B2** has no conditional writes (`If-None-Match: *` answers 501): never sent; existence is checked with the read
+  profile instead, so a B2 reference needs a read profile that can `HEAD` the prefix. A B2 key with `writeFiles` can
+  also hide files (B2's own "hide" marker makes an object look deleted): give the upload key only what it needs and
+  keep versions on the bucket.
+- **R2** has no write-only token: its read-and-write token can read too. The read profile still does the lookups.
+- **S3**: an upload key can be write-only (`s3:PutObject` on the prefix); the lookups use the read profile.
 
 ## Errors a frontend matches
 
@@ -236,6 +316,53 @@ undo step). `keys` names objects; without it, the photo objects under `prefix` (
 `route` is how the file was described: `header` (a HEIF's boxes, ranged), `planned` (a raw's headers, ranged),
 `whole` (downloaded into the cache), `null` when it was not read (a duplicate). `bytes` is what was read for it.
 
+### `cmd:bucket.import`
+
+Imports local files with their originals uploaded to the reference's bucket ([Importing with
+upload](#importing-with-upload)). `ref` must have a `writeProfile`. Optional: `preset`, `keywords`,
+`smartPreviews` (build them now, from the local files), `wait` (return once the uploads are done, at most `timeoutS`,
+default 3600). A `bucketImport` row counts the files hashed and the import, and can stop it.
+
+```json
+→ {"ref": "main", "paths": ["/Volumes/Card/DCIM/100MSDCF"], "smartPreviews": true, "wait": true}
+← {"imported": [41, 42], "duplicates": [], "restored": [], "failed": [],
+   "files": [{"source": "/Volumes/Card/DCIM/100MSDCF/DSC00001.ARW",
+              "path": "bucket://main/photos/originals/52/52a3…9645.arw",
+              "key": "photos/originals/52/52a3…9645.arw",
+              "location": "s3://my-photos/photos/originals/52/52a3…9645.arw",
+              "id": 41, "size": 41323520, "sha256": "52a3…9645", "upload": {"state": "inBucket"}}],
+   "skipped": {"unreadable": 0, "unsupported": 0},
+   "uploads": {"batch": "18a2f…", "queued": 2, "finished": true,
+               "report": {"batch": "18a2f…", "uploaded": 2, "skipped": 0,
+                          "manifest": "photos/manifests/20261207T113524Z-6ba5d31c.json", "manifestError": null}},
+   "smartPreviews": {"built": 2, "repaired": 0, "refreshed": 0, "staleKept": 0, "newerKept": 0, "removed": 0, "failed": 0},
+   "cancelled": false,
+   "undo": "undo removes the photos from the library only: uploads already queued go on, and nothing in the bucket is ever deleted"}
+```
+
+`upload.state` of each file: `queued`, `uploading` (`done`, `total`), `waiting` (`reason`), `failed` (`error`),
+`cancelled`, `inBucket` (verified), `duplicate` (the library had it: nothing uploaded), `notImported` (the import
+didn't add it). `duplicates` entries carry `source` (the local file) beside the import's `path`, `existing` and
+`reason`. Errors: no `writeProfile`, no paths, a `bucket://` path (that is `bucket.add`), no cache folder on this
+machine.
+
+### `cmd:bucket.uploads`
+
+The uploads not yet verified, with their state; `retry` (`true`, or a list of catalog paths) queues failed, cancelled
+and waiting ones again; `wait` returns once none is queued or running (at most `timeoutS`). An upload leaves the list
+once its object is verified. `imports` lists the imports whose files were all tried in this session.
+
+```json
+→ {"retry": true, "wait": true}
+← {"retried": 1, "finished": true, "pending": 1,
+   "uploads": [{"path": "bucket://main/photos/originals/f7/f7ee…4809.hif",
+                "location": "s3://my-photos/photos/originals/f7/f7ee…4809.hif", "name": "DSC00002.HIF",
+                "size": 5521408, "batch": "18a2f…", "state": "waiting",
+                "reason": "credentials: no profile 's3-upload' in /Users/me/.config/lightcraft/bucket-credentials"}],
+   "imports": [{"batch": "18a2f…", "uploaded": 11, "skipped": 0,
+                "manifest": "photos/manifests/20261207T113524Z-6ba5d31c.json", "manifestError": null}]}
+```
+
 ### `cmd:bucket.status`
 
 ```json
@@ -289,7 +416,7 @@ The folder is not a library setting (`dir` is refused): set `LIGHTCRAFT_BUCKET_C
 
 Requests and bytes since the session started (or the last `reset`), in total, per operation and label, and for
 ranged reads the bytes fetched against the opened objects' sizes. Labels: `list`, `probe:<ext>`,
-`thumbnail:<ext>`, `preview:<ext>`, `original:<ext>`, `other`.
+`thumbnail:<ext>`, `preview:<ext>`, `original:<ext>`, `upload`, `upload:verify`, `other`.
 
 ```json
 → {"reset": true}
@@ -311,15 +438,16 @@ what the grid would show and what it cost.
 ← {"id": 41, "ok": true, "width": 256, "height": 171, "source": "embedded", "ms": 410}
 ```
 
-## For an uploader and a UI
+## For a UI
 
-- Pinning: `BucketStore::pin_pending_upload(path, src)` copies `src` into the cache as the original of `path`,
-  pinned (never evicted, state `pendingUpload`); `unpin(path)` once the object is verified in the bucket;
-  `pending_uploads()` lists the pinned paths (they survive a restart through `index.json`).
-- Progress: `register_upload_queue(Arc<dyn UploadQueue>)`. The queue reports `progress(path) -> (done, total)`
-  for `uploading`, and `resume(paths)` is handed the pending paths when it is registered.
-- A UI reads `bucket.status` for badges (no request), matches the three sentinels for its own text and icons, and
-  shows activity rows `bucketDownload` (Unit bytes), `bucketFetch` and `bucketAdd`.
+- Badges: `bucket.status` (from memory, no request): `pendingUpload` (in the cache, waiting), `uploading` (`done`,
+  `total` bytes), `local`, `remote`, `downloading`, `unreachable`.
+- Activity rows: `bucketImport` (Unit count: files hashed, then the import; cancellable), `bucketUpload` (Unit bytes
+  over all the queued uploads, the file being sent as its detail; cancelling stops every upload, which stay pinned as
+  `cancelled`), `bucketDownload` (bytes), `bucketFetch`, `bucketAdd`.
+- An uploads list: `bucket.uploads` (state, reason or error per file; `retry`), and its `imports` for the manifests.
+- Pinning (engine): `BucketStore::pin_pending_upload(path, src)`, `unpin(path)`, `pending_uploads()` (they survive a
+  restart through `index.json`); the queue is `bucket::Uploads`, registered as the store's `UploadQueue`.
 
 ## In the window
 
@@ -360,7 +488,9 @@ has none, so none of this shows there.
 
 ## Not yet
 
-- Importing local files with an upload (`bucket.import`), the upload queue, manifests.
+- Multipart uploads: each original is one `PUT` (S3 takes up to 5 GB in one; larger files fail).
+- Uploading from the import dialog or with `library.import`: only `bucket.import` uploads.
+- A window for uploads: `bucket.import` and `bucket.uploads` are commands only; the window shows their states and progress.
 - An export from the smart preview when the bucket can't be reached (there is no proxy-size export option yet).
 - Writing XMP sidecars into the bucket.
 - The object index is kept in memory only: after a restart the first read of each object asks for its size.

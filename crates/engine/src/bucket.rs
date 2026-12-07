@@ -27,6 +27,8 @@ mod hooks;
 mod object_store;
 #[cfg(not(target_arch = "wasm32"))]
 mod store;
+#[cfg(not(target_arch = "wasm32"))]
+mod uploads;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use cache::Pin;
@@ -34,6 +36,8 @@ pub use cache::Pin;
 pub use object_store::{CREDENTIALS_ENV, Connector, ObjectStore, check_against_profile, connector_with_file, credentials_path, default_connector};
 #[cfg(not(target_arch = "wasm32"))]
 pub use store::{BucketState, BucketStore, CacheReport, Lease, OFFLINE_BACKOFF, ObjectInfo, ProbeRoute, RangedTally, UploadQueue};
+#[cfg(not(target_arch = "wasm32"))]
+pub use uploads::{BatchReport, JobState, PARALLEL as UPLOAD_PARALLEL, UploadInfo, Uploads};
 
 #[cfg(any(test, feature = "test-support"))]
 #[cfg(not(target_arch = "wasm32"))]
@@ -41,6 +45,9 @@ pub mod fake;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_upload;
 
 thread_local! {
     static NO_DOWNLOADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

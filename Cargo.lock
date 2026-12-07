@@ -5892,6 +5892,7 @@ dependencies = [
  "jiff",
  "libc",
  "lightcraft-bucket",
+ "lightcraft-bucket-upload",
  "lightcraft-catalog",
  "lightcraft-codecs",
  "lightcraft-color",

@@ -718,6 +718,60 @@ impl BucketStore {
         v
     }
 
+    /// The reference `id` in use, when there is one.
+    pub fn reference(&self, id: &str) -> Option<BucketRef> {
+        self.remote(id).ok().map(|r| r.reference.clone())
+    }
+
+    /// The read client of reference `id` (the one loads use), made now when there is none yet.
+    pub fn reader(&self, id: &str) -> Result<Arc<dyn ObjectStore>, String> {
+        let remote = self.remote(id)?;
+        let mut c = lock(&remote.client);
+        if let Some(c) = c.as_ref() {
+            return Ok(c.clone());
+        }
+        let connector = self.connector.read().unwrap_or_else(PoisonError::into_inner).clone();
+        let made = connector(&remote.reference, &self.counters).map_err(|e| sanitize(&e))?;
+        *c = Some(made.clone());
+        Ok(made)
+    }
+
+    /// A client signing with `r`'s write profile (checked against the reference as the read profile is), counting
+    /// into the same counters. An error when the reference has none or this computer's credentials file lacks it.
+    pub fn writer(&self, r: &BucketRef) -> Result<Arc<dyn ObjectStore>, String> {
+        let w =
+            r.write_profile.as_deref().filter(|w| !w.trim().is_empty()).ok_or_else(|| format!("bucket reference '{}' has no write profile", r.id))?;
+        let as_writer = BucketRef { read_profile: w.to_string(), ..r.clone() };
+        let connector = self.connector.read().unwrap_or_else(PoisonError::into_inner).clone();
+        connector(&as_writer, &self.counters).map_err(|e| sanitize(&e))
+    }
+
+    /// The cache folder in use on this machine.
+    pub fn cache_dir(&self) -> Option<PathBuf> {
+        lock(&self.cache).dir().map(Path::to_path_buf)
+    }
+
+    /// `path`'s upload was verified: unpinned (an ordinary cached original from now on), and the object's size and
+    /// ETag known (no lookup before its next ranged read).
+    pub fn upload_verified(&self, path: &str, size: u64, etag: &str) {
+        self.unpin(path);
+        if let Some(l) = Location::parse(path)
+            && let Ok(remote) = self.remote(&l.reference)
+        {
+            remote.learn(&l.key, ObjectInfo { size, etag: etag.to_string(), last_modified: None });
+        }
+    }
+
+    /// Take back a pin [`Self::pin_pending_upload`] made for a file that won't be uploaded (the import didn't add it):
+    /// unpinned and removed from the cache.
+    pub fn discard_pending(&self, path: &str) {
+        let mut c = lock(&self.cache);
+        if c.set_pin(path, None) {
+            let _ = c.remove(path);
+        }
+        c.save();
+    }
+
     /// Register the uploader's queue: it is handed [`Self::pending_uploads`] at once (uploads resume after a restart).
     pub fn register_upload_queue(&self, queue: Arc<dyn UploadQueue>) {
         queue.resume(self.pending_uploads());

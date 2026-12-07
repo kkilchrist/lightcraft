@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use lightcraft_bucket::{Error, ListPage, ObjectMeta, ObjectSummary, PutResult};
+use lightcraft_bucket::{Error, ListPage, ObjectMeta, ObjectSummary, PutOptions, PutResult};
 
 use super::{BucketRef, Connector, ObjectStore};
 
@@ -27,6 +27,10 @@ pub struct FakeBucket {
     pub offline: AtomicBool,
     /// A whole-object download sends its first chunk and then waits for its cancel flag.
     pub hold_downloads: AtomicBool,
+    /// An upload reports half its bytes and then waits until this is lowered or it is cancelled.
+    pub hold_uploads: AtomicBool,
+    /// Uploads fail with HTTP 500 (after being logged).
+    pub fail_uploads: AtomicBool,
     next_etag: Mutex<u64>,
 }
 
@@ -53,6 +57,16 @@ impl FakeBucket {
     /// Whole-object downloads made.
     pub fn whole_downloads(&self) -> usize {
         self.calls().iter().filter(|c| matches!(c, Call::Whole(_))).count()
+    }
+
+    /// Uploads made (or tried).
+    pub fn puts(&self) -> usize {
+        self.calls().iter().filter(|c| matches!(c, Call::Put(_))).count()
+    }
+
+    /// Whether `key` is in the bucket.
+    pub fn has(&self, key: &str) -> bool {
+        self.meta(key).is_some()
     }
 
     /// The bytes ranged reads asked for.
@@ -150,10 +164,31 @@ impl ObjectStore for FakeBucket {
         Ok(meta)
     }
 
-    fn put_file(&self, key: &str, src: &Path, _: &str, _: &[(String, String)], _: bool) -> Result<PutResult, Error> {
+    fn put_file(&self, key: &str, src: &Path, opts: &PutOptions) -> Result<PutResult, Error> {
         self.log(Call::Put(key.to_string()))?;
+        if self.fail_uploads.load(Ordering::Relaxed) {
+            return Err(Error::Http { status: 500, code: Some("InternalError".into()), message: None });
+        }
         let bytes = std::fs::read(src).map_err(|e| Error::Io(e.to_string()))?;
+        let len = bytes.len() as u64;
+        let progress = |n| {
+            if let Some(p) = opts.progress {
+                p(n, len)
+            }
+        };
+        let cancelled = || opts.cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+        progress(len / 2);
+        while self.hold_uploads.load(Ordering::Relaxed) && !cancelled() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if opts.if_none_match && self.meta(key).is_some() {
+            return Err(Error::PreconditionFailed { code: Some("PreconditionFailed".into()) });
+        }
         self.put(key, bytes);
+        progress(len);
         Ok(PutResult { etag: self.meta(key).map(|m| m.etag) })
     }
 }

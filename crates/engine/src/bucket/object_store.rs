@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use lightcraft_bucket::{Client, Counters, Error, ListPage, ObjectMeta, PutResult};
+use lightcraft_bucket::{Client, Counters, Error, ListPage, ObjectMeta, PutOptions, PutResult};
 
 use super::BucketRef;
 
@@ -22,8 +22,8 @@ pub trait ObjectStore: Send + Sync {
     fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>, Error>;
     /// The whole object into `dest` (through `<dest>.partial`, removed on failure or cancel).
     fn get_to_file(&self, key: &str, dest: &Path, progress: &mut dyn FnMut(u64, Option<u64>), cancel: &AtomicBool) -> Result<ObjectMeta, Error>;
-    /// Upload `src` as `key` (for the uploader; see [`Client::put_file`]).
-    fn put_file(&self, key: &str, src: &Path, content_type: &str, metadata: &[(String, String)], if_none_match: bool) -> Result<PutResult, Error>;
+    /// Upload `src` as `key`, with progress and a cancel flag (for the uploader; see [`Client::put_file_with`]).
+    fn put_file(&self, key: &str, src: &Path, opts: &PutOptions) -> Result<PutResult, Error>;
 }
 
 impl ObjectStore for Client {
@@ -47,8 +47,8 @@ impl ObjectStore for Client {
         Client::get_to_file(self, key, dest, progress, cancel)
     }
 
-    fn put_file(&self, key: &str, src: &Path, content_type: &str, metadata: &[(String, String)], if_none_match: bool) -> Result<PutResult, Error> {
-        Client::put_file(self, key, src, content_type, metadata, if_none_match)
+    fn put_file(&self, key: &str, src: &Path, opts: &PutOptions) -> Result<PutResult, Error> {
+        Client::put_file_with(self, key, src, opts)
     }
 }
 
