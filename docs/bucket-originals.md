@@ -25,7 +25,7 @@ People and logs see the bucket's own address instead: `s3://<bucket>/<key>`, `r2
 
 ## References and credentials
 
-A library keeps its bucket references in its `prefs.json` (`buckets`), with the cache settings:
+A library keeps its bucket references in its `prefs.json` (`buckets`), with the cache's size limit:
 
 ```json
 {
@@ -33,15 +33,22 @@ A library keeps its bucket references in its `prefs.json` (`buckets`), with the 
     {"id": "main", "provider": "s3", "endpoint": null, "region": "us-west-2", "bucket": "my-photos",
      "prefix": "", "readProfile": "s3-read", "writeProfile": "s3-upload"}
   ],
-  "bucketCacheMb": 20000,
-  "bucketCacheDir": "/Volumes/Big/LightCraft originals"
+  "bucketCacheMb": 20000
 }
 ```
 
 `readProfile` and `writeProfile` name sections of the credentials file on this computer; the library never holds
-a key. `prefix` is where the library's photos are in the bucket (what `bucket.list` and `bucket.add` start from);
-locations always hold the full key. The reference's `provider`, `endpoint`, `region` and `bucket` take precedence
-over the profile's.
+a key. `prefix` is where the library's photos are in the bucket (what `bucket.list` and `bucket.add` start from):
+no leading `/`, no `.` or `..` segment, no control character (a reference with another is skipped when the library
+opens); locations always hold the full key.
+
+The credentials profile on this computer is the only authority on where requests go: provider, endpoint, region and
+bucket all come from it, never from the library. A library is a folder that is copied and shared, so the reference's
+`provider`, `endpoint`, `region` and `bucket` are only a record of what it expects, for display and for a check:
+when the reference is used, a provider, endpoint (compared trimmed, with the scheme and host in lower case and no
+trailing `/`; none recorded stands for the provider's default) or bucket that differs from the profile's refuses it
+with `bucket reference '<id>' doesn't match the credentials profile '<profile>' on this computer (<what>)`, before
+any request. `bucket.connect` records the profile's values.
 
 The credentials file is `$LIGHTCRAFT_BUCKET_CREDENTIALS` when that is set, else `bucket-credentials` in the
 configuration folder. It is an INI-like file of `[profile]` sections:
@@ -61,8 +68,12 @@ Error messages name the file and the profile, never a line of it; `bucket.refere
 
 ## The cache of originals
 
-Whole originals are downloaded into a cache folder: `bucketCacheDir`, else `bucket-originals` in the cache folder of
-this computer. Each key is a file `<reference>/<2 hex>/<sha256 of the key>.<extension>`; a download in progress is
+Whole originals are downloaded into a cache folder chosen per computer, never by a library:
+`$LIGHTCRAFT_BUCKET_CACHE_DIR` (absolute), else `bucket-originals` in the cache folder of this computer. The folder
+is made with a marker file, `.lightcraft-bucket-cache`; an existing folder without it is used only when it is empty,
+and one with other files in it is refused (`bucket.cache` reports `error`), never cleaned. Only files of the cache's
+own layout are ever removed (below), regular files at exactly that depth, never through a symbolic link. Each key is a file `<reference>/<2 hex>/<sha256 of the key>.<extension>` (the name comes from the key's hash, never
+from the key; an index entry whose reference id isn't valid is ignored); a download in progress is
 `*.partial` and never counts. `index.json` in the folder keeps each file's size, ETag, last use and pin, written
 atomically. After each download, the least recently used files are removed until the cache is under
 `bucketCacheMb` (default 20000 MB). Never removed: a file pinned as waiting for its upload, a file a load has open,
@@ -144,8 +155,9 @@ Every command below is in `lightcraft-cli run`, MCP and the desktop app's contro
 
 ### `cmd:bucket.connect`
 
-Adds a reference (or replaces the one with the same id) after listing one page of the bucket at its prefix. What
-the call leaves out comes from the read profile.
+Adds a reference (or replaces the one with the same id) after listing one page of the bucket at its prefix. Its
+provider, endpoint, region and bucket are recorded from the read profile; when the call states any of them, they
+must match the profile.
 
 ```json
 → {"id": "main", "readProfile": "s3-read", "writeProfile": "s3-upload", "prefix": "adopt/"}
@@ -154,8 +166,8 @@ the call leaves out comes from the read profile.
    "display": "s3://my-photos/adopt/", "folders": 2, "objects": 0}
 ```
 
-Optional: `provider`, `bucket`, `region`, `endpoint`. Errors: an unknown profile, an invalid id, a bucket that
-refuses the listing.
+Optional: `provider`, `bucket`, `region`, `endpoint` (checked against the profile). Errors: an unknown profile,
+an invalid id or prefix, a stated value the profile doesn't have, a bucket that refuses the listing.
 
 ### `cmd:bucket.disconnect`
 
@@ -250,14 +262,17 @@ Removes cached originals (of `ids`, else all). The originals stay in the bucket.
 
 ### `cmd:bucket.cache`
 
-Reports the cache; with `limitMb`, `dir` (absolute, created) or `reset`, saves the setting in `prefs.json` and
-applies it.
+Reports the cache; with `limitMb` or `reset` (the default limit), saves the limit in `prefs.json` and applies it.
+The folder is not a library setting (`dir` is refused): set `LIGHTCRAFT_BUCKET_CACHE_DIR`.
 
 ```json
-→ {"limitMb": 5000, "dir": "/Volumes/Big/LightCraft originals"}
+→ {"limitMb": 5000}
 ← {"dir": "/Volumes/Big/LightCraft originals", "limitBytes": 5242880000, "usedBytes": 41323520, "files": 1,
-   "pinned": 0, "limitMb": 5000, "usedMb": 39.4, "customDir": true}
+   "pinned": 0, "limitMb": 5000, "usedMb": 39.4}
 ```
+
+`error` is added when the folder is not in use (one with other files in it, a symbolic link); `dir` is then
+`null` and nothing is cached.
 
 ### `cmd:bucket.stats`
 

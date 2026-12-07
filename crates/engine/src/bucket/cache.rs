@@ -3,7 +3,12 @@
 //! `index.json` of keys, sizes, last uses and pins, written atomically.
 //!
 //! Downloads land as `*.partial` and are renamed when complete, so a partial file never counts as cached; the ones a
-//! crash left are removed when the folder is loaded. After each download the least recently used files go until the
+//! crash left are removed when the folder is loaded.
+//!
+//! The folder is chosen per machine ([`super::cache_root`]), never by a library. Nothing outside the cache's own
+//! layout is ever removed: only `<root>/<reference id>/<2 hex>/<64 hex>.<ext>` (and the same with `.partial`), regular
+//! files at exactly that depth, never through a symbolic link, and only in a folder that carries [`MARKER`] (written
+//! when the app made the folder its cache). A folder that has files but no marker is refused, not cleaned. After each download the least recently used files go until the
 //! cache is under its limit, except pinned files (an original waiting for its upload), files a load holds open
 //! ([`Cache::lease`]) and the file just downloaded.
 
@@ -12,7 +17,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::Location;
+use super::{Location, valid_ref_id};
+
+/// The file that marks a folder as a cache of originals this app made: only such a folder is ever cleaned.
+pub(crate) const MARKER: &str = ".lightcraft-bucket-cache";
 
 /// Why a cached original must stay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,8 +61,10 @@ pub const DEFAULT_LIMIT_MB: u64 = 20_000;
 
 #[derive(Default)]
 pub(crate) struct Cache {
-    /// `None`: no folder (no cache dir known): nothing is cached, every load is remote.
+    /// `None`: no folder (no cache dir known, or the one asked for was refused): nothing is cached, every load is remote.
     dir: Option<PathBuf>,
+    /// Why the folder asked for is not in use ([`Cache::open`]).
+    error: Option<String>,
     limit: u64,
     /// By catalog path (`bucket://…`).
     entries: HashMap<String, Entry>,
@@ -85,16 +95,27 @@ impl Cache {
         self.limit = bytes;
     }
 
-    /// Use `dir` (created when needed): its index is read, files it lists that are gone or of another size are
-    /// forgotten, and partial downloads are removed. Nothing changes when it is the folder in use.
+    /// Why the cache folder asked for is not in use, if it isn't.
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// Use `dir` (created and marked when it doesn't exist or is empty): its index is read, files it lists that are
+    /// gone or of another size are forgotten, and partial downloads are removed. Nothing changes when it is the
+    /// folder in use. A folder that has files but no [`MARKER`] (not a cache this app made), or that is a symbolic
+    /// link, is refused: nothing is cached and the reason is kept ([`Cache::error`]).
     pub fn open(&mut self, dir: PathBuf) {
         if self.dir.as_deref() == Some(dir.as_path()) {
             return;
         }
         self.entries.clear();
         self.leases.clear();
-        if let Err(e) = std::fs::create_dir_all(&dir) {
-            log::warn!("bucket cache {}: {e}", dir.display());
+        self.dir = None;
+        self.error = None;
+        if let Err(e) = claim(&dir) {
+            log::warn!("bucket cache: {e}");
+            self.error = Some(e);
+            return;
         }
         let listed: IndexFile = match std::fs::read(dir.join(INDEX)) {
             Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
@@ -103,11 +124,15 @@ impl Cache {
             }),
             Err(_) => IndexFile::default(),
         };
-        remove_partials(&dir, 0);
+        remove_partials(&dir);
         for e in listed.entries {
+            // (an entry naming no valid reference has no file in the layout: forgotten)
+            if !valid_ref_id(&e.reference) || e.key.is_empty() {
+                continue;
+            }
             let l = Location::new(&e.reference, &e.key);
-            let file = file_in(&dir, &l);
-            if std::fs::metadata(&file).is_ok_and(|m| m.is_file() && m.len() == e.size) {
+            let Some(file) = file_in(&dir, &l) else { continue };
+            if regular_file(&file).is_some_and(|len| len == e.size) {
                 self.entries.insert(l.to_path(), e);
             }
         }
@@ -117,7 +142,7 @@ impl Cache {
 
     /// Where `l`'s original is (or goes) in the cache.
     pub fn file_for(&self, l: &Location) -> Option<PathBuf> {
-        self.dir.as_deref().map(|d| file_in(d, l))
+        self.dir.as_deref().and_then(|d| file_in(d, l))
     }
 
     pub fn get(&self, path: &str) -> Option<&Entry> {
@@ -188,6 +213,15 @@ impl Cache {
         }
         let l = Location::new(&e.reference, &e.key);
         let file = self.file_for(&l)?;
+        // only a regular file of the layout itself (never a link put in its place); one that isn't there is forgotten
+        match std::fs::symlink_metadata(&file) {
+            Ok(m) if m.file_type().is_file() => {}
+            Ok(_) => {
+                log::warn!("bucket cache: {} isn't a plain file; left alone", file.display());
+                return None;
+            }
+            Err(_) => return self.entries.remove(path).map(|e| e.size),
+        }
         match std::fs::remove_file(&file) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -236,23 +270,167 @@ impl Cache {
     }
 }
 
-/// `dir/<reference>/<2 hex>/<sha256 of key>.<ext>`.
-fn file_in(dir: &Path, l: &Location) -> PathBuf {
+/// `dir/<reference>/<2 hex>/<sha256 of key>.<ext>`: the name comes from the key's hash, never from the key, and a
+/// reference id that isn't a valid one has none.
+fn file_in(dir: &Path, l: &Location) -> Option<PathBuf> {
+    if !valid_ref_id(&l.reference) {
+        return None;
+    }
     let hash = lightcraft_bucket::sigv4::sha256_hex(l.key.as_bytes());
-    let shard = hash.get(..2).unwrap_or("00");
-    dir.join(&l.reference).join(shard).join(format!("{hash}.{}", safe_ext(l)))
+    let shard = hash.get(..2)?;
+    Some(dir.join(&l.reference).join(shard).join(format!("{hash}.{}", safe_ext(l))))
 }
 
-/// Remove `*.partial` files (downloads a crash cut short) up to two folders down.
-fn remove_partials(dir: &Path, depth: usize) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    for e in rd.flatten() {
-        let p = e.path();
-        let Ok(t) = e.file_type() else { continue };
-        if t.is_dir() && depth < 2 {
-            remove_partials(&p, depth + 1);
-        } else if t.is_file() && p.extension().is_some_and(|x| x == "partial") {
-            let _ = std::fs::remove_file(&p);
+/// The length of `path` when it is a regular file (not a link, not a folder).
+fn regular_file(path: &Path) -> Option<u64> {
+    std::fs::symlink_metadata(path).ok().filter(|m| m.file_type().is_file()).map(|m| m.len())
+}
+
+/// Make `dir` a cache folder, or say why it can't be one: created (with [`MARKER`]) when missing, marked when empty,
+/// accepted when marked; refused when it is a link, not a folder, or a folder of other files.
+fn claim(dir: &Path) -> Result<(), String> {
+    let shown = dir.display();
+    if !dir.is_absolute() {
+        return Err(format!("{shown}: the cache of originals needs an absolute folder"));
+    }
+    match std::fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{shown}: {e}"))?;
         }
+        Err(e) => return Err(format!("{shown}: {e}")),
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(format!("{shown} is a symbolic link: choose the folder it points to as the cache of originals"));
+        }
+        Ok(m) if !m.is_dir() => return Err(format!("{shown} isn't a folder")),
+        Ok(_) => {}
+    }
+    let marker = dir.join(MARKER);
+    if regular_file(&marker).is_some() {
+        return Ok(());
+    }
+    let empty = std::fs::read_dir(dir).map_err(|e| format!("{shown}: {e}"))?.next().is_none();
+    if !empty {
+        return Err(format!("{shown} isn't empty and isn't a cache of originals LightCraft made (no {MARKER} in it): choose an empty or new folder"));
+    }
+    std::fs::write(&marker, b"LightCraft keeps downloaded originals from buckets in this folder.\n").map_err(|e| format!("{shown}: {e}"))
+}
+
+/// Whether `name` is a cache file's name, `<64 hex>.<ext>` (with `.partial` after it when `partial`).
+fn layout_name(name: &str, partial: bool) -> bool {
+    let name = if partial {
+        match name.strip_suffix(".partial") {
+            Some(n) => n,
+            None => return false,
+        }
+    } else {
+        name
+    };
+    let Some((hash, ext)) = name.split_once('.') else { return false };
+    hash.len() == 64
+        && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && (1..=8).contains(&ext.len())
+        && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Remove the partial downloads a crash left: `<reference id>/<2 hex>/<64 hex>.<ext>.partial` regular files at exactly
+/// that depth, nothing else, never through a link.
+fn remove_partials(dir: &Path) {
+    let is_dir = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir());
+    let Ok(refs) = std::fs::read_dir(dir) else { return };
+    for r in refs.flatten() {
+        let rp = r.path();
+        if !r.file_name().to_str().is_some_and(valid_ref_id) || !is_dir(&rp) {
+            continue;
+        }
+        let Ok(shards) = std::fs::read_dir(&rp) else { continue };
+        for sh in shards.flatten() {
+            let sp = sh.path();
+            let shard_ok = sh.file_name().to_str().is_some_and(|n| n.len() == 2 && n.bytes().all(|b| b.is_ascii_hexdigit()));
+            if !shard_ok || !is_dir(&sp) {
+                continue;
+            }
+            let Ok(files) = std::fs::read_dir(&sp) else { continue };
+            for f in files.flatten() {
+                let fp = f.path();
+                if f.file_name().to_str().is_some_and(|n| layout_name(n, true)) && regular_file(&fp).is_some() {
+                    let _ = std::fs::remove_file(&fp);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("lc-bucket-cache-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    /// A folder of someone's files is never cleaned or used as the cache; only the cache's own partial downloads are
+    /// removed from a cache folder, never a file outside the layout, nor one a link leads to.
+    #[test]
+    fn only_the_caches_own_files_are_ever_removed() {
+        let other = dir("other");
+        std::fs::create_dir_all(other.join("main/ab")).unwrap();
+        let theirs = other.join("main/ab/thesis.docx.partial");
+        std::fs::write(&theirs, b"precious").unwrap();
+        let mut c = Cache::default();
+        c.open(other.clone());
+        assert!(c.dir().is_none(), "a folder of other files is not a cache");
+        assert!(c.error().is_some_and(|e| e.contains("isn't empty")), "{:?}", c.error());
+        assert!(theirs.exists(), "and nothing in it was removed");
+
+        let root = dir("own");
+        let mut c = Cache::default();
+        c.open(root.clone());
+        assert!(c.error().is_none(), "{:?}", c.error());
+        assert!(root.join(MARKER).is_file(), "a new folder is marked");
+        let hash = "a".repeat(64);
+        let shard = root.join("main/aa");
+        std::fs::create_dir_all(&shard).unwrap();
+        let partial = shard.join(format!("{hash}.arw.partial"));
+        std::fs::write(&partial, b"half").unwrap();
+        let stray = [root.join("notes.partial"), shard.join("readme.partial"), root.join("Bad_Ref/aa").join(format!("{hash}.arw.partial"))];
+        for f in &stray {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, b"keep").unwrap();
+        }
+        // a link in the layout's place, to a file outside the cache
+        let outside = dir("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let target = outside.join("victim.partial");
+        std::fs::write(&target, b"keep").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, shard.join(format!("{}.jpg.partial", "b".repeat(64)))).unwrap();
+
+        let mut again = Cache::default();
+        again.open(root.clone());
+        assert!(!partial.exists(), "the cache's own partial download is removed");
+        assert!(stray.iter().all(|f| f.exists()), "files outside the layout stay");
+        assert!(target.exists(), "a link is never followed");
+        for d in [other, root, outside] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// An index entry with a reference id that isn't valid (`..`, a path) is ignored: it names no file in the cache.
+    #[test]
+    fn index_entries_cant_point_outside_the_cache() {
+        let root = dir("index");
+        let mut c = Cache::default();
+        c.open(root.clone());
+        let entry =
+            |reference: &str| Entry { reference: reference.into(), key: "k.jpg".into(), size: 4, etag: String::new(), last_used: 0, pin: None };
+        let index = IndexFile { version: 1, entries: vec![entry(".."), entry("/etc"), entry("a/../../b")] };
+        std::fs::write(root.join(INDEX), serde_json::to_vec(&index).unwrap()).unwrap();
+        let mut c = Cache::default();
+        c.open(root.clone());
+        assert_eq!(c.len(), 0);
+        assert!(file_in(&root, &Location::new("..", "k.jpg")).is_none());
+        let _ = std::fs::remove_dir_all(root);
     }
 }

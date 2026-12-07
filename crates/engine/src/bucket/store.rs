@@ -100,6 +100,9 @@ pub struct CacheReport {
     pub files: usize,
     /// Of them, pinned (waiting for their upload: never evicted).
     pub pinned: usize,
+    /// Why the folder isn't in use as the cache (one with other files in it, a link), when it isn't.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// The uploader's queue (not part of this module): registered with [`BucketStore::register_upload_queue`], it tells
@@ -667,6 +670,7 @@ impl BucketStore {
             used_bytes: c.used(),
             files: c.len(),
             pinned: c.entries().filter(|(_, e)| e.pin.is_some()).count(),
+            error: c.error().map(str::to_string),
         }
     }
 

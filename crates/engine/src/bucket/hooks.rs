@@ -175,13 +175,7 @@ impl crate::Session {
     pub fn reload_buckets(&mut self) {
         let Some(store) = &self.bucket else { return };
         store.set_references(&self.bucket_refs);
-        let dir = self
-            .bucket_cache_dir
-            .as_deref()
-            .map(str::trim)
-            .filter(|d| !d.is_empty())
-            .map(std::path::PathBuf::from)
-            .or_else(|| crate::config::cache_dir().map(|d| d.join("bucket-originals")));
+        let dir = self.bucket_cache_dir.clone().or_else(super::cache_root);
         store.configure_cache(dir, self.bucket_cache_mb.unwrap_or(super::cache::DEFAULT_LIMIT_MB));
         // what was answered before is stale: ask the probe again
         let probe = self.media.availability.probe();

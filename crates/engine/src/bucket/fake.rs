@@ -125,7 +125,13 @@ impl ObjectStore for FakeBucket {
 
     fn get_to_file(&self, key: &str, dest: &Path, progress: &mut dyn FnMut(u64, Option<u64>), cancel: &AtomicBool) -> Result<ObjectMeta, Error> {
         self.log(Call::Whole(key.to_string()))?;
-        let bytes = self.objects.lock().unwrap_or_else(PoisonError::into_inner).get(key).map(|(b, _)| b.clone()).ok_or_else(|| Error::NotFound { key: key.to_string() })?;
+        let bytes = self
+            .objects
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(key)
+            .map(|(b, _)| b.clone())
+            .ok_or_else(|| Error::NotFound { key: key.to_string() })?;
         let meta = self.meta(key).ok_or_else(|| Error::NotFound { key: key.to_string() })?;
         let part = dest.with_extension(format!("{}.partial", dest.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default()));
         let half = bytes.len() / 2;

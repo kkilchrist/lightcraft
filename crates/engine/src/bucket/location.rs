@@ -65,6 +65,12 @@ pub fn valid_ref_id(id: &str) -> bool {
     (1..=MAX_REF_ID).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+/// Whether `prefix` may be a reference's prefix: empty, or a key prefix with no leading `/`, no `.` or `..` segment
+/// and no control character.
+pub fn valid_prefix(prefix: &str) -> bool {
+    !prefix.starts_with('/') && !prefix.chars().any(char::is_control) && !prefix.split('/').any(|seg| seg == ".." || seg == ".")
+}
+
 /// One bucket a library reads originals from, as `prefs.json` keeps it. It names the credentials it signs with
 /// (sections of the per-machine credentials file) and never holds one.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

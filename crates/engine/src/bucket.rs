@@ -15,7 +15,7 @@
 
 pub mod location;
 
-pub use location::{BucketRef, Location, SCHEME, display_path, is_bucket_path, valid_ref_id};
+pub use location::{BucketRef, Location, SCHEME, display_path, is_bucket_path, valid_prefix, valid_ref_id};
 
 pub use crate::media::{BUCKET_CANCELLED, BUCKET_OFFLINE, BUCKET_REMOTE};
 
@@ -31,7 +31,7 @@ mod store;
 #[cfg(not(target_arch = "wasm32"))]
 pub use cache::Pin;
 #[cfg(not(target_arch = "wasm32"))]
-pub use object_store::{CREDENTIALS_ENV, Connector, ObjectStore, connector_with_file, credentials_path, default_connector};
+pub use object_store::{CREDENTIALS_ENV, Connector, ObjectStore, check_against_profile, connector_with_file, credentials_path, default_connector};
 #[cfg(not(target_arch = "wasm32"))]
 pub use store::{BucketState, BucketStore, CacheReport, Lease, OFFLINE_BACKOFF, ObjectInfo, ProbeRoute, RangedTally, UploadQueue};
 
@@ -54,6 +54,19 @@ pub fn without_downloads<R>(f: impl FnOnce() -> R) -> R {
     let r = f();
     NO_DOWNLOADS.with(|b| b.set(was));
     r
+}
+
+/// The environment variable that sets the cache of originals' folder on this machine.
+pub const CACHE_DIR_ENV: &str = "LIGHTCRAFT_BUCKET_CACHE_DIR";
+
+/// The folder of the cache of originals on this machine: `$LIGHTCRAFT_BUCKET_CACHE_DIR` (absolute), else
+/// `bucket-originals` in the machine's cache folder ([`crate::config::cache_dir`]). A per-machine setting, never a
+/// library's.
+pub fn cache_root() -> Option<std::path::PathBuf> {
+    match std::env::var_os(CACHE_DIR_ENV).map(std::path::PathBuf::from).filter(|p| p.is_absolute()) {
+        Some(p) => Some(p),
+        None => crate::config::cache_dir().map(|d| d.join("bucket-originals")),
+    }
 }
 
 /// Whether this thread may download a whole original: not in the background ([`crate::memory::is_background`]) and

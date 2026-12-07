@@ -10,7 +10,7 @@ use lightcraft_catalog::{PhotoId, Source};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, bad, cmd, str_param};
-use crate::bucket::{BucketRef, BucketStore, Location, valid_ref_id};
+use crate::bucket::{BucketRef, BucketStore, Location, valid_prefix, valid_ref_id};
 use crate::{Result, Session};
 
 /// The most objects `bucket.list` and `bucket.add` take from one listing.
@@ -73,23 +73,28 @@ fn connect(s: &mut Session, p: &Value) -> Result<Value> {
     if !r.prefix.is_empty() && !r.prefix.ends_with('/') {
         r.prefix.push('/');
     }
-    // what the reference leaves out comes from the read profile, so prefs.json says where the bucket is
+    // The read profile on this computer says where the bucket is; the reference records it (for display and for the
+    // check when the library is opened elsewhere). What the call states is only checked against the profile.
+    if !valid_prefix(&r.prefix) {
+        return Err(bad(C, "`prefix` must not start with `/` or hold `.`, `..` or control characters"));
+    }
     let file = store.credentials_file().ok_or_else(|| bad(C, "no credentials file: set LIGHTCRAFT_BUCKET_CREDENTIALS"))?;
     let profile = lightcraft_bucket::load_profile(Some(&file), read_profile).map_err(|e| bad(C, format!("credentials: {e}")))?;
-    if r.provider.is_empty() {
-        r.provider = profile.provider.name().to_string();
-    }
-    if lightcraft_bucket::Provider::parse(&r.provider).is_none() {
-        return Err(bad(C, format!("unknown provider `{}` (s3|r2|b2|other)", r.provider)));
-    }
-    if r.bucket.is_empty() {
-        r.bucket = profile.bucket.clone();
-    }
-    if r.region.is_none() {
-        r.region = Some(profile.region.clone()).filter(|v| !v.is_empty());
-    }
-    if r.endpoint.is_none() {
-        r.endpoint = profile.endpoint.clone();
+    let stated = r.clone();
+    r.provider = profile.provider.name().to_string();
+    r.bucket = profile.bucket.clone();
+    r.region = Some(profile.region.clone()).filter(|v| !v.is_empty());
+    r.endpoint = profile.endpoint.clone();
+    let checked = BucketRef {
+        provider: stated.provider.clone(),
+        bucket: stated.bucket.clone(),
+        // (an endpoint the call doesn't state isn't checked)
+        endpoint: stated.endpoint.clone().or_else(|| r.endpoint.clone()),
+        ..r.clone()
+    };
+    crate::bucket::check_against_profile(&checked, &file).map_err(|e| bad(C, e))?;
+    if stated.region.as_deref().is_some_and(|g| Some(g) != r.region.as_deref()) {
+        return Err(bad(C, format!("bucket reference '{}' doesn't match the credentials profile '{read_profile}' on this computer (region)", r.id)));
     }
     if let Some(w) = &r.write_profile {
         lightcraft_bucket::load_profile(Some(&file), w).map_err(|e| bad(C, format!("credentials (writeProfile): {e}")))?;
@@ -387,34 +392,27 @@ fn evict(s: &mut Session, p: &Value) -> Result<Value> {
 fn cache(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "bucket.cache";
     let store = store(s, C)?;
+    if p.get("dir").is_some() {
+        return Err(bad(C, "the cache's folder is set per machine (LIGHTCRAFT_BUCKET_CACHE_DIR), not by a library"));
+    }
+    let before = s.bucket_cache_mb;
     let mut changed = false;
-    let before = (s.bucket_cache_mb, s.bucket_cache_dir.clone());
     if let Some(v) = p.get("limitMb") {
         s.bucket_cache_mb = Some(v.as_u64().ok_or_else(|| bad(C, "`limitMb` must be a whole number of MB"))?);
         changed = true;
     }
     if p.get("reset").and_then(Value::as_bool) == Some(true) {
-        s.bucket_cache_dir = None;
         s.bucket_cache_mb = None;
         changed = true;
     }
-    if let Some(d) = str_param(p, "dir").map(str::trim).filter(|d| !d.is_empty()) {
-        if !Path::new(d).is_absolute() {
-            return Err(bad(C, "`dir` must be an absolute folder"));
-        }
-        std::fs::create_dir_all(d).map_err(|e| bad(C, format!("{d}: {e}")))?;
-        s.bucket_cache_dir = Some(d.to_string());
-        changed = true;
-    }
     if changed {
-        save_or_restore(s, |s| (s.bucket_cache_mb, s.bucket_cache_dir) = before)?;
+        save_or_restore(s, |s| s.bucket_cache_mb = before)?;
         s.reload_buckets();
     }
     let r = store.cache_report();
     let mut v = serde_json::to_value(&r).unwrap_or_default();
     v["limitMb"] = json!(r.limit_bytes / (1 << 20));
     v["usedMb"] = json!(mb(r.used_bytes));
-    v["customDir"] = json!(s.bucket_cache_dir.is_some());
     Ok(v)
 }
 
@@ -531,7 +529,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Originals Cache",
             [],
             None,
-            "{limitMb?: whole MB (default 20000), dir?: absolute folder (created), reset?: bool (default folder and limit)} — with any of them, saved in the library's prefs.json (bucketCacheMb, bucketCacheDir) and applied (files over the limit are evicted, least recently used first) → {dir: path | null, limitBytes, usedBytes, files, pinned, limitMb, usedMb, customDir: bool}",
+            "{limitMb?: whole MB (default 20000), reset?: bool (the default limit)} — with either, saved in the library's prefs.json (bucketCacheMb) and applied (files over the limit are evicted, least recently used first). The folder is this machine's ($LIGHTCRAFT_BUCKET_CACHE_DIR, else bucket-originals in its cache folder), never a library's; one with other files in it is refused (error) → {dir: path | null, limitBytes, usedBytes, files, pinned, limitMb, usedMb, error?: why the folder is not in use}",
             has_bucket,
             cache
         ),

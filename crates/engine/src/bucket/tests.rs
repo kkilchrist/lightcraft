@@ -43,7 +43,7 @@ fn rig(tag: &str) -> Rig {
     let store = Arc::new(BucketStore::with_connector(s.activity.clone(), fake.connector()));
     s.install_bucket(store.clone());
     s.bucket_refs = vec![reference()];
-    s.bucket_cache_dir = Some(lib.join("cache").to_string_lossy().into_owned());
+    s.bucket_cache_dir = Some(lib.join("cache"));
     s.reload_buckets();
     Rig { s, fake, store, lib }
 }
@@ -332,12 +332,54 @@ fn bucket_prefs_round_trip() {
     r.s.bucket_refs.push(other);
     r.s.bucket_cache_mb = Some(1234);
     r.s.save_prefs().unwrap();
-    let (refs, mb, dir) = (r.s.bucket_refs.clone(), r.s.bucket_cache_mb, r.s.bucket_cache_dir.clone());
+    let (refs, mb) = (r.s.bucket_refs.clone(), r.s.bucket_cache_mb);
     // (the library is open in one session at a time)
     drop(std::mem::take(&mut r.s));
+    // a library can't choose the folder that is cleaned as the cache, nor carry a prefix that climbs out
+    let prefs_path = r.lib.join("Library").join("prefs.json");
+    let mut prefs: Value = serde_json::from_slice(&std::fs::read(&prefs_path).unwrap()).unwrap();
+    prefs["bucketCacheDir"] = json!(r.lib.join("victim").to_string_lossy());
+    prefs["buckets"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": "climb", "provider": "s3", "bucket": "b", "prefix": "../x/", "readProfile": "s3-read"}));
+    std::fs::write(&prefs_path, serde_json::to_vec(&prefs).unwrap()).unwrap();
     let mut t = Session::new().with_fs();
     t.open_library(r.lib.join("Library"), false).unwrap();
-    assert_eq!((t.bucket_refs, t.bucket_cache_mb, t.bucket_cache_dir), (refs, mb, dir));
+    assert_eq!((t.bucket_refs, t.bucket_cache_mb, t.bucket_cache_dir), (refs, mb, None));
+}
+
+/// Where a reference's requests go is the credentials profile's to say: a library recording another bucket or
+/// endpoint (a copied or crafted library) is refused before any request, never signed for that place.
+#[test]
+fn a_reference_cant_redirect_the_machines_credentials() {
+    let r = rig("redirect");
+    let creds = r.lib.join("credentials");
+    std::fs::write(&creds, "[s3-read]\nprovider = s3\nregion = us-west-2\nbucket = photos-1\nkey_id = AKIDEXAMPLE\nsecret = notasecret\n").unwrap();
+    let base = BucketRef { read_profile: "s3-read".into(), ..reference() };
+    // what the profile says, recorded in other spellings, matches
+    for same in [
+        base.clone(),
+        BucketRef { endpoint: Some("HTTPS://S3.US-WEST-2.AMAZONAWS.COM/".into()), ..base.clone() },
+        BucketRef { provider: String::new(), bucket: String::new(), ..base.clone() },
+    ] {
+        assert_eq!(super::check_against_profile(&same, &creds), Ok(()), "{same:?}");
+    }
+    let store = Arc::new(BucketStore::new(r.s.activity.clone()));
+    store.set_credentials_file(creds.clone());
+    for other in [
+        BucketRef { bucket: "attacker-bucket".into(), ..base.clone() },
+        BucketRef { endpoint: Some("http://127.0.0.1:9".into()), ..base.clone() },
+        BucketRef { endpoint: Some("https://evil.example.com".into()), ..base.clone() },
+        BucketRef { provider: "r2".into(), ..base.clone() },
+    ] {
+        let e = super::check_against_profile(&other, &creds).unwrap_err();
+        assert!(e.contains("doesn't match the credentials profile 's3-read'"), "{e}");
+        // the store refuses it the same way, without a request (an attempt would fail as unreachable instead)
+        let e = store.check_reference(&other).map(|_| ()).unwrap_err();
+        assert!(e.contains("doesn't match"), "{e}");
+        assert_eq!(store.counters().snapshot().total.requests, 0);
+    }
 }
 
 const SECRET: &str = "zq9SECRETxk7Wv3notReallyAKeyButDistinct";

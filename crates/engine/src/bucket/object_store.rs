@@ -68,33 +68,58 @@ pub fn credentials_path() -> Option<PathBuf> {
     }
 }
 
-/// The profile `name` of the credentials file, with what the reference says about the bucket taking precedence
-/// (provider, endpoint, region, bucket). The profile's own prefix is dropped: locations hold full keys.
+/// `endpoint` compared as an address: trimmed, scheme and host in lower case, no trailing `/`.
+fn normal_endpoint(endpoint: &str) -> String {
+    let e = endpoint.trim().trim_end_matches('/');
+    match e.split_once("://") {
+        Some((scheme, rest)) => {
+            let (host, path) = rest.split_once('/').map_or((rest, ""), |(h, p)| (h, p));
+            let path = if path.is_empty() { String::new() } else { format!("/{path}") };
+            format!("{}://{}{path}", scheme.to_ascii_lowercase(), host.to_ascii_lowercase())
+        }
+        None => e.to_ascii_lowercase(),
+    }
+}
+
+/// The profile `name` of the credentials file, used as it is: the credentials file on this computer is the only
+/// authority on where requests signed with it go (provider, endpoint, region, bucket). A library is a folder that is
+/// copied and shared, so what its reference records about the bucket is only checked against the profile: a provider,
+/// endpoint or bucket that differs refuses the reference before any request. The profile's own prefix is dropped:
+/// locations hold full keys.
 pub(crate) fn profile_for(r: &BucketRef, name: &str, file: Option<&Path>) -> Result<lightcraft_bucket::Profile, String> {
     let file = file.map(Path::to_path_buf).or_else(credentials_path).ok_or("no credentials file: set LIGHTCRAFT_BUCKET_CREDENTIALS")?;
     // (the error names the file and the profile, never a line of it)
     let mut p = lightcraft_bucket::load_profile(Some(&file), name).map_err(|e| format!("credentials: {e}"))?;
+    p.prefix = None;
+    let actual = normal_endpoint(&p.endpoint_url().map_err(|e| e.to_string())?);
+    let mismatch = |what: &str| format!("bucket reference '{}' doesn't match the credentials profile '{name}' on this computer ({what})", r.id);
     if !r.provider.trim().is_empty() {
-        let provider =
-            lightcraft_bucket::Provider::parse(&r.provider).ok_or_else(|| format!("unknown provider `{}` (s3|r2|b2|other)", r.provider))?;
+        let provider = lightcraft_bucket::Provider::parse(r.provider.trim()).ok_or_else(|| mismatch("provider"))?;
         if provider != p.provider {
-            // another service than the profile's: its addressing and region defaults
-            let fresh = lightcraft_bucket::Profile::new(provider, p.endpoint.clone(), &p.region, &p.bucket, p.credentials.clone());
-            p = fresh;
+            return Err(mismatch("provider"));
         }
     }
-    if let Some(e) = r.endpoint.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
-        p.endpoint = Some(e.to_string());
+    if !r.bucket.trim().is_empty() && r.bucket.trim() != p.bucket {
+        return Err(mismatch("bucket"));
     }
-    if let Some(region) = r.region.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
-        p.region = region.to_string();
+    // a recorded endpoint is compared as an address; none recorded stands for the provider's default one
+    let expected = match r.endpoint.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+        Some(e) => normal_endpoint(e),
+        None if p.endpoint.is_none() => actual.clone(),
+        None => {
+            let default = lightcraft_bucket::Profile::new(p.provider, None, &p.region, &p.bucket, p.credentials.clone());
+            default.endpoint_url().map(|u| normal_endpoint(&u)).unwrap_or_default()
+        }
+    };
+    if expected != actual {
+        return Err(mismatch("endpoint"));
     }
-    if !r.bucket.trim().is_empty() {
-        p.bucket = r.bucket.trim().to_string();
-    }
-    p.prefix = None;
-    p.endpoint_url().map_err(|e| e.to_string())?;
     Ok(p)
+}
+
+/// Whether reference `r` matches its read profile in `file` (see [`profile_for`]): the reason when it doesn't.
+pub fn check_against_profile(r: &BucketRef, file: &Path) -> Result<(), String> {
+    profile_for(r, &r.read_profile, Some(file)).map(|_| ())
 }
 
 /// The connector of a real session: the reference's read profile from [`credentials_path`], a
