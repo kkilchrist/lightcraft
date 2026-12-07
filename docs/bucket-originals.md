@@ -258,7 +258,10 @@ an invalid id or prefix, a stated value the profile doesn't have, a bucket that 
 ### `cmd:bucket.disconnect`
 
 Removes the reference from `prefs.json` only. Photos stay; they load again once a reference with the same id is
-connected.
+connected. Originals imported into it and not uploaded yet stay pinned in this computer's cache (`index.json`) and
+listed in `uploads.json`: their uploads wait ("the library has no bucket reference …") and go on once a reference
+with the same id is connected again (`bucket.uploads {retry: true}`, or the next start), still only to the bucket
+recorded in each pin. Nothing is lost; the window's Disconnect… names how many would wait.
 
 ```json
 → {"ref": "main"}
@@ -467,24 +470,43 @@ has none, so none of this shows there.
   where they are by the background import (activity row `import`, which counts and stops it), as `bucket.add`
   reads them. Choosing a folder that holds library photos shows them (`library.source {kind: "libraryFolder",
   path: "bucket://<ref>/<prefix>"}`). While a reference can't be reached its rows say so and offer **Try Again**.
-  The context menu has Add to My Photos, Refresh and Disconnect… (a confirmation that says nothing in the bucket
-  is deleted). The header's + and the last row open Connect Bucket.
+  The context menu has Add to My Photos, Refresh, Import Photos to This Bucket… (off, with the reason as its
+  tooltip, without an upload profile on this computer) and Disconnect… (a confirmation that says nothing in the
+  bucket is deleted and, when originals imported into it aren't uploaded yet, how many and that they wait for the
+  bucket to be connected again under the same name). While any original waits to upload, a row "N Uploads Waiting"
+  (or "N Uploads Stopped", "N Uploads · M Stopped") opens Bucket Uploads. The header's + and the last row open
+  Connect Bucket.
 - **File ▸ Connect Bucket…** (`dialog.connectBucket {name?, readProfile?, writeProfile?, prefix?}`): a name, the
   credentials profile (the profiles found; with none, the file it reads and a section to add, without values),
   an optional upload profile and folder. The profile's service, bucket, region and endpoint show read-only
   (`bucket.profile`). Connect lists the bucket on a worker thread, then runs `bucket.connect`; a refusal stays under
   the field it is about.
+- **File ▸ Import to Bucket…** (`dialog.importToBucket {ref?, paths?, smartPreviews?, choose?: "files" |
+  "folder"}`): the bucket (references with an upload profile; one whose profile isn't in this computer's credentials
+  file says so and Import stays off), the files and folders (one per line, typed or pasted; Choose Files… / Choose
+  Folder… where there is a file dialog, which add to the list), Build Smart Previews (on), and a sentence on what
+  happens. Import reads the files on a worker (`bucket.import` in steps: `bucket::UploadImport`; the `bucketImport`
+  row counts and stops it), then adds the photos at once and queues their uploads (`bucketUpload` row); Smart
+  Previews build in the background. The command is off, with the reason, when no bucket has an upload profile.
+- **File ▸ Bucket Uploads…** (`dialog.bucketUploads`): each original not in its bucket yet, the stopped ones first,
+  with its state (waiting its turn, uploading N of M MB, "Waiting: <reason>", "Upload failed: <reason>",
+  cancelled), where it goes and its size; Try Again for one and Try Again for All (`bucket.uploads {retry}`). Read
+  from the queue in memory, repainted while uploads run; no command per frame.
 - **Badges** on grid cells and the filmstrip: only in the bucket (cloud), downloading or uploading (a ring that
-  fills), waiting to upload (clock), unreachable (warning); downloaded shows a check only with Badges ▸ Always.
+  fills), waiting to upload (clock), an upload that stopped or can't start (i), unreachable (warning); downloaded shows a check only with Badges ▸ Always.
   Read from the store's memory (`BucketStore::state`), as `bucket.status`.
 - **Info**: the original's `s3://` address (selectable), its state ("Original in the bucket · editing the Smart
-  Preview", "Original downloaded", "Bucket can't be reached · no Smart Preview"…), its size, and Download Original
-  (or Remove Download) and Build Smart Preview. No reveal or rename.
+  Preview", "Original in the bucket · a copy is on this computer", "Bucket can't be reached · no Smart Preview"…),
+  its size, and Download Original (or Remove Download) and Build Smart Preview. No reveal or rename. An original not
+  uploaded yet has a boxed "Original on this computer only · not in the bucket yet" under the camera card, and by
+  its address "Waiting to upload", "Uploading… 3.1 of 20.0 MB", "Waiting: <reason>" or "Upload failed: <reason>"
+  (the engine's full reason on hover) with Try Again and Bucket Uploads…; Remove Download shows off, saying why.
 - **Loupe**: a pill while the original downloads ("Downloading original… 3.1 of 20.0 MB"), or, with no picture to
   show, why and what to do: "Bucket can't be reached · Try Again", "Download cancelled · Download Original",
   "Original in the bucket · Download Original". A photo with a Smart Preview renders from it meanwhile.
 - **Settings ▸ Performance ▸ Bucket originals**: the cache's size limit (`bucket.cache {limitMb}`), what is in it,
-  Clear Downloads (`bucket.evict`), the folder (read-only: it is this computer's), `bucket.cache`'s `error`, and this
+  Clear Downloads (`bucket.evict`, which never removes an original waiting to upload: the section says how many it
+  keeps and why), the folder (read-only: it is this computer's), `bucket.cache`'s `error`, and this
   session's request counts (`bucket.stats`) with Reset Counts.
 - **Filter**: `library.filter {inBucket: true | false}` and the filter bar's "In a bucket" picker. Whether an
   original is *downloaded* is not a filter: it changes outside the catalog (the cache on this computer, emptied by
@@ -492,12 +514,14 @@ has none, so none of this shows there.
   `bucket.status` answers it.
 - The features that need a file on this computer (above) are off in the photo menu with the reason as their
   tooltip, and off in the menu bar.
+- Quitting never asks: uploads that don't finish go on when the library next opens.
 
 ## Not yet
 
 - Multipart uploads: each original is one `PUT` (S3 takes up to 5 GB in one; larger files fail).
-- Uploading from the import dialog or with `library.import`: only `bucket.import` uploads.
-- A window for uploads: `bucket.import` and `bucket.uploads` are commands only; the window shows their states and progress.
+- Uploading from the import dialog or with `library.import`: Import to Bucket (`bucket.import`) is a dialog of its
+  own, without the import dialog's move/copy, rename, DNG, backup, preset and album options.
+- Dragging files onto a bucket in the sidebar to import them.
 - An export from the smart preview when the bucket can't be reached (there is no proxy-size export option yet).
 - Writing XMP sidecars into the bucket.
 - The object index is kept in memory only: after a restart the first read of each object asks for its size.
