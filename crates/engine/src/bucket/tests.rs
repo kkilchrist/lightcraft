@@ -495,3 +495,29 @@ fn a_listing_that_never_ends_is_cut_short() {
     assert!(e.contains("repeated"), "{e}");
     assert!(r.fake.pages_listed.load(std::sync::atomic::Ordering::Relaxed) <= 2);
 }
+
+/// A download that fails leaves no gate behind, and one that completes is held from the moment it is recorded: with
+/// the cache at a limit of 0 and many downloads at once, none finds its own original evicted by another.
+#[test]
+fn a_finished_download_is_held_before_another_can_evict_it() {
+    let mut r = rig("download-race");
+    r.s.execute("bucket.cache", &json!({"limitMb": 0})).unwrap();
+    assert!(r.store.fetch(&path("lib/none.jpg")).is_err());
+    assert_eq!(r.store.inflight_len(), 0, "a failed download's gate is gone");
+    let keys: Vec<String> = (0..8).map(|i| format!("lib/race-{i}.jpg")).collect();
+    for (i, k) in keys.iter().enumerate() {
+        r.fake.put(k, jpeg(48, 32, i as u32));
+    }
+    std::thread::scope(|sc| {
+        for k in &keys {
+            let store = r.store.clone();
+            sc.spawn(move || {
+                for _ in 0..25 {
+                    let got = store.fetch(&path(k));
+                    assert!(got.is_ok(), "{:?}", got.err());
+                }
+            });
+        }
+    });
+    assert_eq!(r.store.inflight_len(), 0);
+}

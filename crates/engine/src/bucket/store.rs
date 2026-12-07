@@ -232,6 +232,31 @@ pub struct BucketStore {
     credentials: Mutex<Option<PathBuf>>,
 }
 
+/// A download's place in [`BucketStore::inflight`]: one download per photo at a time. The entry goes when the last
+/// load waiting on it is done, however it ends (a failed or cancelled download too).
+struct Inflight<'a> {
+    store: &'a BucketStore,
+    path: String,
+    gate: Arc<Mutex<()>>,
+}
+
+impl<'a> Inflight<'a> {
+    fn join(store: &'a BucketStore, path: &str) -> Inflight<'a> {
+        let gate = lock(&store.inflight).entry(path.to_string()).or_default().clone();
+        Inflight { store, path: path.to_string(), gate }
+    }
+}
+
+impl Drop for Inflight<'_> {
+    fn drop(&mut self) {
+        let mut map = lock(&self.store.inflight);
+        // (the map's and ours: nobody else waits on it)
+        if map.get(&self.path).is_some_and(|g| Arc::ptr_eq(g, &self.gate) && Arc::strong_count(g) <= 2) {
+            map.remove(&self.path);
+        }
+    }
+}
+
 /// A cached original held open by a load: it is not evicted until this drops.
 pub struct Lease {
     store: Arc<BucketStore>,
@@ -472,6 +497,12 @@ impl BucketStore {
         })
     }
 
+    /// Downloads in flight or waited on (tests: none is left behind).
+    #[cfg(test)]
+    pub(crate) fn inflight_len(&self) -> usize {
+        lock(&self.inflight).len()
+    }
+
     /// Whether `path`'s original is in the cache (memory only: no file system or network call).
     pub fn is_local(&self, path: &str) -> bool {
         lock(&self.cache).contains(path)
@@ -506,8 +537,8 @@ impl BucketStore {
         if !lightcraft_bucket::valid_key(&l.key) {
             return Err(format!("{}: {UNSAFE_KEY}", remote.reference.display(&l.key)));
         }
-        let gate = lock(&self.inflight).entry(path.to_string()).or_default().clone();
-        let _one = lock(&gate);
+        let gate = Inflight::join(self, path);
+        let _one = lock(&gate.gate);
         if let Some(local) = self.local_file(path) {
             return Ok(local);
         }
@@ -548,17 +579,18 @@ impl BucketStore {
             }
         };
         remote.learn(&l.key, ObjectInfo { size: meta.size, etag: meta.etag.clone(), last_modified: meta.last_modified });
-        {
-            let mut c = lock(&self.cache);
-            c.insert(&l, meta.size, &meta.etag);
-            for gone in c.evict_to_limit(path) {
-                log::info!("bucket cache: evicted {}", super::display_path(&remote_refs(&self.refs), &gone));
-            }
-            c.save();
+        // recorded and held in one step: no other download can evict it between the two
+        let mut c = lock(&self.cache);
+        c.insert(&l, meta.size, &meta.etag);
+        c.lease(path);
+        let file = c.touch(path);
+        for gone in c.evict_to_limit(path) {
+            log::info!("bucket cache: evicted {}", super::display_path(&remote_refs(&self.refs), &gone));
         }
-        drop(_one);
-        lock(&self.inflight).remove(path);
-        self.local_file(path).ok_or_else(|| format!("{shown}: the downloaded original left the cache at once (is the cache limit 0?)"))
+        c.save();
+        drop(c);
+        let lease = Lease { store: self.clone(), path: path.to_string() };
+        file.map(|f| (f, lease)).ok_or_else(|| format!("{shown}: the downloaded original isn't in the cache"))
     }
 
     /// Open `path` for ranged reads: the cached file when there is one, else ranges of the object (see
