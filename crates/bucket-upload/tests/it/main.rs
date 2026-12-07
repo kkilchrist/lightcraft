@@ -348,3 +348,22 @@ fn an_object_found_at_the_key_is_trusted_only_by_its_md5_or_its_bytes() {
     let found = up.upload_file(&sources[1], &|_, _| {}, &AtomicBool::new(false)).unwrap();
     assert_eq!((found.outcome, found.check, found.verified), (Outcome::Skipped, Check::ReadBack, true));
 }
+
+/// An object replaced by another writer between the upload and its lookup (same size, carrying the file's
+/// content-sha256 the upload sent) isn't taken as the upload by its metadata: it is read back, its other bytes fail
+/// verification, and the file is left where it is.
+#[test]
+fn an_object_replaced_after_the_upload_is_judged_by_its_bytes() {
+    let s = Server::start();
+    *s.state.etag_of.lock().unwrap() = Some(|b: &[u8]| format!("opaque-{}-{}", b.len(), b.iter().map(|&x| x as usize).sum::<usize>()));
+    let c = client(&s);
+    let dir = tmp("replaced");
+    let sources = files(&dir);
+    let up = Uploader::new(&c, Some(&c), opts(false)).unwrap();
+    let mut other = std::fs::read(&sources[0].path).unwrap();
+    other[3] ^= 0xff;
+    *s.state.replace_after_put.lock().unwrap() = Some(other);
+    let r = up.upload_file(&sources[0], &|_, _| {}, &AtomicBool::new(false));
+    assert!(matches!(&r, Err(UploadError::Verify { what, .. }) if what.contains("other content")), "{r:?}");
+    assert!(sources[0].path.exists(), "the file stays");
+}

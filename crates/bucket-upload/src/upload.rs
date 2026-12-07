@@ -302,7 +302,10 @@ impl<'a> Uploader<'a> {
             return Ok(done(Outcome::Uploaded, put.etag, if put_md5 { Check::Md5 } else { Check::SizeOnly }));
         }
         let meta = self.look_up(key)?.ok_or_else(|| UploadError::Verify { key: key.to_string(), what: "not found after the upload".into() })?;
-        let check = self.same_object(key, &meta, hashed, true, verify)?;
+        // (the object found is the one this upload sent only when its ETag is the one the upload was answered with:
+        // another writer may have replaced it since, and then its metadata says nothing)
+        let own = put.etag.as_deref().is_some_and(|e| e.trim_matches('"') == meta.etag.trim_matches('"'));
+        let check = self.same_object(key, &meta, hashed, own, verify)?;
         let check = if check == Check::SizeOnly
             && put_md5
             && put.etag.as_deref().is_some_and(|e| e.trim_matches('"').eq_ignore_ascii_case(meta.etag.trim_matches('"')))

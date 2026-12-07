@@ -68,6 +68,9 @@ pub struct State {
     /// Make each new object's ETag from its bytes (an MD5 hex, as S3 does for a simple upload);
     /// `None`: a counter.
     pub etag_of: Mutex<Option<fn(&[u8]) -> String>>,
+    /// Once the next PUT is stored and answered, replace that object's bytes with these (a new ETag, its metadata
+    /// kept): another writer replacing it before the uploader looks it up again.
+    pub replace_after_put: Mutex<Option<Vec<u8>>>,
     etags: AtomicUsize,
 }
 
@@ -252,9 +255,17 @@ fn handle(c: &mut TcpStream, s: &State, rec: &Recorded, body: Vec<u8>) -> std::i
             if s.truncate_puts.load(Ordering::SeqCst) {
                 body.pop();
             }
-            objects.insert(key, Obj { data: body, etag: etag.clone(), content_type, meta });
+            objects.insert(key.clone(), Obj { data: body, etag: etag.clone(), content_type, meta });
             drop(objects);
-            respond(c, 200, &[("ETag", format!("\"{etag}\""))], b"", false)
+            let answered = respond(c, 200, &[("ETag", format!("\"{etag}\""))], b"", false);
+            if let Some(other) = s.replace_after_put.lock().unwrap().take() {
+                let new = format!("{}-replaced", s.new_etag(&other));
+                if let Some(o) = s.objects.lock().unwrap().get_mut(&key) {
+                    o.data = other;
+                    o.etag = new;
+                }
+            }
+            answered
         }
         "GET" | "HEAD" => {
             let Some(mut o) = s.objects.lock().unwrap().get(&key).cloned() else {
