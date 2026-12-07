@@ -195,16 +195,15 @@ fn uploads_wait_for_a_write_profile_and_resume_after_a_restart() {
     assert!(u["uploads"][0]["reason"].as_str().unwrap().contains("upload"), "{u}");
     assert!(ids.iter().all(|id| r.store.state(&path_of(&r.s, *id)) == BucketState::PendingUpload));
     assert_eq!(fake.puts(), 0);
-    // a library whose reference of the same id is another bucket never gets them
+    // the reference's profile now resolves to another bucket on this computer: no request at all, and the reason
     ok.store(true, Ordering::Relaxed);
-    r.s.bucket_refs = vec![BucketRef { bucket: "photos-2".into(), ..reference() }];
-    r.s.reload_buckets();
-    let u = uploads(&mut r.s, json!({"wait": true}));
-    assert!(u["uploads"].as_array().unwrap().iter().all(|x| x["reason"].as_str().is_some_and(|t| t.contains("belongs to"))), "{u}");
-    assert_eq!(fake.puts(), 0);
+    *fake.identity.lock().unwrap() = Some(super::Destination { bucket: "photos-2".into(), ..FakeBucket::default_identity() });
+    let calls = fake.calls().len();
+    let u = uploads(&mut r.s, json!({"retry": true, "wait": true}));
+    assert!(u["uploads"].as_array().unwrap().iter().all(|x| x["reason"].as_str().is_some_and(|t| t.contains("photos-2"))), "{u}");
+    assert_eq!(fake.calls().len(), calls, "{:?}", fake.calls());
     ok.store(false, Ordering::Relaxed);
-    r.s.bucket_refs = vec![reference()];
-    r.s.reload_buckets();
+    *fake.identity.lock().unwrap() = None;
     let paths: Vec<String> = ids.iter().map(|id| path_of(&r.s, *id)).collect();
     drop(r);
     // the next session has the profile
@@ -218,6 +217,38 @@ fn uploads_wait_for_a_write_profile_and_resume_after_a_restart() {
     }
     assert!(until(|| uploads(&mut r.s, json!({}))["imports"][0]["manifest"].is_string()), "the import's manifest survives the restart");
     no_reads(&fake);
+    drop(r);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Where an upload goes is recorded in its pin: with `uploads.json` lost it still resumes to that bucket; a pin with
+/// none recorded never uploads (not on a retry either) until the person confirms the reference.
+#[test]
+fn an_upload_goes_only_to_the_bucket_recorded_in_its_pin() {
+    let dir = crate::tests_xmp::temp_dir("bucket-import-destination");
+    let (fake, ok) = (FakeBucket::new(), Arc::new(AtomicBool::new(false)));
+    let mut r = session(&dir, &fake, &ok);
+    let src = photos(&dir, 1);
+    let id = ids(&import(&mut r.s, &[&src], json!({})))[0];
+    let recorded = path_of(&r.s, id);
+    // a pin made with no destination (an index written before they were kept)
+    let legacy = super::Location::new("main", "lib/originals/aa/legacy.jpg").to_path();
+    r.store.pin_pending_upload(&legacy, &src.join("IMG_0000.JPG")).unwrap();
+    drop(r);
+    std::fs::remove_file(dir.join("cache").join("uploads.json")).unwrap();
+    ok.store(true, Ordering::Relaxed);
+    let mut r = session(&dir, &fake, &ok);
+    let u = uploads(&mut r.s, json!({"retry": true, "wait": true}));
+    assert_eq!(r.store.state(&recorded), BucketState::Local, "{u}");
+    assert!(fake.has(&super::Location::parse(&recorded).unwrap().key));
+    let left = u["uploads"].as_array().unwrap();
+    assert_eq!(left.len(), 1, "{u}");
+    assert!(left[0]["reason"].as_str().unwrap().contains("isn't recorded"), "{u}");
+    assert!(!fake.calls().iter().any(|c| format!("{c:?}").contains("legacy")), "{:?}", fake.calls());
+    // confirming the reference records where it goes; then it uploads (and fails its content check: not a real key)
+    let c = uploads(&mut r.s, json!({"confirm": "main", "retry": true, "wait": true}));
+    assert_eq!(c["confirmed"], 1, "{c}");
+    assert_eq!(r.store.upload_destination(&legacy), Some(FakeBucket::default_identity()));
     drop(r);
     let _ = std::fs::remove_dir_all(&dir);
 }

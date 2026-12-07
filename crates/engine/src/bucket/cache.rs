@@ -30,6 +30,23 @@ pub enum Pin {
     PendingUpload,
 }
 
+/// Where an original waiting for its upload must go: the bucket it was imported for, as the credentials profile on
+/// this computer resolved it then (provider name, endpoint as [`super::object_store::normal_endpoint`] compares it,
+/// bucket). Kept in the pin itself so it survives without the upload queue's own file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Destination {
+    pub provider: String,
+    pub endpoint: String,
+    pub bucket: String,
+}
+
+impl std::fmt::Display for Destination {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} bucket '{}' at {}", self.provider, self.bucket, self.endpoint)
+    }
+}
+
 /// One cached original.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -45,6 +62,10 @@ pub(crate) struct Entry {
     pub last_used: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin: Option<Pin>,
+    /// With [`Pin::PendingUpload`]: the bucket the upload must go to (`None` in an index written before it was kept:
+    /// such an upload doesn't start until a destination is confirmed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<Destination>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -163,8 +184,8 @@ impl Cache {
 
     /// Record a completed download (its file is in place).
     pub fn insert(&mut self, l: &Location, size: u64, etag: &str) {
-        let pin = self.entries.get(&l.to_path()).and_then(|e| e.pin);
-        let e = Entry { reference: l.reference.clone(), key: l.key.clone(), size, etag: etag.to_string(), last_used: now_ms(), pin };
+        let (pin, destination) = self.entries.get(&l.to_path()).map(|e| (e.pin, e.destination.clone())).unwrap_or_default();
+        let e = Entry { reference: l.reference.clone(), key: l.key.clone(), size, etag: etag.to_string(), last_used: now_ms(), pin, destination };
         self.entries.insert(l.to_path(), e);
     }
 
@@ -185,6 +206,20 @@ impl Cache {
         match self.entries.get_mut(path) {
             Some(e) => {
                 e.pin = pin;
+                if pin.is_none() {
+                    e.destination = None;
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Record where `path`'s pending upload must go.
+    pub fn set_destination(&mut self, path: &str, destination: Option<Destination>) -> bool {
+        match self.entries.get_mut(path) {
+            Some(e) => {
+                e.destination = destination;
                 true
             }
             None => false,
@@ -423,8 +458,15 @@ mod tests {
         let root = dir("index");
         let mut c = Cache::default();
         c.open(root.clone());
-        let entry =
-            |reference: &str| Entry { reference: reference.into(), key: "k.jpg".into(), size: 4, etag: String::new(), last_used: 0, pin: None };
+        let entry = |reference: &str| Entry {
+            reference: reference.into(),
+            key: "k.jpg".into(),
+            size: 4,
+            etag: String::new(),
+            last_used: 0,
+            pin: None,
+            destination: None,
+        };
         let index = IndexFile { version: 1, entries: vec![entry(".."), entry("/etc"), entry("a/../../b")] };
         std::fs::write(root.join(INDEX), serde_json::to_vec(&index).unwrap()).unwrap();
         let mut c = Cache::default();

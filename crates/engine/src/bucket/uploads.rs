@@ -22,7 +22,7 @@ use lightcraft_bucket_upload::{Done, Hashed, Options, Outcome, Reader, Source, U
 use serde::{Deserialize, Serialize};
 
 use super::store::sanitize;
-use super::{BucketRef, BucketStore, Location, ObjectStore, UploadQueue};
+use super::{BucketRef, BucketStore, Destination, Location, ObjectStore, UploadQueue};
 use crate::activity::{Activity, Cancel, TaskGuard, Unit};
 
 /// Files uploaded at once.
@@ -496,14 +496,8 @@ impl Uploads {
     fn upload_one(&self, path: &str, info: &UploadInfo, cancel: &AtomicBool) -> Result<Done, NotDone> {
         let l = Location::parse(path).ok_or_else(|| NotDone::Failed(format!("{path}: not a bucket location")))?;
         let (r, w, rd) = self.clients(&l.reference).map_err(NotDone::Waiting)?;
-        if !info.bucket.is_empty() && info.bucket != r.display("") {
-            return Err(NotDone::Waiting(format!(
-                "it belongs to {}, but this library's reference '{}' is {} (open the library it was imported into)",
-                info.bucket,
-                r.id,
-                r.display("")
-            )));
-        }
+        check_destination(self.inner.store.upload_destination(path), w.destination().map_err(|e| sanitize(&e.to_string())), &r)
+            .map_err(NotDone::Waiting)?;
         let (file, _lease) = self
             .inner
             .store
@@ -531,6 +525,27 @@ impl Uploads {
         };
         up.upload(&src, &hashed, &l.key, &progress, cancel).map_err(not_done)
     }
+}
+
+/// Whether an upload may go where the write profile resolved on this computer sends it: only to the bucket recorded in
+/// its pin when it was imported ([`BucketStore::pin_pending_upload_to`]). No recorded bucket: it doesn't go at all.
+fn check_destination(recorded: Option<Destination>, actual: Result<Destination, String>, r: &BucketRef) -> Result<(), String> {
+    let recorded = recorded.ok_or_else(|| {
+        format!(
+            "the bucket this photo was imported for isn't recorded; import it again, or retry with the reference confirmed \
+             (bucket.uploads {{\"retry\": true, \"confirm\": \"{}\"}})",
+            r.id
+        )
+    })?;
+    let actual = actual?;
+    if actual != recorded {
+        return Err(format!(
+            "it was imported for {recorded}, but the write profile of reference '{}' on this computer is {actual} (open the library \
+             it was imported into, or fix the credentials profile)",
+            r.id
+        ));
+    }
+    Ok(())
 }
 
 fn set(st: &mut State, path: &str, state: JobState) {

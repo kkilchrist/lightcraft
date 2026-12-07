@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use lightcraft_bucket::{Counters, Error, ListPage};
 use serde::Serialize;
 
-use super::cache::{Cache, DEFAULT_LIMIT_MB, Pin};
+use super::cache::{Cache, DEFAULT_LIMIT_MB, Destination, Pin};
 use super::object_store::{Connector, ObjectStore, default_connector};
 use super::{BUCKET_CANCELLED, BUCKET_OFFLINE, BUCKET_REMOTE, BucketRef, Location};
 use crate::activity::{Activity, Cancel, Unit};
@@ -685,6 +685,16 @@ impl BucketStore {
     /// Put the local file `src` into the cache as `path`'s original, pinned [`Pin::PendingUpload`] (never evicted until
     /// [`Self::unpin`]): the uploader's first step for a photo imported with upload. Copied, so `src` stays as it was.
     pub fn pin_pending_upload(&self, path: &str, src: &Path) -> Result<PathBuf, String> {
+        self.pin(path, src, None)
+    }
+
+    /// [`Self::pin_pending_upload`], recording in the pin itself the bucket the upload must go to (written in the same
+    /// `index.json` as the pin: no pin without it). An upload goes nowhere else ([`Self::upload_destination`]).
+    pub fn pin_pending_upload_to(&self, path: &str, src: &Path, destination: Destination) -> Result<PathBuf, String> {
+        self.pin(path, src, Some(destination))
+    }
+
+    fn pin(&self, path: &str, src: &Path, destination: Option<Destination>) -> Result<PathBuf, String> {
         let l = Location::parse(path).ok_or_else(|| format!("{path}: not a bucket location"))?;
         let mut c = lock(&self.cache);
         let dest = c.file_for(&l).ok_or("no folder for the bucket cache on this machine")?;
@@ -699,8 +709,41 @@ impl BucketStore {
         std::fs::rename(&part, &dest).map_err(|e| format!("{}: {e}", dest.display()))?;
         c.insert(&l, size, "");
         c.set_pin(path, Some(Pin::PendingUpload));
+        c.set_destination(path, destination);
         c.save();
         Ok(dest)
+    }
+
+    /// The bucket `path`'s pending upload must go to, as recorded when it was pinned (`None`: not pinned, or pinned
+    /// with none recorded: such an upload doesn't start).
+    pub fn upload_destination(&self, path: &str) -> Option<Destination> {
+        lock(&self.cache).entries().find(|(p, e)| p.as_str() == path && e.pin == Some(Pin::PendingUpload)).and_then(|(_, e)| e.destination.clone())
+    }
+
+    /// Record where a pending upload with no destination must go (the person confirmed it). False when `path` isn't
+    /// waiting for its upload or already has one (a recorded destination is never changed).
+    pub fn confirm_upload_destination(&self, path: &str, destination: Destination) -> bool {
+        let mut c = lock(&self.cache);
+        let open = c.entries().any(|(p, e)| p.as_str() == path && e.pin == Some(Pin::PendingUpload) && e.destination.is_none());
+        if open {
+            c.set_destination(path, Some(destination));
+            c.save();
+        }
+        open
+    }
+
+    /// The bucket reference `r` stands for, as this computer's credentials resolve its read profile (the one the
+    /// person browses and connected with), without a request. When its write profile resolves too, it must be the same
+    /// bucket: an error otherwise.
+    pub fn destination_for(&self, r: &BucketRef) -> Result<Destination, String> {
+        let read = self.reader(&r.id)?.destination().map_err(|e| sanitize(&e.to_string()))?;
+        if let Ok(w) = self.writer(r) {
+            let write = w.destination().map_err(|e| sanitize(&e.to_string()))?;
+            if write != read {
+                return Err(format!("bucket reference '{}': its write profile is {write}, its read profile {read}", r.id));
+            }
+        }
+        Ok(read)
     }
 
     /// Take `path`'s pin off (its upload was verified): from now on it is a cached original like any other.

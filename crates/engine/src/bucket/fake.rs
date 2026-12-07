@@ -31,6 +31,8 @@ pub struct FakeBucket {
     pub hold_uploads: AtomicBool,
     /// Uploads fail with HTTP 500 (after being logged).
     pub fail_uploads: AtomicBool,
+    /// The bucket this fake says it is ([`ObjectStore::destination`]); `None`: `s3` `photos-1` at the S3 default.
+    pub identity: Mutex<Option<super::Destination>>,
     next_etag: Mutex<u64>,
 }
 
@@ -57,6 +59,10 @@ impl FakeBucket {
     /// Whole-object downloads made.
     pub fn whole_downloads(&self) -> usize {
         self.calls().iter().filter(|c| matches!(c, Call::Whole(_))).count()
+    }
+
+    pub fn default_identity() -> super::Destination {
+        super::Destination { provider: "s3".into(), endpoint: "https://s3.us-east-1.amazonaws.com".into(), bucket: "photos-1".into() }
     }
 
     /// Uploads made (or tried).
@@ -162,6 +168,10 @@ impl ObjectStore for FakeBucket {
         progress(bytes.len() as u64, Some(bytes.len() as u64));
         std::fs::rename(&part, dest).map_err(|e| Error::Io(e.to_string()))?;
         Ok(meta)
+    }
+
+    fn destination(&self) -> Result<super::Destination, Error> {
+        Ok(self.identity.lock().unwrap_or_else(PoisonError::into_inner).clone().unwrap_or_else(FakeBucket::default_identity))
     }
 
     fn put_file(&self, key: &str, src: &Path, opts: &PutOptions) -> Result<PutResult, Error> {

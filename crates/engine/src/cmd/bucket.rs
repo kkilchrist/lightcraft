@@ -419,6 +419,8 @@ fn import_upload(s: &mut Session, p: &Value) -> Result<Value> {
     let lib_dir = s.library.as_ref().map(|l| l.dir.clone());
     let expansion = crate::import::expand_report(&paths, lib_dir.as_deref(), crate::walk::Limits::default());
 
+    // the bucket these originals are for, recorded in each pin: an upload never goes anywhere else
+    let destination = store.destination_for(&r).map_err(|e| bad(C, e))?;
     let task = s.activity.start("bucketImport", "Importing photos into a bucket", crate::activity::Cancel::Yes);
     task.detail(&r.display(&r.prefix));
     let cancel = task.cancel_flag().unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
@@ -445,8 +447,12 @@ fn import_upload(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         }
         let pending = matches!(store.state(&path), crate::bucket::BucketState::PendingUpload);
+        if pending {
+            // importing it again confirms where a pin with no recorded bucket goes (one recorded is never changed)
+            store.confirm_upload_destination(&path, destination.clone());
+        }
         if !before.contains_key(&path) && !pending {
-            if let Err(e) = store.pin_pending_upload(&path, Path::new(&local.source)) {
+            if let Err(e) = store.pin_pending_upload_to(&path, Path::new(&local.source), destination.clone()) {
                 failed.push(json!({"source": local.source, "path": path, "error": e}));
                 continue;
             }
@@ -594,6 +600,18 @@ fn uploads_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let store = store(s, C)?;
     let uploads = s.bucket_uploads.clone().ok_or_else(|| bad(C, "this session doesn't upload to buckets"))?;
     let mut out = json!({});
+    // `confirm`: a reference id. Pins of that reference with no recorded bucket get the one it resolves to now
+    if let Some(id) = p.get("confirm").filter(|v| !v.is_null()) {
+        let id = id.as_str().ok_or_else(|| bad(C, "`confirm` is a bucket reference id"))?;
+        let r = store.reference(id).ok_or_else(|| bad(C, format!("unknown bucket reference `{id}`")))?;
+        let d = store.destination_for(&r).map_err(|e| bad(C, e))?;
+        let n = store
+            .pending_uploads()
+            .iter()
+            .filter(|path| Location::parse(path).is_some_and(|l| l.reference == id) && store.confirm_upload_destination(path, d.clone()))
+            .count();
+        out["confirmed"] = json!(n);
+    }
     match p.get("retry") {
         None | Some(Value::Bool(false)) | Some(Value::Null) => {}
         Some(Value::Bool(true)) => out["retried"] = json!(uploads.retry(None)),

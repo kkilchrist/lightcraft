@@ -128,7 +128,9 @@ whose original is an object the import puts in the bucket:
    SHA-256>/<SHA-256>.<extension in lower case>` (no `.<extension>` when the name has none of plain letters and
    digits). The photo keeps its file name (`IMG_0001.JPG`); the key never holds any of it.
 3. The file is copied into the cache of originals and pinned (`pendingUpload`): never evicted, whatever the cache's
-   limit, until its upload is verified.
+   limit, until its upload is verified. The pin records the bucket the original is for (provider, endpoint, bucket,
+   as this computer's credentials resolve the reference's read profile; its write profile, when usable now, must
+   resolve to the same one, or the import is refused).
 4. The normal import runs on those paths (mode add: presets, keywords, duplicates, one undo step). Everything it
    reads (the header, the thumbnail, the metadata, and with `smartPreviews: true` the smart preview) comes from the
    pinned copy: no request to the bucket. The photo is usable at once.
@@ -161,8 +163,12 @@ The queue keeps what it knows of each file (original name, capture date, size, S
 goes to) in `uploads.json` in the cache folder, beside the pins (both are per machine). When a library opens, every
 original pinned for its upload is queued again: uploads resume after a restart. One that can't start waits, with the
 reason in `bucket.uploads`: the library has no reference of that id, the reference has no write profile, the
-credentials file on this computer lacks it, or the reference of that id is now another bucket (an upload never goes
-to another library's bucket). Failed and cancelled uploads stay pinned and are tried again with
+credentials file on this computer lacks it, or its write profile now resolves to another bucket than the one recorded in
+the pin. Before every upload attempt the write profile's provider, endpoint and bucket are compared with the pin's: an
+upload never goes anywhere else, and a retry doesn't change that. The bucket is kept in the pin itself (`index.json`,
+written with the pin), so it holds without `uploads.json`. A pin with no bucket recorded (made before it was kept)
+never uploads: import the file again into the reference, or confirm the reference with `bucket.uploads {"confirm":
+"<reference id>"}`, which records the bucket it resolves to now for that reference's pins that have none. Failed and cancelled uploads stay pinned and are tried again with
 `bucket.uploads {"retry": true}` or when the library next opens.
 
 ### Object metadata
@@ -349,7 +355,8 @@ machine.
 ### `cmd:bucket.uploads`
 
 The uploads not yet verified, with their state; `retry` (`true`, or a list of catalog paths) queues failed, cancelled
-and waiting ones again; `wait` returns once none is queued or running (at most `timeoutS`). An upload leaves the list
+and waiting ones again (each is checked against the bucket recorded in its pin again); `confirm` (a reference id)
+records that reference's current bucket for its pins that have none (`confirmed`: how many); `wait` returns once none is queued or running (at most `timeoutS`). An upload leaves the list
 once its object is verified. `imports` lists the imports whose files were all tried in this session.
 
 ```json

@@ -22,6 +22,9 @@ pub trait ObjectStore: Send + Sync {
     fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>, Error>;
     /// The whole object into `dest` (through `<dest>.partial`, removed on failure or cancel).
     fn get_to_file(&self, key: &str, dest: &Path, progress: &mut dyn FnMut(u64, Option<u64>), cancel: &AtomicBool) -> Result<ObjectMeta, Error>;
+    /// Where requests go, as this computer's credentials resolved them (provider, normalised endpoint, bucket): no
+    /// request is made.
+    fn destination(&self) -> Result<super::Destination, Error>;
     /// Upload `src` as `key`, with progress and a cancel flag (for the uploader; see [`Client::put_file_with`]).
     fn put_file(&self, key: &str, src: &Path, opts: &PutOptions) -> Result<PutResult, Error>;
 }
@@ -50,6 +53,11 @@ impl ObjectStore for Client {
     fn put_file(&self, key: &str, src: &Path, opts: &PutOptions) -> Result<PutResult, Error> {
         Client::put_file_with(self, key, src, opts)
     }
+
+    fn destination(&self) -> Result<super::Destination, Error> {
+        let p = self.profile();
+        Ok(super::Destination { provider: p.provider.name().to_string(), endpoint: normal_endpoint(&p.endpoint_url()?), bucket: p.bucket.clone() })
+    }
 }
 
 /// Makes the [`ObjectStore`] of a reference, counting its requests in the counters given. Errors are for people and
@@ -69,7 +77,7 @@ pub fn credentials_path() -> Option<PathBuf> {
 }
 
 /// `endpoint` compared as an address: trimmed, scheme and host in lower case, no trailing `/`.
-fn normal_endpoint(endpoint: &str) -> String {
+pub(crate) fn normal_endpoint(endpoint: &str) -> String {
     let e = endpoint.trim().trim_end_matches('/');
     match e.split_once("://") {
         Some((scheme, rest)) => {
