@@ -315,8 +315,15 @@ fn checksums_are_asked_for_and_sent_only_where_the_provider_takes_them() {
         let src = dir.join("f");
         std::fs::write(&src, &data).unwrap();
         let put = |key: &str, checksum_sha256: bool| {
-            let opts =
-                PutOptions { content_type: "image/x-test", metadata: &[], if_none_match: false, checksum_sha256, progress: None, cancel: None };
+            let opts = PutOptions {
+                content_type: "image/x-test",
+                metadata: &[],
+                if_none_match: false,
+                checksum_sha256,
+                payload_sha256: None,
+                progress: None,
+                cancel: None,
+            };
             c.put_file_with(key, &src, &opts).unwrap();
             s.requests().iter().rev().find(|q| q.method == "PUT").unwrap().header(CHECKSUM_SHA256).map(str::to_string)
         };
@@ -340,8 +347,15 @@ fn checksums_are_asked_for_and_sent_only_where_the_provider_takes_them() {
         s.state.objects.lock().unwrap().get_mut("k").unwrap().checksum = Some((sent.clone(), String::new()));
         assert_eq!(c.head("k").unwrap().unwrap().checksum_sha256, asks.then(|| sha256.clone()), "{provider:?}: no type header");
         // a wrong checksum is refused by the service and nothing is kept
-        let wrong =
-            PutOptions { content_type: "image/x-test", metadata: &[], if_none_match: false, checksum_sha256: true, progress: None, cancel: None };
+        let wrong = PutOptions {
+            content_type: "image/x-test",
+            metadata: &[],
+            if_none_match: false,
+            checksum_sha256: true,
+            payload_sha256: None,
+            progress: None,
+            cancel: None,
+        };
         let other = dir.join("other");
         std::fs::write(&other, b"other bytes").unwrap();
         assert_eq!(
@@ -435,6 +449,7 @@ fn an_upload_reports_progress_and_a_cancel_leaves_no_object() {
         metadata: &[],
         if_none_match: false,
         checksum_sha256: false,
+        payload_sha256: None,
         progress: Some(&progress),
         cancel: Some(&cancel),
     };
@@ -459,6 +474,7 @@ fn an_upload_reports_progress_and_a_cancel_leaves_no_object() {
         metadata: &[],
         if_none_match: false,
         checksum_sha256: false,
+        payload_sha256: None,
         progress: Some(&progress),
         cancel: Some(&never),
     };

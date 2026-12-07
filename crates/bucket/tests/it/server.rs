@@ -255,6 +255,10 @@ fn handle(c: &mut TcpStream, s: &State, rec: &Recorded, body: Vec<u8>) -> std::i
             if rec.header("x-amz-checksum-sha256").is_some_and(|c| c != lightcraft_bucket::sha256_base64(&body)) {
                 return respond(c, 400, &xml, xml_error("BadDigest").as_bytes(), false);
             }
+            // (a body that isn't what the request was signed for is refused, as SigV4 says)
+            if rec.header("x-amz-content-sha256").is_some_and(|h| h != lightcraft_bucket::sigv4::sha256_hex(&body)) {
+                return respond(c, 400, &xml, xml_error("XAmzContentSHA256Mismatch").as_bytes(), false);
+            }
             let etag = s.new_etag(&body);
             let content_type = rec.header("content-type").unwrap_or("binary/octet-stream").to_string();
             let mut body = body;

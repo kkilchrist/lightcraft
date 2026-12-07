@@ -310,9 +310,17 @@ impl<'a> Uploader<'a> {
             metadata: &metadata,
             if_none_match: self.opts.conditional_put,
             checksum_sha256: self.opts.checksum_sha256,
+            // (hashed once, by the caller: the service refuses a body that isn't those bytes)
+            payload_sha256: Some(&hashed.sha256),
             progress: Some(progress),
             cancel: Some(cancel),
         };
+        // the file isn't hashed again for the upload: its size is looked at, and the service compares the body with
+        // the SHA-256 the request is signed with (and, where it takes one, the checksum sent)
+        let size_now = std::fs::metadata(&src.path).map_err(|e| UploadError::Read(format!("{}: {e}", src.path.display())))?.len();
+        if size_now != hashed.size {
+            return Err(UploadError::Damaged { key: key.to_string(), what: format!("{size_now} bytes, not {}", hashed.size) });
+        }
         let put = {
             let _label = self.scope(LABEL);
             self.writer.put(key, &src.path, &opts)
@@ -330,6 +338,9 @@ impl<'a> Uploader<'a> {
                     None if self.reader.is_none() => Ok(done(Outcome::Skipped, None, Check::SizeOnly)),
                     None => Err(UploadError::Verify { key: key.to_string(), what: "refused as existing, but not found".into() }),
                 };
+            }
+            Err(Error::Http { status: 400, code: Some(code), .. }) if code == "BadDigest" || code == "XAmzContentSHA256Mismatch" => {
+                return Err(UploadError::Damaged { key: key.to_string(), what: format!("the bucket answered {code}") });
             }
             Err(e) => return Err(UploadError::bucket(key, e)),
         };
@@ -500,6 +511,7 @@ impl<'a> Uploader<'a> {
             metadata: &[],
             if_none_match: self.opts.conditional_put,
             checksum_sha256: false,
+            payload_sha256: None,
             progress: None,
             cancel: Some(cancel),
         };

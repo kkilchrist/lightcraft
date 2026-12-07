@@ -453,9 +453,16 @@ a later one).
   provider's SHA-256. The local file is read once more for its MD5 only where an ETag is all there is to compare
   with: an object already at the key with no provider SHA-256 and an ETag of an MD5's shape (uploaded before
   checksums were sent), or a provider that is sent no checksum. That read also re-hashes the SHA-256, so the MD5
-  is never of other bytes than the ones named. Per upload on S3, R2 and B2 the file's bytes go through SHA-256
-  three times as before (the staging copy, the check before the upload, the request's signature) and through MD5
-  not at all, where it was twice.
+  is never of other bytes than the ones named.
+- **One hash per upload.** The SHA-256 taken while an original is copied into the folder of waiting uploads is
+  the one value: it names the object, signs the request (`x-amz-content-sha256`) and is the checksum sent. On S3,
+  R2 and B2 the file's bytes go through SHA-256 once (it was three times: the copy, a check before the upload, the
+  request's signature) and through MD5 not at all (it was twice). A waiting copy that went bad since is refused by
+  the service (400 `BadDigest`, measured on all three on 2026-12-07; `XAmzContentSHA256Mismatch` from the signature
+  on any conforming endpoint): the upload is `failed` with "the file to upload is damaged … nothing was uploaded",
+  nothing is stored, and it is not tried again until someone retries it. For any other provider, which is sent no
+  checksum, the copy is still hashed once more just before its upload (twice in all, where it was three times):
+  there only the request's signature would catch a damaged copy, and that is not known to be checked everywhere.
 
 ## Errors a frontend matches
 

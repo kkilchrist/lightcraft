@@ -341,6 +341,37 @@ fn the_files_md5_is_read_only_where_the_etag_is_all_there_is() {
     }
 }
 
+/// A file is hashed once, by whoever names it: the upload is signed for that SHA-256 (and carries it as its checksum
+/// where the provider takes one) without reading the file again. A file that is no longer those bytes is refused by
+/// the bucket, reported as damaged, never retried, and nothing is stored; one whose size changed isn't even sent.
+#[test]
+fn a_file_that_changed_since_it_was_hashed_is_refused_by_the_bucket() {
+    for provider in [Provider::S3, Provider::Other] {
+        let s = server();
+        let c = client_of(&s, provider);
+        let dir = tmp(&format!("damaged-{}", provider.name()));
+        let sources = files(&dir);
+        let never = AtomicBool::new(false);
+        let up = Uploader::new(&c, Some(&c), Options { conditional_put: false, ..Options::new(provider, "lib/") }).unwrap();
+        let hashed = hash_file(&sources[0].path, &never).unwrap();
+        let key = up.key_for(&hashed.sha256, &sources[0].name);
+        // the same size, other bytes
+        let mut bytes = std::fs::read(&sources[0].path).unwrap();
+        bytes[100] ^= 0xff;
+        std::fs::write(&sources[0].path, &bytes).unwrap();
+        let refused = up.upload(&sources[0], &hashed, &key, &|_, _| {}, &never);
+        let code = if provider == Provider::S3 { "BadDigest" } else { "XAmzContentSHA256Mismatch" };
+        assert!(matches!(&refused, Err(UploadError::Damaged { what, .. }) if what.contains(code)), "{provider:?}: {refused:?}");
+        assert!(refused.unwrap_err().to_string().contains("damaged"));
+        assert_eq!((puts(&s), s.object(&key).is_none()), (1, true), "{provider:?}: sent once, nothing stored");
+        // another size: not sent at all
+        bytes.push(0);
+        std::fs::write(&sources[0].path, &bytes).unwrap();
+        assert!(matches!(up.upload(&sources[0], &hashed, &key, &|_, _| {}, &never), Err(UploadError::Damaged { .. })));
+        assert_eq!(puts(&s), 1, "{provider:?}");
+    }
+}
+
 /// Where the provider takes it, the upload carries the file's SHA-256 (`x-amz-checksum-sha256`) and the bucket's own
 /// SHA-256 of the object, read with `HEAD`, is the proof: nothing is read back, whatever the ETag looks like. A
 /// provider that doesn't take the header never gets it. A bucket whose SHA-256 of the object differs fails.

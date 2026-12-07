@@ -258,6 +258,11 @@ impl ObjectStore for FakeBucket {
             return Err(Error::Http { status: 500, code: Some("InternalError".into()), message: None });
         }
         let bytes = std::fs::read(src).map_err(|e| Error::Io(e.to_string()))?;
+        // (as the services do: a body that isn't the SHA-256 it was sent with is refused, and nothing is kept)
+        if opts.payload_sha256.is_some_and(|h| h != lightcraft_bucket::sigv4::sha256_hex(&bytes)) {
+            let code = if opts.checksum_sha256 { "BadDigest" } else { "XAmzContentSHA256Mismatch" };
+            return Err(Error::Http { status: 400, code: Some(code.into()), message: None });
+        }
         let len = bytes.len() as u64;
         let progress = |n| {
             if let Some(p) = opts.progress {

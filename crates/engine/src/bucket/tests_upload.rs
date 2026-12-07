@@ -627,3 +627,56 @@ fn an_upload_carries_its_sha256_only_where_the_provider_keeps_one() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+fn files_in(dir: &Path, out: &mut Vec<PathBuf>) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.is_dir() { files_in(&p, out) } else { out.push(p) }
+    }
+}
+
+/// The SHA-256 taken when an original was copied into the folder of waiting uploads is the one its upload is sent
+/// with: the copy isn't hashed again. A copy damaged since is refused by the bucket (its checksum isn't the body's):
+/// the upload fails once, saying the copy is damaged, nothing is stored, and it isn't tried again by itself. For a
+/// provider that is sent no checksum the copy is still hashed before the upload, and a damaged one isn't sent.
+#[test]
+fn a_damaged_waiting_original_is_refused_and_not_retried() {
+    for (provider, endpoint, sent) in [("s3", None, 1), ("other", Some("https://objects.example.com"), 0)] {
+        let dir = crate::tests_xmp::temp_dir(&format!("bucket-upload-damaged-{provider}"));
+        let (fake, ok) = (FakeBucket::new(), Arc::new(AtomicBool::new(false)));
+        if let Some(e) = endpoint {
+            *fake.identity.lock().unwrap() = Some(super::Destination { provider: provider.into(), endpoint: e.into(), bucket: "photos-1".into() });
+        }
+        let mut r = session(&dir, &fake, &ok);
+        r.s.bucket_refs = vec![BucketRef { provider: provider.into(), endpoint: endpoint.map(str::to_string), ..reference() }];
+        r.s.reload_buckets();
+        let src = photos(&dir, 1);
+        let original = std::fs::read(src.join("IMG_0000.JPG")).unwrap();
+        let out = import_then_lose_profile(&mut r.s, &ok, &[&src]);
+        let id = ids(&out)[0];
+        assert!(until(|| uploads(&mut r.s, json!({}))["uploads"][0]["state"] == "waiting"), "{provider}");
+        // the copy waiting on this computer goes bad (same size, another byte)
+        let mut copies = Vec::new();
+        files_in(r.store.pending_dir().unwrap().dir(), &mut copies);
+        copies.retain(|p| std::fs::read(p).is_ok_and(|b| b == original));
+        assert!(!copies.is_empty(), "{provider}: the original waits on this computer");
+        let mut bad = original.clone();
+        bad[200] ^= 0xff;
+        for copy in &copies {
+            std::fs::write(copy, &bad).unwrap();
+        }
+        ok.store(true, Ordering::Relaxed);
+        let u = uploads(&mut r.s, json!({"retry": true, "wait": true}));
+        assert_eq!(u["uploads"][0]["state"], "failed", "{provider}: {u}");
+        let error = u["uploads"][0]["error"].as_str().unwrap();
+        assert!(error.contains(if sent == 1 { "damaged" } else { "isn't the content its key was made from" }), "{provider}: {error}");
+        std::thread::sleep(Duration::from_millis(150));
+        let originals = fake.calls().iter().filter(|c| matches!(c, Call::Put(k) if k.contains("/originals/"))).count();
+        assert_eq!(originals, sent, "{provider}: sent at most once, never again by itself: {:?}", fake.calls());
+        let key = super::Location::parse(&path_of(&r.s, id)).unwrap().key;
+        assert!(!fake.has(&key), "{provider}: nothing is stored");
+        assert_eq!(r.store.state(&path_of(&r.s, id)), BucketState::PendingUpload, "{provider}: the copy is kept");
+        drop(r);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

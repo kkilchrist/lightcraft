@@ -137,6 +137,11 @@ pub struct PutOptions<'a> {
     /// [`crate::Capabilities::checksum_sha256_put`]): the service refuses a body that differs and keeps the checksum
     /// with the object, where a later `HEAD` reads it.
     pub checksum_sha256: bool,
+    /// The file's SHA-256 (lower-case hex) when the caller already has it: the file is then not read again to hash
+    /// it. It is what the request is signed with (`x-amz-content-sha256`) and what `checksum_sha256` sends, so a file
+    /// that no longer holds those bytes is refused by the service (HTTP 400 `XAmzContentSHA256Mismatch` or
+    /// `BadDigest`) and nothing is stored. `None`: the file is hashed here first.
+    pub payload_sha256: Option<&'a str>,
     /// Told the body bytes sent so far and the file's length as the upload goes (from 0 again
     /// when a failed try is retried).
     pub progress: Option<&'a (dyn Fn(u64, u64) + Sync)>,
@@ -649,7 +654,11 @@ impl Client {
         metadata: &[(String, String)],
         if_none_match: bool,
     ) -> Result<PutResult, Error> {
-        self.put_file_with(key, src, &PutOptions { content_type, metadata, if_none_match, checksum_sha256: false, progress: None, cancel: None })
+        self.put_file_with(
+            key,
+            src,
+            &PutOptions { content_type, metadata, if_none_match, checksum_sha256: false, payload_sha256: None, progress: None, cancel: None },
+        )
     }
 
     /// [`Client::put_file`] with progress and a cancel flag ([`PutOptions`]). A raised flag stops
@@ -668,7 +677,14 @@ impl Client {
         if opts.if_none_match {
             headers.push(("if-none-match".into(), "*".into()));
         }
-        let (len, hash) = hash_file(src)?;
+        let (len, hash) = match opts.payload_sha256 {
+            Some(known) if crate::is_sha256_hex(known) => {
+                let len = std::fs::metadata(src).map_err(|e| Error::Io(format!("{}: {e}", src.display())))?.len();
+                (len, known.to_ascii_lowercase())
+            }
+            Some(_) => return Err(Error::Config("the payload's SHA-256 must be 64 hex digits".into())),
+            None => hash_file(src)?,
+        };
         if opts.checksum_sha256
             && let Some(digest) = crate::checksum::unhex(&hash)
         {
