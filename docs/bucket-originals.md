@@ -26,17 +26,39 @@ People and logs see the bucket's own address instead: `s3://<bucket>/<key>`, `r2
 
 ## References and credentials
 
-A library keeps its bucket references in its `prefs.json` (`buckets`), with the cache's size limit:
+A library keeps its bucket references in its `prefs.json` (`buckets`):
 
 ```json
 {
   "buckets": [
     {"id": "main", "provider": "s3", "endpoint": null, "region": "us-west-2", "bucket": "my-photos",
      "prefix": "", "readProfile": "s3-read", "writeProfile": "s3-upload"}
-  ],
-  "bucketCacheMb": 20000
+  ]
 }
 ```
+
+What belongs to this computer is never in a library (a library is copied and shared): the cache of originals' size
+limit and the thumbnail download limit (`bucket-settings.json`), the references this computer approved
+(`bucket-approvals.json`), and the originals waiting for their upload (the folder `bucket-pending`), all in this
+computer's LightCraft settings folder. A `bucketCacheMb` an older library has in its `prefs.json` is ignored.
+
+### Approval on this computer
+
+A reference read from a library's `prefs.json` makes no request until this computer approves it: `bucket.connect`
+(which records it) or `bucket.approve {ref}` (which checks it against this computer's credentials file, no request).
+Until then `bucket.references` says `needsApproval: true`, its photos load as unreachable, and the window's Buckets
+shows Connect on This Computer…. An approval is of the reference as it is: one whose provider, endpoint, bucket,
+prefix or profiles changed in the library needs approving again. `bucket-approvals.json`:
+
+```json
+{"format": "lightcraft-bucket-approvals", "version": 1,
+ "approvals": [{"library": "/Users/me/Pictures/LightCraft Library", "reference": "main", "readProfile": "s3-read",
+                "writeProfile": "s3-upload", "provider": "s3", "bucket": "my-photos", "endpoint": "", "prefix": "",
+                "approved": "2026-12-07T11:35:24Z"}]}
+```
+
+A reference with no provider or no bucket is refused when the library opens (skipped, logged), as one with an invalid
+id or prefix is.
 
 `readProfile` and `writeProfile` name sections of the credentials file on this computer; the library never holds
 a key. `prefix` is where the library's photos are in the bucket (what `bucket.list` and `bucket.add` start from):
@@ -75,10 +97,17 @@ is made with a marker file, `.lightcraft-bucket-cache`; an existing folder witho
 and one with other files in it is refused (`bucket.cache` reports `error`), never cleaned. Only files of the cache's
 own layout are ever removed (below), regular files at exactly that depth, never through a symbolic link. Each key is a file `<reference>/<2 hex>/<sha256 of the key>.<extension>` (the name comes from the key's hash, never
 from the key; an index entry whose reference id isn't valid is ignored); a download in progress is
-`*.partial` and never counts. `index.json` in the folder keeps each file's size, ETag, last use and pin, written
-atomically. After each download, the least recently used files are removed until the cache is under
-`bucketCacheMb` (default 20000 MB). Never removed: a file pinned as waiting for its upload, a file a load has open,
-the file just downloaded.
+`*.partial` and never counts. `index.json` in the folder keeps each file's size, ETag and last use, written
+atomically and merged under `index.lock` with what another LightCraft process wrote meanwhile (neither loses the
+other's downloads). An `index.json` that doesn't read is set aside as `index.json.bad-<seconds>` and the cache is
+rebuilt from the files of its layout (they count, and are evicted first; `bucket.cache` says so in `notice`). After
+each download, the least recently used files are removed until the cache is under this computer's limit
+(`bucket.cache {limitMb}`, saved in `bucket-settings.json`; `$LIGHTCRAFT_BUCKET_CACHE_MB` overrides it; default
+20000 MB). Never removed: a file a load has open, the file just downloaded. Originals waiting for their upload are
+not in this cache at all (below).
+
+A cache folder (or upload folder) on a drive that isn't connected (`/Volumes/<name>`, `/mnt`, `/media/<user>/…`,
+`/run/media/<user>/…`, a missing Windows drive) is refused, never made on the system disk at the mount point.
 
 ## What is read from the bucket
 
@@ -144,7 +173,7 @@ again. Smart previews and cached originals keep working meanwhile.
 | `local` | The original is in the cache. |
 | `remote` | Only in the bucket. |
 | `downloading` | Being downloaded: `done`, `total` bytes. |
-| `pendingUpload` | In the cache waiting for its upload (pinned). |
+| `pendingUpload` | On this computer in the folder of originals waiting to upload (below). |
 | `uploading` | Being uploaded: `done`, `total` bytes (with an upload queue registered). |
 | `unreachable` | The reference is in its backoff after an unreachable answer. |
 
@@ -157,19 +186,24 @@ whose original is an object the import puts in the bucket:
 2. Its catalog path is the object it will be: `bucket://<reference>/<prefix>originals/<first 2 hex of the
    SHA-256>/<SHA-256>.<extension in lower case>` (no `.<extension>` when the name has none of plain letters and
    digits). The photo keeps its file name (`IMG_0001.JPG`); the key never holds any of it.
-3. The file is copied into the cache of originals and pinned (`pendingUpload`): never evicted, whatever the cache's
-   limit, until its upload is verified. The pin records the bucket the original is for (provider, endpoint, bucket,
-   as this computer's credentials resolve the reference's read profile; its write profile, when usable now, must
-   resolve to the same one, or the import is refused).
+3. The file is copied into this computer's folder of originals waiting to upload (`pendingUpload`, below), with a
+   record of where it goes: the bucket (provider, endpoint, bucket, as this computer's credentials resolve the
+   reference's read profile; its write profile, when usable now, must resolve to the same one, or the import is
+   refused), the reference, key, profiles, name, size, SHA-256, MD5, capture time, import and library. Nothing there
+   is ever evicted or removed before its upload is verified.
 4. The normal import runs on those paths (mode add: presets, keywords, duplicates, one undo step). Everything it
    reads (the header, the thumbnail, the metadata, and with `smartPreviews: true` the smart preview) comes from the
-   pinned copy: no request to the bucket. The photo is usable at once.
-5. The upload runs in the background (below). Once the object is verified the pin comes off and the copy stays in the
-   cache as an ordinary original (`local`), evicted like any other when the cache is over its limit.
+   waiting copy: no request to the bucket. The photo is usable at once.
+5. The upload runs in the background (below). Once the object is verified the file moves into the cache of
+   originals as an ordinary original (`local`), evicted like any other when the cache is over its limit, and its
+   record goes.
+
+An import that fails part-way (after the catalog took some of its photos) still queues the uploads of the photos the
+library has; the others' copies are removed. The answer then carries `errors`.
 
 A file whose content is already in the library has the same object name, so it is a duplicate (`reason: path`, or
 `content` for a second copy in the same import) and is not uploaded again. Files the import doesn't add (failed,
-duplicates) give their pins back.
+duplicates) have their copies removed.
 
 Undo of the import removes the photos from the library only. Uploads already queued go on, and nothing in the bucket
 is ever deleted (no command deletes an object; the client has no delete).
@@ -185,21 +219,53 @@ detail, cancellable) while any runs. For each original:
 - The upload is signed with the reference's write profile. On S3 and R2 it also carries `If-None-Match: *`, so the
   service itself refuses to replace an object; B2 answers that header with 501, so it is never sent there (the lookup
   before is what keeps an object on B2).
-- After it, the object is looked up again with the read profile: its size must be the file's, and its ETag, when it is
-  an MD5 (a simple upload on S3, R2 and B2), the file's MD5. Then it is unpinned.
+- After it, the object is checked by content, never by size alone: its size must be the file's, and then, in this
+  order, its ETag when it is an MD5 (a simple upload on S3, R2 and B2) must be the file's MD5, else its
+  `x-amz-meta-content-sha256` the file's SHA-256, else it is read back (up to 512 MiB, in 8 MiB ranges with
+  `If-Match`) and hashed. An object that can only be checked by size is `failed` ("unverified … the original is
+  kept"), never counted as uploaded.
 - Requests are counted in `bucket.stats` under the labels `upload` (the uploads) and `upload:verify` (the lookups).
 
-The queue keeps what it knows of each file (original name, capture date, size, SHA-256, its import and the bucket it
-goes to) in `uploads.json` in the cache folder, beside the pins (both are per machine). When a library opens, every
-original pinned for its upload is queued again: uploads resume after a restart. One that can't start waits, with the
-reason in `bucket.uploads`: the library has no reference of that id, the reference has no write profile, the
-credentials file on this computer lacks it, or its write profile now resolves to another bucket than the one recorded in
-the pin. Before every upload attempt the write profile's provider, endpoint and bucket are compared with the pin's: an
-upload never goes anywhere else, and a retry doesn't change that. The bucket is kept in the pin itself (`index.json`,
-written with the pin), so it holds without `uploads.json`. A pin with no bucket recorded (made before it was kept)
-never uploads: import the file again into the reference, or confirm the reference with `bucket.uploads {"confirm":
-"<reference id>"}`, which records the bucket it resolves to now for that reference's pins that have none. Failed and cancelled uploads stay pinned and are tried again with
+### The folder of originals waiting to upload
+
+Per computer: `bucket-pending` in its settings folder (`$LIGHTCRAFT_BUCKET_PENDING_DIR` overrides it, unless the host
+chose the folder). It is made with the marker `.lightcraft-bucket-pending`; one that exists without it is refused,
+never written into. Its layout:
+
+```
+bucket-pending/
+  .lightcraft-bucket-pending
+  <id>.<ext>          the original (id: SHA-256 of provider, endpoint, bucket, reference and key)
+  <id>.json           its record
+  <id>.lock           held while a process uploads it
+  incoming/*.partial  a copy being made (left over ones older than an hour are removed)
+  batches/<batch>/batch.json, done-<id>.json, and batches/<batch>.lock (an import's manifest, once all are in)
+```
+
+A record (`format` `lightcraft-bucket-pending`, version 1):
+
+```json
+{"format": "lightcraft-bucket-pending", "version": 1, "reference": "main", "key": "photos/originals/52/52a3…9645.arw",
+ "destination": {"provider": "s3", "endpoint": "https://s3.us-west-2.amazonaws.com", "bucket": "my-photos"},
+ "readProfile": "s3-read", "writeProfile": "s3-upload", "name": "DSC00001.ARW", "size": 41323520,
+ "sha256": "52a3…9645", "md5": "9b1c…", "captured": "2026-12-02T21:34:10", "batch": "18a2f…",
+ "library": "/Users/me/Pictures/LightCraft Library", "created": "2026-12-07T11:35:24Z"}
+```
+
+The queue is in memory only, rebuilt from the folder whenever it is read: when a library opens, every original there
+is queued again (uploads resume after a restart, a crash, or in another process). An upload goes only to the
+`destination` its record names, with the record's profiles: before every attempt, the profiles' provider, endpoint
+and bucket are compared with it, and an upload never goes anywhere else, whatever the library's reference says now.
+One that can't start waits, with the reason in `bucket.uploads` (no write profile on this computer, a profile that
+now resolves to another bucket, a reader that is another bucket). Another process uploading it (it holds
+`<id>.lock`) shows as `elsewhere` and is watched until it ends. Failed and cancelled uploads are tried again with
 `bucket.uploads {"retry": true}` or when the library next opens.
+
+What a crash can leave is kept and reported, never removed: a record whose file is gone (`missing` in
+`bucket.uploads`, `pendingMissing` in `bucket.cache`), a file with no record (`pendingOrphans`). Disconnecting a
+reference, undoing the import, a damaged cache index or a second process lose nothing: the folder is the only place
+the waiting originals are, and nothing in it is removed before its upload is verified. Originals an older version
+pinned in the cache are moved here (with a record) the first time a library opens.
 
 ### Object metadata
 
@@ -242,6 +308,15 @@ The whole error string is one of these when it is about the bucket (`crates/engi
 | `BUCKET_REMOTE` | `the original is in the bucket; it isn't downloaded in the background` |
 | `BUCKET_OFFLINE` | `the bucket can't be reached` |
 | `BUCKET_CANCELLED` | `the download of the original was cancelled` |
+
+A failure of the bucket itself (unreachable, refused, no such object) is never `invalid parameters`: `bucket.list`,
+`bucket.add`'s listing and `bucket.connect`'s check fail as `<command>: <the bucket's words>` (kind `other`, or
+`cancelled`), so these texts stay matchable inside them. Wrong parameters stay `badParams`.
+
+Requests: plain `http://` endpoints are refused unless the host connected to is this computer (`localhost`,
+`127.0.0.0/8`, `::1`), and then only path-style; object keys with a `.` or `..` segment or a control character are
+refused and left out of listings; a listing is followed for at most 200 pages and 10000 folders, and stops at a
+repeated continuation token; profiles never show their key id or secret (`Debug` included).
 
 ## What a photo in a bucket can't do
 
@@ -288,10 +363,9 @@ an invalid id or prefix, a stated value the profile doesn't have, a bucket that 
 ### `cmd:bucket.disconnect`
 
 Removes the reference from `prefs.json` only. Photos stay; they load again once a reference with the same id is
-connected. Originals imported into it and not uploaded yet stay pinned in this computer's cache (`index.json`) and
-listed in `uploads.json`: their uploads wait ("the library has no bucket reference …") and go on once a reference
-with the same id is connected again (`bucket.uploads {retry: true}`, or the next start), still only to the bucket
-recorded in each pin. Nothing is lost; the window's Disconnect… names how many would wait.
+connected. Originals imported into it and not uploaded yet stay in this computer's folder of originals waiting to
+upload, each with its record; their uploads go on with the record's bucket and profiles (or wait, saying why), still
+only to the bucket each record names. Nothing is lost; the window's Disconnect… names how many there are.
 
 ```json
 → {"ref": "main"}
@@ -388,9 +462,12 @@ machine.
 ### `cmd:bucket.uploads`
 
 The uploads not yet verified, with their state; `retry` (`true`, or a list of catalog paths) queues failed, cancelled
-and waiting ones again (each is checked against the bucket recorded in its pin again); `confirm` (a reference id)
-records that reference's current bucket for its pins that have none (`confirmed`: how many); `wait` returns once none is queued or running (at most `timeoutS`). An upload leaves the list
-once its object is verified. `imports` lists the imports whose files were all tried in this session.
+and waiting ones again (each is checked against the bucket its record names again); `confirm` (a reference id)
+records that reference's current bucket for waiting originals an older version left without one (`confirmed`: how
+many); `wait` returns once none is queued or running (at most `timeoutS`). An upload leaves the list once its object
+is verified. Each upload carries `file` (its copy in the folder); `missing` lists records whose file is gone, and
+`folder` the folder. `imports` lists the imports whose files were all tried in this session. States: `queued`,
+`uploading`, `waiting` (`reason`), `elsewhere` (another process), `failed` (`error`), `cancelled`.
 
 ```json
 → {"retry": true, "wait": true}
@@ -436,18 +513,26 @@ Removes cached originals (of `ids`, else all). The originals stay in the bucket.
 ← {"evicted": 1, "bytes": 41323520, "kept": []}
 ```
 
-`kept` lists `{path, reason: pendingUpload | inUse}`.
+`kept` lists `{path, reason: pendingUpload | inUse}` (a waiting original is in its own folder, never evicted).
 
 ### `cmd:bucket.cache`
 
-Reports the cache; with `limitMb` or `reset` (the default limit), saves the limit in `prefs.json` and applies it.
-The folder is not a library setting (`dir` is refused): set `LIGHTCRAFT_BUCKET_CACHE_DIR`.
+Reports the cache and the folder of originals waiting to upload; with `limitMb` or `reset` (the default limit),
+`thumbnailDownloadMb` (or `null` for its default), saves this computer's setting in `bucket-settings.json` and
+applies it. The folder is not a library setting (`dir` is refused): set `LIGHTCRAFT_BUCKET_CACHE_DIR`.
 
 ```json
 → {"limitMb": 5000}
 ← {"dir": "/Volumes/Big/LightCraft originals", "limitBytes": 5242880000, "usedBytes": 41323520, "files": 1,
-   "pinned": 0, "limitMb": 5000, "usedMb": 39.4}
+   "pinned": 2, "limitMb": 5000, "usedMb": 39.4, "limitFrom": "settings",
+   "thumbnailDownloadMb": 64, "thumbnailDownloadFrom": "default",
+   "pendingDir": "/Users/me/Library/Application Support/LightCraft/bucket-pending", "pendingFiles": 2,
+   "pendingBytes": 47114240, "pendingMissing": 0, "pendingOrphans": 0}
 ```
+
+`pinned` counts the originals waiting to upload (in their own folder). `notice` is added when the cache's index
+was set aside and rebuilt, `pendingError` when the upload folder can't be used (then nothing can be imported with
+upload).
 
 `error` is added when the folder is not in use (one with other files in it, a symbolic link); `dir` is then
 `null` and nothing is cached.
@@ -485,14 +570,17 @@ background`. (Before, it answered `ok: true` around an inner `"ok": false`.)
 
 ## For a UI
 
-- Badges: `bucket.status` (from memory, no request): `pendingUpload` (in the cache, waiting), `uploading` (`done`,
+- Badges: `bucket.status` (from memory, no request): `pendingUpload` (on this computer, waiting), `uploading` (`done`,
   `total` bytes), `local`, `remote`, `downloading`, `unreachable`.
 - Activity rows: `bucketImport` (Unit count: files hashed, then the import; cancellable), `bucketUpload` (Unit bytes
-  over all the queued uploads, the file being sent as its detail; cancelling stops every upload, which stay pinned as
+  over all the queued uploads, the file being sent as its detail; cancelling stops every upload, which stay waiting as
   `cancelled`), `bucketDownload` (bytes), `bucketFetch`, `bucketAdd`.
 - An uploads list: `bucket.uploads` (state, reason or error per file; `retry`), and its `imports` for the manifests.
-- Pinning (engine): `BucketStore::pin_pending_upload(path, src)`, `unpin(path)`, `pending_uploads()` (they survive a
-  restart through `index.json`); the queue is `bucket::Uploads`, registered as the store's `UploadQueue`.
+- Waiting originals (engine): `BucketStore::stage_pending`, `pending_items()`, `pending_uploads()`, `finish_pending`
+  ([`crate::bucket::pending`]); the queue is `bucket::Uploads`, registered as the store's `UploadQueue`.
+- Requests that wait on a bucket (`bucket.add`, `bucket.import`, `bucket.fetch`, `bucket.uploads {wait}`) come in
+  steps (`BucketAdd`, `UploadImport`, `BucketFetch`): a window runs the requests on a worker and never on its UI
+  thread; `bucket.connect` right after a check of the same reference doesn't list again.
 
 ## In the window
 
