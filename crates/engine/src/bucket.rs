@@ -42,7 +42,7 @@ mod uploads;
 
 /// `bucket.import` in steps, for a window that reads the files off its UI thread.
 #[cfg(not(target_arch = "wasm32"))]
-pub use crate::cmd::bucket::{BucketAdd, BucketFetch, UploadImport, import_waited, keep_thumbnails};
+pub use crate::cmd::bucket::{BucketAdd, BucketFetch, BucketList, UploadImport, connect_check, import_waited, keep_thumbnails};
 #[cfg(not(target_arch = "wasm32"))]
 pub use cache::{Destination, Pin};
 #[cfg(not(target_arch = "wasm32"))]
@@ -68,10 +68,9 @@ thread_local! {
     static NO_DOWNLOADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static GRID_THUMBNAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static WINDOW_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Requests this thread tried to make as the window's, refused ([`set_window_thread`]).
+    static WINDOW_VIOLATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
-
-/// Requests the window's thread tried to make, refused ([`set_window_thread`]).
-static WINDOW_VIOLATIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Mark this thread as the window's (the app's frame loop, a headless window harness): no bucket request may run on
 /// it. One that tries is refused ([`BUCKET_ON_WINDOW_THREAD`]) and counted ([`window_violations`]).
@@ -84,9 +83,10 @@ pub fn on_window_thread() -> bool {
     WINDOW_THREAD.with(|b| b.get())
 }
 
-/// How many bucket requests the window's thread tried to make in this process (each refused).
+/// How many bucket requests this thread tried to make while it was the window's (each refused). Asked on the window's
+/// thread: its own count (a test's window is its own thread, so tests running at once don't mix theirs).
 pub fn window_violations() -> usize {
-    WINDOW_VIOLATIONS.load(std::sync::atomic::Ordering::Relaxed)
+    WINDOW_VIOLATIONS.with(std::cell::Cell::get)
 }
 
 /// The refusal of a bucket request on the window's thread (a defect: it is logged and counted).
@@ -97,7 +97,7 @@ pub(crate) fn off_window_thread(what: &str) -> Result<(), String> {
     if !on_window_thread() {
         return Ok(());
     }
-    WINDOW_VIOLATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    WINDOW_VIOLATIONS.with(|n| n.set(n.get() + 1));
     log::error!("bucket: {what} on the window's thread, refused");
     Err(BUCKET_ON_WINDOW_THREAD.to_string())
 }

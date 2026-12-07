@@ -377,3 +377,53 @@ fn chosen_paths_join_an_open_dialog() {
         other => panic!("{other:?}"),
     }
 }
+
+/// No bucket request runs on the window's thread while a person goes through the window's bucket flows: imports whose
+/// uploads and manifests are still to do when the references are loaded again (as a library opened), approving,
+/// connecting, listing, Try Again, the Bucket Uploads dialog, Settings changes, Disconnect, and develop tools that read
+/// the picture of a photo whose original is only in the bucket (from a picture in memory, else refused as not
+/// downloaded: never downloaded).
+#[test]
+fn no_bucket_request_runs_on_the_window_thread() {
+    let mut r = rig("window-thread", 2, Some("upload"));
+    let before = lightcraft_engine::bucket::window_violations();
+    // imported while the bucket can't be reached: the uploads and the manifest wait
+    r.fake.offline.store(true, Ordering::Relaxed);
+    import_folder(&mut r);
+    r.fake.offline.store(false, Ordering::Relaxed);
+    // the references loaded again (a library opened, an approval): the waiting uploads and manifest go on off it
+    run(&mut r.h, "bucket.approve", json!({"ref": "main"}));
+    run(&mut r.h, "bucket.uploads", json!({"retry": true}));
+    assert!(r.h.settle(T));
+    run(&mut r.h, "bucket.uploads", json!({"wait": true, "timeoutS": 30}));
+    // connecting and listing (the control channel's, as an agent's)
+    run(&mut r.h, "bucket.connect", json!({"id": "second", "readProfile": "read", "prefix": "other"}));
+    run(&mut r.h, "bucket.list", json!({"ref": "main", "recursive": true}));
+    // the Bucket Uploads dialog, and Settings with its changes
+    run(&mut r.h, "dialog.bucketUploads", json!({}));
+    assert!(r.h.settle(T));
+    r.h.app.ui.dialog = Some(Dialog::Settings { tab: "performance".into() });
+    for _ in 0..4 {
+        r.h.step();
+    }
+    run(&mut r.h, "bucket.cache", json!({"limitMb": 5000}));
+    run(&mut r.h, "bucket.cache", json!({"thumbnailBudgetMb": 500}));
+    r.h.app.ui.dialog = None;
+    // develop tools on a photo whose original is only in the bucket: refused as not downloaded, nothing requested
+    run(&mut r.h, "bucket.evict", json!({}));
+    let id = photos(&r.h)[0];
+    assert!(!r.store.is_local(&path_of(&r.h, id)), "only in the bucket now");
+    run(&mut r.h, "library.select", json!({"ids": [id.0]}));
+    r.fake.clear_calls();
+    for (command, params) in
+        [("develop.wb", json!({"mode": "auto"})), ("develop.autoBwMix", json!({})), ("develop.wbPick", json!({"x": 0.5, "y": 0.5}))]
+    {
+        // (answered from a picture in memory, or refused as not downloaded: either way, nothing is requested)
+        let answer = r.h.request("engine.execute", json!({"command": command, "params": params}), T);
+        assert!(answer["ok"] == true || answer["error"].as_str().is_some_and(|e| e.contains("bucket")), "{command}: {answer}");
+    }
+    assert_eq!(r.fake.whole_downloads(), 0, "{:?}", r.fake.calls());
+    run(&mut r.h, "bucket.disconnect", json!({"ref": "second"}));
+    assert!(r.h.settle(T));
+    assert_eq!(lightcraft_engine::bucket::window_violations() - before, 0, "requests tried on the window's thread");
+}

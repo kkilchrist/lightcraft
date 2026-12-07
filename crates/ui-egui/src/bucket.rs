@@ -313,13 +313,16 @@ pub(crate) fn download_then(app: &mut LightcraftApp, _ctx: &egui::Context, p: &s
             store.try_again(r);
         }
         let p = p.clone();
-        let work = move || store.fetch(&path).map(|_| ());
-        let done = move |app: &mut LightcraftApp, ctx: &egui::Context, r: Result<(), String>| match r {
-            Ok(()) => {
+        // (the download's lease is held until `then` has run: the original can't leave the cache in between, which
+        // would leave `then` without it on the UI thread)
+        let work = move || store.fetch(&path).map(|(_, lease)| lease);
+        let done = move |app: &mut LightcraftApp, ctx: &egui::Context, r: Result<lightcraft_engine::bucket::Lease, String>| match r {
+            Ok(lease) => {
                 originals_changed(app);
                 if let Err(e) = app.run(then, p) {
                     app.toast(ctx, e);
                 }
+                drop(lease);
             }
             Err(e) => app.toast(ctx, error_text(&e)),
         };

@@ -1,5 +1,7 @@
 //! Bucket commands from the control channel (an agent, `mcp --connect`) that make requests or wait: `bucket.add`,
-//! `bucket.import`, `bucket.fetch`, and `bucket.uploads` with `wait`. In the window they run as the engine's steps
+//! `bucket.import`, `bucket.fetch`, `bucket.list`, `bucket.connect` (its check), and `bucket.uploads` with `wait`. The
+//! others (`approve`, `disconnect`, `cache`, `uploads` without `wait`) make no request and run as they come (the
+//! engine refuses any request on the window's thread: [`lightcraft_engine::bucket::set_window_thread`]). In the window they run as the engine's steps
 //! ([`lightcraft_engine::bucket::BucketAdd`] and the others): the session's part on the UI thread, the requests,
 //! downloads and waits on a worker, answered when they end, so the window never stops answering while a bucket is
 //! slow or can't be reached. (The headless CLI and MCP session run them in one go: nothing there to keep answering.)
@@ -14,7 +16,7 @@ use crate::control::{self, Outcome};
 /// Whether `id` with `p` is run here (then [`ask`] answers it).
 pub fn handles(id: &str, p: &Value) -> bool {
     match id {
-        "bucket.add" | "bucket.import" | "bucket.fetch" => true,
+        "bucket.add" | "bucket.import" | "bucket.fetch" | "bucket.list" | "bucket.connect" => true,
         "bucket.uploads" => p.get("wait").and_then(Value::as_bool) == Some(true),
         _ => false,
     }
@@ -30,7 +32,7 @@ fn wait_limit(p: &Value) -> std::time::Duration {
 /// Run `id` with `p` off the UI thread; `reply` gets its answer when it ends.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn ask(app: &mut LightcraftApp, id: &str, p: &Value, reply: Sender<Value>) -> Outcome {
-    use lightcraft_engine::bucket::{BucketAdd, BucketFetch, UploadImport};
+    use lightcraft_engine::bucket::{BucketAdd, BucketFetch, BucketList, UploadImport};
     let generation = app.session.library_generation();
     let answer = move |r: Result<Value, String>| {
         // (a caller that gave up has no one to send to)
@@ -71,6 +73,25 @@ pub fn ask(app: &mut LightcraftApp, id: &str, p: &Value, reply: Sender<Value>) -
                 answer(Ok(v));
             };
             crate::tasks::spawn(app, crate::i18n::tr("Downloading originals"), None, work, done)
+        }),
+        "bucket.list" => BucketList::new(&mut app.session, p).map_err(|e| e.to_string()).and_then(|mut job| {
+            let work = move || {
+                job.run();
+                job
+            };
+            let done = move |app: &mut LightcraftApp, _: &egui::Context, job: BucketList| {
+                answer(job.finish(&mut app.session).map_err(|e| e.to_string()));
+            };
+            crate::tasks::spawn(app, crate::i18n::tr("Listing a bucket"), None, work, done)
+        }),
+        "bucket.connect" => lightcraft_engine::bucket::connect_check(&app.session, p).map_err(|e| e.to_string()).and_then(|(store, r)| {
+            // listed on a worker first: the command then takes that check instead of listing on this thread
+            let params = p.clone();
+            let work = move || store.check_reference(&r).map(|_| ());
+            let done = move |app: &mut LightcraftApp, _: &egui::Context, checked: Result<(), String>| {
+                answer(checked.map_err(|e| format!("bucket.connect: {e}")).and_then(|()| app.run("bucket.connect", params)));
+            };
+            crate::tasks::spawn(app, crate::i18n::tr("Checking the bucket"), None, work, done)
         }),
         "bucket.import" => {
             let wait = p.get("wait").and_then(Value::as_bool) == Some(true);

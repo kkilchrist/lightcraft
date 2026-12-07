@@ -590,6 +590,7 @@ impl BucketStore {
     /// Check `r` can be reached and read: one page of its listing at its prefix, with a connection of its own (the
     /// reference need not be in use).
     pub fn check_reference(&self, r: &BucketRef) -> Result<ListPage, String> {
+        super::off_window_thread("a check of a reference")?;
         let connector = self.connector.read().unwrap_or_else(PoisonError::into_inner).clone();
         let client = connector(r, &self.counters).map_err(|e| sanitize(&e))?;
         let page = self.labelled("list", || client.list(&r.prefix, Some('/'), None)).map_err(|e| match Failure::of(e) {

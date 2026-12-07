@@ -764,6 +764,8 @@ impl LightcraftApp {
     /// hidden, from `Context::run_logic`. It may read the refreshed viewport fields only: never
     /// `i.time`, events, keys or dropped files.
     pub fn logic(&mut self, ctx: &egui::Context) {
+        // this is the window's thread: no bucket request may run on it (the engine refuses one and counts it)
+        lightcraft_engine::bucket::set_window_thread(true);
         self.drain_ui_completions(ctx);
         self.sync_prep_settings();
         i18n::set_language(self.ui.language);

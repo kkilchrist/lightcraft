@@ -362,6 +362,14 @@ impl Headless {
 
     /// Run one frame.
     pub fn step(&mut self) {
+        // the window's thread for the frame (as the app's frame loop marks it), its own again after: a script or test
+        // that calls the engine between frames isn't the window
+        lightcraft_engine::bucket::set_window_thread(true);
+        self.step_frame();
+        lightcraft_engine::bucket::set_window_thread(false);
+    }
+
+    fn step_frame(&mut self) {
         (self.size, self.pixels_per_point) = bounded_viewport(self.size, self.pixels_per_point);
         let mut raw = HeadlessView::raw_input(self.size, self.pixels_per_point, self.time, std::mem::take(&mut self.events));
         raw.viewports.entry(ViewportId::ROOT).or_default().maximized = Some(self.window_maximized);

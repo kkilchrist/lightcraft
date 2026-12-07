@@ -58,6 +58,21 @@ fn photos_of(s: &Session, id: &str) -> usize {
     s.catalog.photos().filter(|p| matches!(&p.source, Source::File { path } if Location::parse(path).is_some_and(|l| l.reference == id))).count()
 }
 
+/// What `bucket.connect` with `p` checks by listing (its id, read profile and prefix), and the store that lists: a
+/// window lists with it on a worker first ([`BucketStore::check_reference`]), so the command then lists nothing on the
+/// window's thread.
+pub fn connect_check(s: &Session, p: &Value) -> Result<(Arc<BucketStore>, BucketRef)> {
+    const C: &str = "bucket.connect";
+    let store = store(s, C)?;
+    let id = str_param(p, "id").map(str::trim).ok_or_else(|| bad(C, "missing `id`"))?;
+    let read_profile = str_param(p, "readProfile").map(str::trim).filter(|v| !v.is_empty()).ok_or_else(|| bad(C, "missing `readProfile`"))?;
+    let mut prefix = str_param(p, "prefix").map(|v| v.trim().trim_start_matches('/').to_string()).unwrap_or_default();
+    if !prefix.is_empty() && !prefix.ends_with('/') {
+        prefix.push('/');
+    }
+    Ok((store, BucketRef { id: id.to_string(), read_profile: read_profile.to_string(), prefix, ..Default::default() }))
+}
+
 fn connect(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "bucket.connect";
     let store = store(s, C)?;
@@ -217,13 +232,48 @@ fn is_photo_key(key: &str) -> bool {
 }
 
 fn list(s: &mut Session, p: &Value) -> Result<Value> {
-    const C: &str = "bucket.list";
-    let store = store(s, C)?;
-    let r = reference(s, p, C)?;
-    let prefix = str_param(p, "prefix").map(|v| v.trim_start_matches('/').to_string()).unwrap_or_else(|| r.prefix.clone());
-    let recursive = p.get("recursive").and_then(Value::as_bool).unwrap_or(false);
-    let max = p.get("max").and_then(Value::as_u64).map_or(MAX_OBJECTS, |m| (m as usize).clamp(1, MAX_OBJECTS));
-    let (page, truncated) = store.list_all(&r.id, &prefix, (!recursive).then_some('/'), max).map_err(|e| bucket_error(C, e))?;
+    let mut job = BucketList::new(s, p)?;
+    job.run();
+    job.finish(s)
+}
+
+/// `bucket.list` in steps, for a window: [`Self::new`] (the session's part), [`Self::run`] (the listing, on a worker)
+/// and [`Self::finish`] (the answer, with what the library holds).
+pub struct BucketList {
+    store: Arc<BucketStore>,
+    r: BucketRef,
+    prefix: String,
+    recursive: bool,
+    max: usize,
+    listed: Option<std::result::Result<(lightcraft_bucket::ListPage, bool), String>>,
+}
+
+impl BucketList {
+    pub fn new(s: &mut Session, p: &Value) -> Result<BucketList> {
+        const C: &str = "bucket.list";
+        let store = store(s, C)?;
+        let r = reference(s, p, C)?;
+        let prefix = str_param(p, "prefix").map(|v| v.trim_start_matches('/').to_string()).unwrap_or_else(|| r.prefix.clone());
+        let recursive = p.get("recursive").and_then(Value::as_bool).unwrap_or(false);
+        let max = p.get("max").and_then(Value::as_u64).map_or(MAX_OBJECTS, |m| (m as usize).clamp(1, MAX_OBJECTS));
+        Ok(BucketList { store, r, prefix, recursive, max, listed: None })
+    }
+
+    /// List (the requests): on any thread but the window's.
+    pub fn run(&mut self) {
+        self.listed = Some(self.store.list_all(&self.r.id, &self.prefix, (!self.recursive).then_some('/'), self.max));
+    }
+
+    /// The answer, from the listing [`Self::run`] made.
+    pub fn finish(self, s: &mut Session) -> Result<Value> {
+        const C: &str = "bucket.list";
+        let BucketList { store, r, prefix, listed, .. } = self;
+        let (page, truncated) = listed.unwrap_or_else(|| Err("not listed".into())).map_err(|e| bucket_error(C, e))?;
+        list_json(s, &store, &r, &prefix, &page, truncated)
+    }
+}
+
+fn list_json(s: &Session, store: &BucketStore, r: &BucketRef, prefix: &str, page: &lightcraft_bucket::ListPage, truncated: bool) -> Result<Value> {
     let in_library: std::collections::HashMap<String, u64> = s
         .catalog
         .photos()
@@ -251,7 +301,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({
         "ref": r.id,
         "prefix": prefix,
-        "display": r.display(&prefix),
+        "display": r.display(prefix),
         "folders": page.common_prefixes,
         "objects": objects,
         "truncated": truncated,
