@@ -20,6 +20,7 @@ mod alt_preview;
 mod appearance;
 mod before_after;
 mod browse_active;
+mod bucket_uploads;
 mod buckets;
 mod bursts;
 mod button;

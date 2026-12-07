@@ -24,6 +24,9 @@ pub(crate) enum Where {
     PendingUpload,
     /// Being uploaded: bytes done of total.
     Uploading { done: u64, total: u64 },
+    /// In the cache, waiting to be uploaded, and its upload stopped: it failed, was cancelled, or can't start on this
+    /// computer ([`upload_of`] says why).
+    UploadStopped,
     /// Not downloaded, and the bucket couldn't be reached a moment ago.
     Unreachable,
 }
@@ -37,6 +40,8 @@ pub struct BucketUi {
     pub(crate) fetching: Vec<PhotoId>,
     /// The Connect Bucket dialog's state besides its fields.
     pub(crate) connect: crate::dialogs::connect_bucket::ConnectState,
+    /// The Import to Bucket dialog's state besides its fields, and whether such an import is running.
+    pub(crate) import: crate::dialogs::import_to_bucket::ImportState,
 }
 
 /// The photo's `bucket://` location, when its original is in a bucket.
@@ -81,6 +86,7 @@ pub(crate) fn state_of(app: &LightcraftApp, photo: &Photo) -> Option<Where> {
             S::Local => Where::Local,
             S::Remote => Where::Remote,
             S::Downloading { done, total } => Where::Downloading { done, total },
+            S::PendingUpload if upload_of(app, path).is_some_and(|u| u.retryable()) => Where::UploadStopped,
             S::PendingUpload => Where::PendingUpload,
             S::Uploading { done, total } => Where::Uploading { done, total },
             S::Unreachable => Where::Unreachable,
@@ -107,6 +113,11 @@ pub(crate) fn location_of(app: &LightcraftApp, photo: &Photo) -> Option<String> 
     path_of(photo).map(|path| lightcraft_engine::bucket::display_path(&app.session.bucket_refs, path))
 }
 
+/// A `bucket://` location as people see it (`s3://bucket/key`).
+pub(crate) fn location_text(app: &LightcraftApp, path: &str) -> String {
+    lightcraft_engine::bucket::display_path(&app.session.bucket_refs, path)
+}
+
 /// The share of `done` in `total` (0 to 1), when the total is known.
 pub(crate) fn fraction(done: u64, total: u64) -> Option<f32> {
     (total > 0).then(|| (done as f64 / total as f64).clamp(0.0, 1.0) as f32)
@@ -128,6 +139,7 @@ pub(crate) fn headline(state: Where) -> String {
         }
         Where::Downloading { .. } => tr("Downloading original…").to_string(),
         Where::PendingUpload => tr("Waiting to upload").to_string(),
+        Where::UploadStopped => tr("Upload stopped").to_string(),
         Where::Uploading { done, total } if total > 0 => tr_format!("Uploading original… {done} of {total} MB", done = mb(done), total = mb(total)),
         Where::Uploading { .. } => tr("Uploading original…").to_string(),
         Where::Unreachable => tr("Bucket can't be reached").to_string(),
@@ -140,7 +152,10 @@ pub(crate) fn hint(state: Where) -> &'static str {
         Where::Local => "Opening and exporting use the downloaded original.",
         Where::Remote => "Opening the photo downloads its original; the Smart Preview is used meanwhile.",
         Where::Downloading { .. } => "The Smart Preview is used until the download finishes.",
-        Where::PendingUpload | Where::Uploading { .. } => "The original is kept on this computer until its upload is verified.",
+        Where::PendingUpload | Where::Uploading { .. } => {
+            "Not in the bucket yet: the original is only on this computer until its upload is verified."
+        }
+        Where::UploadStopped => "Not in the bucket yet: the original is only on this computer. Info and Bucket Uploads say why and try again.",
         Where::Unreachable => "Photos with a Smart Preview can still be edited; LightCraft tries the bucket again shortly.",
     })
 }
@@ -303,4 +318,132 @@ pub(crate) fn try_again(app: &mut LightcraftApp, photo: &Photo) {
 /// Whether the window is downloading this photo's original (a download it started, or the loupe's).
 pub(crate) fn downloading(app: &LightcraftApp, id: PhotoId) -> bool {
     app.ui.bucket.fetching.contains(&id)
+}
+
+/// Where the upload of an original imported into a bucket is (`bucket.uploads`' `state`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Upload {
+    /// Waiting for its turn.
+    Queued,
+    /// Being sent: bytes done of total.
+    Uploading { done: u64, total: u64 },
+    /// It can't start on this computer now: why (the engine's words).
+    Waiting(String),
+    /// It was tried and failed: the error.
+    Failed(String),
+    /// Stopped from its activity row.
+    Cancelled,
+}
+
+impl Upload {
+    /// It stopped, and Try Again queues it again.
+    pub(crate) fn retryable(&self) -> bool {
+        matches!(self, Upload::Waiting(_) | Upload::Failed(_) | Upload::Cancelled)
+    }
+}
+
+/// An original that isn't in its bucket yet, as the upload queue has it.
+#[derive(Clone, Debug)]
+pub(crate) struct PendingOriginal {
+    /// Its `bucket://` location (what Try Again names).
+    pub path: String,
+    /// The file's own name.
+    pub name: String,
+    pub size: u64,
+    pub state: Upload,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn upload_from(state: lightcraft_engine::bucket::JobState) -> Upload {
+    use lightcraft_engine::bucket::JobState as J;
+    match state {
+        J::Queued => Upload::Queued,
+        J::Uploading { done, total } => Upload::Uploading { done, total },
+        J::Waiting { reason } => Upload::Waiting(reason),
+        J::Failed { error } => Upload::Failed(error),
+        J::Cancelled => Upload::Cancelled,
+    }
+}
+
+/// The upload of the original at `path`, read from the queue in memory (no request, no command): `None` when it has
+/// none (in the bucket already, or never imported with upload).
+pub(crate) fn upload_of(app: &LightcraftApp, path: &str) -> Option<Upload> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        app.session.bucket_uploads.as_ref()?.state_of(path).map(upload_from)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (app, path);
+        None
+    }
+}
+
+/// Every original not yet in its bucket, from the queue in memory (as `bucket.uploads` lists them).
+pub(crate) fn pending_originals(app: &LightcraftApp) -> Vec<PendingOriginal> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let Some(q) = app.session.bucket_uploads.as_ref() else { return Vec::new() };
+        q.list()
+            .into_iter()
+            .map(|(path, info, state)| PendingOriginal { path, name: info.name, size: info.size, state: upload_from(state) })
+            .collect()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = app;
+        Vec::new()
+    }
+}
+
+/// The engine's reason an upload waits or failed, in the window's words where it is a common one; the engine's own
+/// text otherwise (it names no secret). The whole text is the tooltip.
+pub(crate) fn upload_reason(reason: &str) -> String {
+    use crate::i18n::tr;
+    let lower = reason.to_lowercase();
+    if lower.contains("has no write profile") {
+        tr("this bucket has no upload profile").to_string()
+    } else if lower.contains("credentials") && lower.contains("no profile") {
+        tr("its upload profile isn't on this computer").to_string()
+    } else if lower.contains("has no bucket reference") || lower.contains("no bucket reference") {
+        tr("its bucket isn't connected to this library").to_string()
+    } else if lower.contains("imported for") {
+        tr("the upload profile now points at another bucket").to_string()
+    } else if lower.contains("isn't recorded") {
+        tr("the bucket it was imported for isn't recorded").to_string()
+    } else {
+        reason.to_string()
+    }
+}
+
+/// What an upload's state is, for people: "Uploading… 3.1 of 20.0 MB", "Upload failed: …".
+pub(crate) fn upload_text(u: &Upload) -> String {
+    use crate::i18n::{tr, tr_format};
+    match u {
+        Upload::Queued => tr("Waiting to upload").to_string(),
+        Upload::Uploading { done, total } if *total > 0 => tr_format!("Uploading… {done} of {total} MB", done = mb(*done), total = mb(*total)),
+        Upload::Uploading { .. } => tr("Uploading…").to_string(),
+        Upload::Waiting(why) => tr_format!("Waiting: {reason}", reason = upload_reason(why)),
+        Upload::Failed(e) => tr_format!("Upload failed: {reason}", reason = upload_reason(e)),
+        Upload::Cancelled => tr("Upload cancelled").to_string(),
+    }
+}
+
+/// How many originals wait for their upload under reference `id` (all references with `None`).
+pub(crate) fn pending_under(app: &LightcraftApp, id: Option<&str>) -> usize {
+    pending_originals(app).iter().filter(|o| id.is_none_or(|id| ref_id(&o.path) == Some(id))).count()
+}
+
+/// The reference id of a `bucket://<ref>/<key>` location.
+pub(crate) fn ref_id(path: &str) -> Option<&str> {
+    path.strip_prefix(lightcraft_catalog::REMOTE_PREFIX)?.split('/').next().filter(|r| !r.is_empty())
+}
+
+/// Try the stopped uploads again: those of `paths`, or all of them (`bucket.uploads {retry}`).
+pub(crate) fn retry_uploads(app: &mut LightcraftApp, ctx: &egui::Context, paths: Option<Vec<String>>) {
+    let retry = paths.map_or(serde_json::json!(true), |p| serde_json::json!(p));
+    if let Err(e) = app.run("bucket.uploads", serde_json::json!({"retry": retry})) {
+        app.toast(ctx, e);
+    }
+    ctx.request_repaint();
 }

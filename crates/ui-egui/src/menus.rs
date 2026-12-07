@@ -70,7 +70,8 @@ pub fn ui_enabled(app: &LightcraftApp, id: &str) -> bool {
                 )
         }
         "app.showInFolders" => show_in_folders_enabled(app, None),
-        "dialog.connectBucket" => crate::bucket::reads_buckets(app),
+        "dialog.connectBucket" | "dialog.bucketUploads" => crate::bucket::reads_buckets(app),
+        "dialog.importToBucket" => crate::dialogs::import_to_bucket::unavailable(app).is_none(),
         "app.openSamModelFolder" => app.session.segmenter.dir.is_some() && app.services.open_with.is_some(),
         "file.exportPresets" => app.session.presets.iter().any(|p| !p.builtin),
         "file.exportMaskEffects" => !app.session.mask_effects.is_empty(),

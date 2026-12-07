@@ -264,6 +264,11 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("file.importLightroom", "Import Lightroom Catalog…", None, "File"),
     // {name?, readProfile?, writeProfile?, prefix?}: connect the library to a bucket that holds originals
     ("dialog.connectBucket", "Connect Bucket…", None, "File"),
+    // {ref?, paths?: [local file or folder] | path, smartPreviews?: true, choose?: files | folder}: import local photos
+    // while their originals are copied into a connected bucket (`bucket.import`, in the background)
+    ("dialog.importToBucket", "Import to Bucket…", None, "File"),
+    // the originals not yet in their bucket (`bucket.uploads`), with Try Again
+    ("dialog.bucketUploads", "Bucket Uploads…", None, "File"),
     ("file.addFromDevice", "Import from Device", None, ""),
     ("file.findMissing", "Find Missing Photos…", None, "File"),
     ("file.backupLibrary", "Back Up Library…", None, "File"),

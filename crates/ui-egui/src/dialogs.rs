@@ -32,10 +32,12 @@ pub(crate) use sam_model::show_model_folder;
 use sam_model::{sam_by_hand, sam_model_body};
 use slideshow_export::slideshow_export_body;
 
+pub mod bucket_uploads;
 pub mod connect_bucket;
 pub mod credits;
 pub mod faces;
 pub mod import;
+pub mod import_to_bucket;
 pub mod keymap;
 pub mod lightroom_destination;
 pub mod merge;
@@ -266,7 +268,8 @@ fn dialog_width(dlg: &Dialog) -> f32 {
         Dialog::FaceModel { .. } => 460.0,
         Dialog::LightroomCatalog { .. } => 440.0,
         Dialog::LightroomDestination { .. } => 480.0,
-        Dialog::ConnectBucket { .. } => 460.0,
+        Dialog::ConnectBucket { .. } | Dialog::ImportToBucket { .. } => 480.0,
+        Dialog::BucketUploads => 520.0,
         Dialog::Welcome { .. } => 460.0,
         Dialog::LensDatabase { .. } => 440.0,
         Dialog::ManageEffects { .. } => 560.0,
@@ -878,6 +881,8 @@ fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
         Dialog::LightroomDestination { .. } => "Import Lightroom Catalog",
         Dialog::ConnectBucket { .. } => "Connect Bucket",
         Dialog::DisconnectBucket { .. } => "Disconnect Bucket",
+        Dialog::ImportToBucket { .. } => "Import to Bucket",
+        Dialog::BucketUploads => "Bucket Uploads",
         Dialog::LensDatabase { .. } => "Lens Profiles",
         Dialog::SaveEffect { .. } => "New Effect Preset",
         Dialog::ManageEffects { .. } => "Manage Effect Presets",
@@ -1007,6 +1012,7 @@ fn fixed_ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> &'s
         d @ Dialog::LightroomDestination { .. } => crate::lightroom_destination::ok_label(d),
         Dialog::ConnectBucket { .. } => "Connect",
         Dialog::DisconnectBucket { .. } => "Disconnect",
+        Dialog::ImportToBucket { .. } => "Import",
         Dialog::Welcome { .. } => "",
         Dialog::LensDatabase { .. } => "Download",
         Dialog::SynchronizeFolder { .. } if informational => "Close",
@@ -1024,6 +1030,7 @@ fn fixed_ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> &'s
         | Dialog::ViewOptions
         | Dialog::MergeResult { .. }
         | Dialog::LightroomResult { .. }
+        | Dialog::BucketUploads
         | Dialog::DenoiseModel { .. }
         | Dialog::FaceModel { .. } => "Close",
     }
@@ -1055,7 +1062,8 @@ fn can_confirm(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> bool {
     );
     let bad_rules = matches!(dlg, Dialog::SmartRules { id, rules, .. }
         if no_match_album(app, *id).is_none() && !rules.check_for(&app.session.catalog, id.map(lightcraft_catalog::AlbumId)).is_empty());
-    let bucket_blocked = matches!(dlg, Dialog::ConnectBucket { .. }) && !connect_bucket::can_confirm(app, dlg);
+    let bucket_blocked = (matches!(dlg, Dialog::ConnectBucket { .. }) && !connect_bucket::can_confirm(app, dlg))
+        || (matches!(dlg, Dialog::ImportToBucket { .. }) && !import_to_bucket::can_confirm(app, dlg));
     !rename_blocked && !bucket_blocked && (informational || (!waiting && !bad_rules))
 }
 
@@ -1099,6 +1107,8 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
         {
             app.toast(ctx, e)
         }
+        // Import to Bucket stays open with the reason under its fields
+        Err(_) if import_to_bucket::keeps_open_on_error(dlg) => {}
         // the SAM 3 dialog stays open to show the download (or why it can't start)
         Err(e) if matches!(dlg, Dialog::SamModel { .. }) => {
             if let Dialog::SamModel { error, .. } = dlg {
@@ -2166,7 +2176,9 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
         Dialog::LightroomCatalog { .. } => lightroom_catalog_body(app, ui, t, dlg),
         d @ Dialog::LightroomDestination { .. } => crate::lightroom_destination::body(app, ui, d),
         d @ Dialog::ConnectBucket { .. } => connect_bucket::body(app, ui, t, confirm, d),
-        Dialog::DisconnectBucket { display, photos, .. } => {
+        d @ Dialog::ImportToBucket { .. } => import_to_bucket::body(app, ui, t, confirm, d),
+        Dialog::BucketUploads => bucket_uploads::body(app, ui, t),
+        Dialog::DisconnectBucket { id, display, photos, uploads } => {
             ui.label(crate::i18n::tr_format!("Disconnect {display} from this library?", display = display));
             let kept = if *photos == 1 {
                 crate::i18n::tr("Its 1 photo stays in the library with its edits and Smart Preview.").to_string()
@@ -2180,6 +2192,24 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
                 ))
                 .color(t.text_dim),
             );
+            if *uploads > 0 {
+                // the originals not uploaded yet stay pinned on this computer: their uploads wait for the bucket
+                let text = if *uploads == 1 {
+                    crate::i18n::tr_format!(
+                        "1 original imported into this bucket isn't uploaded yet. LightCraft's only copy of it is on this computer: it is kept, and its upload goes on once the bucket is connected again as “{id}”.",
+                        id = id,
+                    )
+                } else {
+                    crate::i18n::tr_format!(
+                        "{n} originals imported into this bucket aren't uploaded yet. LightCraft's only copy of them is on this computer: they are kept, and their uploads go on once the bucket is connected again as “{id}”.",
+                        n = uploads,
+                        id = id,
+                    )
+                };
+                let r = ui.add(egui::Label::new(egui::RichText::new(text).color(t.caution)).wrap());
+                crate::widgets::register_response("text:disconnectBucketUploads", r.rect, &r);
+                crate::widgets::announce_live(&r);
+            }
         }
         Dialog::LensDatabase { .. } => crate::lens_db::offer(ui),
         Dialog::RemoveFolder { .. } => remove_folder_body(ui, t, dlg),

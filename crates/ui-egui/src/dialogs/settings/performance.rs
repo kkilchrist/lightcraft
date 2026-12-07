@@ -160,6 +160,19 @@ fn bucket_originals(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             cleared = Some(app.run("bucket.evict", json!({})));
         }
     });
+    if pinned > 0 {
+        // why some (or all) stay: they aren't in the bucket yet
+        let text = crate::i18n::tr_format!(
+            "Clear Downloads never removes the {n} original{} waiting to upload: until each is in its bucket, this computer has LightCraft's only copy.",
+            crate::i18n::plural_s(pinned as usize),
+            n = pinned
+        );
+        let r = ui.horizontal(|ui| {
+            ui.add_space(LABEL_W);
+            ui.add(egui::Label::new(RichText::new(text).color(t.caution).size(11.5)).wrap())
+        });
+        crate::widgets::register_response("text:settingsBucketPinned", r.inner.rect, &r.inner);
+    }
     if let Some(r) = cleared {
         forget(ui);
         crate::bucket::originals_changed(app);

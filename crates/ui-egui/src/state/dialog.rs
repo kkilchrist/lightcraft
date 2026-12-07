@@ -52,7 +52,20 @@ pub enum Dialog {
         id: String,
         display: String,
         photos: usize,
+        /// Originals imported into it whose upload hasn't finished (they stay pinned on this computer and wait).
+        #[serde(default)]
+        uploads: usize,
     },
+    /// File ▸ Import to Bucket… (`dialog.importToBucket`, [`crate::dialogs::import_to_bucket`]): the reference the
+    /// originals are uploaded to, the local files and folders (one per line) and whether Smart Previews are built.
+    ImportToBucket {
+        reference: String,
+        paths: String,
+        smart_previews: bool,
+    },
+    /// File ▸ Bucket Uploads… (`dialog.bucketUploads`, [`crate::dialogs::bucket_uploads`]): the originals not yet in
+    /// their bucket, read from the upload queue as it shows.
+    BucketUploads,
     /// A Lightroom import result stays readable after its activity row disappears.
     LightroomResult {
         summary: String,

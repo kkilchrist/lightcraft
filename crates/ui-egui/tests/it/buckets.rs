@@ -1,5 +1,6 @@
-//! The Connect Bucket dialog as a screen reader meets it: a modal dialog with its title, the keyboard in the name
-//! field when it opens, Return to connect, and a refusal under its field announced as a live region.
+//! The bucket dialogs as a screen reader meets them: Connect Bucket (a modal dialog with its title, the keyboard in the
+//! name field when it opens, Return to connect, and a refusal under its field announced as a live region), Import to
+//! Bucket and Bucket Uploads (modal, titled, every control named, the keyboard inside, Escape closes).
 use std::sync::Arc;
 
 use egui::accesskit::{Live, Role};
@@ -23,6 +24,24 @@ pub fn give_bucket(s: &mut lightcraft_engine::Session, tag: &str) -> std::path::
     store.set_credentials_file(creds);
     store.set_connector(fake.connector());
     s.install_bucket(store);
+    dir
+}
+
+/// [`give_bucket`], with bucket `main` connected and uploading with profile `test`, its originals cached in the
+/// temporary folder.
+pub fn give_upload_bucket(s: &mut lightcraft_engine::Session, tag: &str) -> std::path::PathBuf {
+    let dir = give_bucket(s, tag);
+    s.bucket_refs = vec![lightcraft_engine::bucket::BucketRef {
+        id: "main".into(),
+        provider: "s3".into(),
+        bucket: "photos-1".into(),
+        region: Some("us-east-1".into()),
+        read_profile: "test".into(),
+        write_profile: Some("test".into()),
+        ..Default::default()
+    }];
+    s.bucket_cache_dir = Some(dir.join("cache"));
+    s.reload_buckets();
     dir
 }
 
@@ -84,5 +103,67 @@ fn the_connect_dialog_is_modal_takes_the_keyboard_and_announces_a_refusal() {
     h.key_press(egui::Key::Escape);
     h.run_steps(6);
     assert!(h.state().ui.dialog.is_none(), "Escape cancels");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Every control of the open dialog has a name, as the audit reads them.
+fn named_controls(h: &Harness<'static, LightcraftApp>) -> Vec<(Role, String)> {
+    h.root()
+        .children_recursive()
+        .map(|n| n.accesskit_node())
+        .filter(|n| matches!(n.role(), Role::Button | Role::ComboBox | Role::TextInput | Role::MultilineTextInput | Role::CheckBox) && !n.is_hidden())
+        .map(|n| (n.role(), n.label().filter(|l| !l.trim().is_empty()).or_else(|| n.value()).unwrap_or_default()))
+        .collect()
+}
+
+#[test]
+fn import_to_bucket_is_a_modal_dialog_with_named_controls_the_keyboard_in_it_and_escape() {
+    let mut session = lightcraft_engine::Session::with_demo();
+    let dir = give_upload_bucket(&mut session, "a11y-import");
+    let mut h = harness(session);
+    h.state_mut().run("dialog.importToBucket", serde_json::json!({})).expect("it opens");
+    h.run_steps(6);
+    let nodes: Vec<_> = h.root().children_recursive().map(|n| n.accesskit_node()).collect();
+    let dialog = nodes.iter().find(|n| matches!(n.role(), Role::Dialog | Role::Window | Role::AlertDialog)).expect("a window");
+    assert_eq!(dialog.role(), Role::Dialog);
+    assert_eq!(dialog.label().as_deref(), Some("Import to Bucket"));
+    assert!(dialog.data().is_modal());
+    let focused = nodes.iter().find(|n| n.is_focused()).expect("something has the keyboard");
+    assert!(matches!(focused.role(), Role::TextInput | Role::MultilineTextInput), "the paths field has the keyboard: {:?}", focused.role());
+    assert!(focused.label().unwrap_or_default().starts_with("Files and folders"), "{:?}", focused.label());
+    let controls = named_controls(&h);
+    assert!(controls.iter().all(|(_, name)| !name.trim().is_empty()), "every control is named: {controls:?}");
+    assert!(controls.iter().any(|(r, n)| *r == Role::ComboBox && n.starts_with("Bucket")), "the bucket choice: {controls:?}");
+    assert!(controls.iter().any(|(r, n)| *r == Role::CheckBox && n.starts_with("Build Smart Previews")), "{controls:?}");
+    // Escape in the field leaves it, and closes the dialog
+    for _ in 0..2 {
+        if h.state().ui.dialog.is_some() {
+            h.key_press(egui::Key::Escape);
+            h.run_steps(6);
+        }
+    }
+    assert!(h.state().ui.dialog.is_none(), "Escape cancels");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn bucket_uploads_is_a_modal_dialog_with_its_summary_read_out_and_escape() {
+    let mut session = lightcraft_engine::Session::with_demo();
+    let dir = give_upload_bucket(&mut session, "a11y-uploads");
+    let mut h = harness(session);
+    h.state_mut().run("dialog.bucketUploads", serde_json::json!({})).expect("it opens");
+    h.run_steps(6);
+    let nodes: Vec<_> = h.root().children_recursive().map(|n| n.accesskit_node()).collect();
+    let dialog = nodes.iter().find(|n| matches!(n.role(), Role::Dialog | Role::Window | Role::AlertDialog)).expect("a window");
+    assert_eq!(dialog.role(), Role::Dialog);
+    assert_eq!(dialog.label().as_deref(), Some("Bucket Uploads"));
+    assert!(dialog.data().is_modal());
+    let live: Vec<String> = nodes.iter().filter(|n| n.live() == Live::Polite).filter_map(|n| n.label().or_else(|| n.value())).collect();
+    assert!(live.iter().any(|l| l.contains("in it")), "the summary is a live region: {live:?}");
+    let controls = named_controls(&h);
+    assert!(controls.iter().all(|(_, name)| !name.trim().is_empty()), "{controls:?}");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(6);
+    assert!(h.state().ui.dialog.is_none(), "Escape closes it");
     let _ = std::fs::remove_dir_all(dir);
 }

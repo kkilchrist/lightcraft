@@ -280,6 +280,9 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
 fn bucket_lines(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, p: &lightcraft_catalog::Photo) {
     use crate::bucket::Where;
     let Some(state) = crate::bucket::state_of(app, p) else { return };
+    let path = crate::bucket::path_of(p).unwrap_or_default().to_string();
+    let upload = crate::bucket::upload_of(app, &path);
+    let pending = matches!(state, Where::PendingUpload | Where::Uploading { .. } | Where::UploadStopped);
     // (a cached answer, checked off the UI thread: unknown counts as no Smart Preview)
     let avail = &app.session.media.availability;
     let smart = app.session.media.smart_dir.as_ref().is_some_and(|d| {
@@ -292,13 +295,46 @@ fn bucket_lines(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, p: &ligh
         Where::Remote => crate::i18n::tr("Original in the bucket · no Smart Preview").to_string(),
         Where::Unreachable if smart => crate::i18n::tr("Bucket can't be reached · editing the Smart Preview").to_string(),
         Where::Unreachable => crate::i18n::tr("Bucket can't be reached · no Smart Preview").to_string(),
+        Where::Local => crate::i18n::tr("Original in the bucket · a copy is on this computer").to_string(),
+        // not in the bucket yet: what its upload is doing, read from the queue in memory
+        Where::PendingUpload | Where::Uploading { .. } | Where::UploadStopped => match (state, upload.as_ref()) {
+            (Where::Uploading { done, total }, _) => crate::bucket::upload_text(&crate::bucket::Upload::Uploading { done, total }),
+            (_, Some(u)) => crate::bucket::upload_text(u),
+            _ => crate::bucket::headline(state),
+        },
         other => crate::bucket::headline(other),
     };
     ui.add_space(6.0);
-    let caution = matches!(state, Where::Unreachable) || (matches!(state, Where::Remote) && !smart);
+    let caution = matches!(state, Where::Unreachable | Where::UploadStopped) || (matches!(state, Where::Remote) && !smart);
     let line = ui.add(egui::Label::new(egui::RichText::new(&text).color(if caution { t.caution } else { t.text_label })).wrap());
     crate::widgets::register_response("text:infoBucketState", line.rect, &line);
     crate::widgets::announce_live(&line);
+    if let Some(crate::bucket::Upload::Waiting(why) | crate::bucket::Upload::Failed(why)) = &upload {
+        line.on_hover_text(why);
+    }
+    if pending {
+        // said every time, whatever the state: the one thing a person must know before deleting the source
+        let r = ui.add(
+            egui::Label::new(
+                egui::RichText::new(crate::i18n::tr("Original on this computer only · not in the bucket yet")).color(t.caution).strong(),
+            )
+            .wrap(),
+        );
+        crate::widgets::register_response("text:infoBucketOnlyHere", r.rect, &r);
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(crate::i18n::tr(
+                    "LightCraft keeps it in this computer's download folder until the bucket has it; uploads go on in the background and when the library next opens.",
+                ))
+                .size(11.5)
+                .color(t.text_dim),
+            )
+            .wrap(),
+        );
+        if matches!(state, Where::Uploading { .. }) || upload.as_ref().is_some_and(|u| matches!(u, crate::bucket::Upload::Queued)) {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+        }
+    }
     if p.file_size > 0 {
         ui.label(egui::RichText::new(crate::i18n::tr_format!("{mb} MB", mb = crate::bucket::mb(p.file_size))).size(11.5).color(t.text_dim));
     }
@@ -349,7 +385,26 @@ fn bucket_lines(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, p: &ligh
                 app.toast(ui.ctx(), e);
             }
         }
-        Where::PendingUpload | Where::Uploading { .. } => {}
+        Where::PendingUpload | Where::Uploading { .. } | Where::UploadStopped => {
+            if upload.as_ref().is_some_and(crate::bucket::Upload::retryable)
+                && text_button(ui, "infoBucketRetry", crate::i18n::tr("Try Again"), false)
+                    .on_hover_text(crate::i18n::tr("Upload this original again"))
+                    .clicked()
+            {
+                crate::bucket::retry_uploads(app, ui.ctx(), Some(vec![path.clone()]));
+            }
+            if text_button(ui, "infoBucketUploads", crate::i18n::tr("Bucket Uploads…"), false).clicked()
+                && let Err(e) = app.run("dialog.bucketUploads", json!({}))
+            {
+                app.toast(ui.ctx(), e);
+            }
+            // never offered as if it could: the engine keeps an original until its upload is verified
+            ui.add_enabled_ui(false, |ui| {
+                text_button(ui, "infoBucketEvict", crate::i18n::tr("Remove Download"), false)
+                    .response
+                    .on_disabled_hover_text(crate::i18n::tr("Not until it is uploaded: this computer has LightCraft's only copy of the original"))
+            });
+        }
     });
     ui.add_space(4.0);
 }

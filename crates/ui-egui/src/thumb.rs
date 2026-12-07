@@ -672,7 +672,8 @@ fn arc(p: &Painter, c: egui::Pos2, r: f32, share: f32, stroke: Stroke) {
 }
 
 /// The badge of a photo whose original is in a bucket: a cloud (only in the bucket), a check (downloaded), a ring
-/// filling up (downloading, uploading), a clock (waiting to upload) or a warning (the bucket can't be reached).
+/// filling up (downloading, uploading), a clock (waiting to upload), an i (its upload stopped: failed, cancelled or
+/// waiting for something on this computer) or a warning (the bucket can't be reached).
 /// Each state has a shape of its own, not only a colour; white on the dark pill the other badges use. Its tooltip
 /// and spoken name say the state and what it means.
 fn bucket_badge(ui: &mut egui::Ui, th: &Thumb, state: crate::bucket::Where, copy: Option<Rect>, stack: Option<Rect>) -> Option<Rect> {
@@ -693,6 +694,8 @@ fn bucket_badge(ui: &mut egui::Ui, th: &Thumb, state: crate::bucket::Where, copy
         Where::Local => paint(&p, icon, Icon::Check, Color32::WHITE),
         Where::PendingUpload => paint(&p, icon, Icon::Clock, Color32::WHITE),
         Where::Unreachable => paint(&p, icon, Icon::Warning, Color32::WHITE),
+        // (its own shape: an upload that stopped, the reason in its tooltip and in Info)
+        Where::UploadStopped => paint(&p, icon, Icon::Info, Color32::WHITE),
         Where::Downloading { done, total } | Where::Uploading { done, total } => {
             ring(&p, done, total);
             let small = br.shrink(br.width() * 0.3);

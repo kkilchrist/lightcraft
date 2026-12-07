@@ -16,6 +16,9 @@ use super::{LibrarySource, LightcraftApp, json};
 /// The key of the Connect Bucket… row.
 const CONNECT: &str = "bucket:connect";
 
+/// The key of the row that counts the originals waiting for their upload (it opens Bucket Uploads).
+const UPLOADS: &str = "bucket:uploads";
+
 /// The most objects a folder's listing takes (a folder with more says so and adds the first ones).
 const LIST_MAX: usize = 5_000;
 
@@ -298,6 +301,20 @@ pub(super) fn bucket_rows(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     for r in &refs {
         folder_rows(app, ui, &mut cx, r, &r.prefix, 0);
     }
+    // the originals not in their bucket yet: a row while there are any, so they are never out of sight
+    let pending = crate::bucket::pending_originals(app);
+    if !pending.is_empty() {
+        let n = pending.len();
+        let stopped = pending.iter().filter(|o| o.state.retryable()).count();
+        let label = if stopped > 0 {
+            crate::i18n::tr_format!("{n} Upload{} Waiting · {stopped} Stopped", crate::i18n::plural_s(n), n = n, stopped = stopped)
+        } else {
+            crate::i18n::tr_format!("{n} Upload{} Waiting", crate::i18n::plural_s(n), n = n)
+        };
+        cx.rows.push(SideRow::new(UPLOADS, "clock", label).key(UPLOADS).tip(crate::i18n::tr(
+            "Originals not in their bucket yet: until they are, LightCraft's only copy is on this computer. Opens Bucket Uploads.",
+        )));
+    }
     cx.rows.push(SideRow::new(CONNECT, "plus", crate::i18n::tr("Connect Bucket…")).key(CONNECT));
     let Ctx { rows, meta, .. } = cx;
     // the folder shown (the libraryFolder source at a bucket location) is the row chosen
@@ -330,6 +347,11 @@ fn apply_events(
             SideEvent::Open { key, open } => {
                 if let Some(Meta::Folder { id, prefix, .. }) = meta.get(key) {
                     set_tree_open(ui, open_key(id, prefix), *open);
+                }
+            }
+            SideEvent::Activate(key) if key == UPLOADS => {
+                if let Err(e) = app.run("dialog.bucketUploads", json!({})) {
+                    app.toast(ui.ctx(), e);
                 }
             }
             SideEvent::Activate(key) if key == CONNECT => {
@@ -421,10 +443,26 @@ fn folder_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &Meta) {
         retry(app, ui.ctx(), id, if *top { None } else { Some(prefix) });
     }
     if *top {
+        // importing local photos into it: only with an upload profile
+        let no_upload =
+            app.session.bucket_refs.iter().find(|r| r.id == *id).is_none_or(|r| r.write_profile.as_deref().is_none_or(|w| w.trim().is_empty()));
+        let mut import =
+            entry("bucket", crate::i18n::tr("Import Photos to This Bucket…")).enabled(!no_upload).widget(format!("bucketMenu:import:{id}"));
+        import = import.tip(if no_upload {
+            crate::i18n::tr("This bucket has no upload profile: connect it again with one (File → Connect Bucket…)")
+        } else {
+            crate::i18n::tr("Import photos from this computer; their originals are copied into this bucket")
+        });
+        if import.show(ui)
+            && let Err(e) = app.run("dialog.importToBucket", json!({"ref": id}))
+        {
+            app.toast(ui.ctx(), e);
+        }
         rule(ui);
         let photos = count_under(&library_paths(ui, app), &folder_path(id, ""));
         if entry("bucket", crate::i18n::tr("Disconnect…")).widget(format!("bucketMenu:disconnect:{id}")).show(ui) {
-            app.ui.dialog = Some(crate::state::Dialog::DisconnectBucket { id: id.clone(), display: display.clone(), photos });
+            let uploads = crate::bucket::pending_under(app, Some(id));
+            app.ui.dialog = Some(crate::state::Dialog::DisconnectBucket { id: id.clone(), display: display.clone(), photos, uploads });
         }
     }
 }

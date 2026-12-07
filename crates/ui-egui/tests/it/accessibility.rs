@@ -143,10 +143,13 @@ fn every_interactive_node_has_a_name_in_every_view_and_tool() {
         "dialog.autoStack",
         "dialog.contactSheet",
         "dialog.connectBucket",
+        "dialog.importToBucket",
+        "dialog.bucketUploads",
     ] {
         let mut h = harness(ViewMode::PhotoGrid, RightPanel::None);
-        // (Connect Bucket needs a session that reads buckets: an in-memory one, with a profile to pick)
-        let bucket_dir = (dialog == "dialog.connectBucket").then(|| super::buckets::give_bucket(&mut h.state_mut().session, "audit"));
+        // (the bucket dialogs need a session that reads buckets: an in-memory one, with a profile to pick and a
+        // connected bucket that uploads)
+        let bucket_dir = dialog.contains("ucket").then(|| super::buckets::give_upload_bucket(&mut h.state_mut().session, "audit"));
         if let Err(e) = h.state_mut().run(dialog, serde_json::json!({})) {
             problems.push(format!("{dialog}: does not open ({e})"));
             continue;
