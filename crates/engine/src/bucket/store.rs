@@ -412,7 +412,18 @@ impl BucketStore {
             c.open(d);
         }
         let _ = c.evict_to_limit("");
-        c.save();
+        drop(c);
+        self.save_cache();
+    }
+
+    /// Write the cache's index: the file work (a lock another process may hold, a synced write) is done without the
+    /// cache's lock, which the grid takes for every photo it draws.
+    fn save_cache(&self) {
+        let plan = lock(&self.cache).begin_save();
+        if let Some(plan) = plan {
+            let done = plan.run();
+            lock(&self.cache).end_save(done);
+        }
     }
 
     fn remote(&self, id: &str) -> Result<Arc<Remote>, String> {
@@ -693,11 +704,13 @@ impl BucketStore {
         lock(&self.downloads).insert(path.to_string(), (0, known_size));
         task.progress(0, known_size);
         let label = label.map_or_else(|| format!("original:{}", l.extension()), str::to_string);
+        // (into a name of this process's own, then renamed: two processes fetching one original never share a file)
+        let tmp = super::cache::temp_for(&dest);
         let got = self.labelled(&label, || {
             self.call(&remote, |c| {
                 c.get_to_file(
                     &l.key,
-                    &dest,
+                    &tmp,
                     &mut |done, total| {
                         let total = total.unwrap_or(known_size);
                         task.progress(done, total);
@@ -716,6 +729,10 @@ impl BucketStore {
                 return Err(f.text(&shown));
             }
         };
+        if let Err(e) = std::fs::rename(&tmp, &dest) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("{shown}: {}: {e}", dest.display()));
+        }
         remote.learn(&l.key, ObjectInfo { size: meta.size, etag: meta.etag.clone(), last_modified: meta.last_modified });
         // recorded and held in one step: no other download can evict it between the two
         let mut c = lock(&self.cache);
@@ -725,8 +742,8 @@ impl BucketStore {
         for gone in c.evict_to_limit(path) {
             log::info!("bucket cache: evicted {}", super::display_path(&remote_refs(&self.refs), &gone));
         }
-        c.save();
         drop(c);
+        self.save_cache();
         let lease = Lease { store: self.clone(), path: path.to_string() };
         file.map(|f| (f, lease)).ok_or_else(|| format!("{shown}: the downloaded original isn't in the cache"))
     }
@@ -852,10 +869,9 @@ impl BucketStore {
 
     /// Remove `path`'s cached original (not a pinned one, nor one a load holds open): the bytes freed.
     pub fn evict(&self, path: &str) -> Option<u64> {
-        let mut c = lock(&self.cache);
-        let freed = c.remove(path);
+        let freed = lock(&self.cache).remove(path);
         if freed.is_some() {
-            c.save();
+            self.save_cache();
         }
         freed
     }
@@ -1043,7 +1059,8 @@ impl BucketStore {
                     for gone in c.evict_to_limit(&path) {
                         log::info!("bucket cache: evicted {}", super::display_path(&remote_refs(&self.refs), &gone));
                     }
-                    c.save();
+                    drop(c);
+                    self.save_cache();
                 }
                 Err(e) => log::warn!("bucket cache: the uploaded original {} isn't kept: {e}", self.display(&path)),
             }
@@ -1128,7 +1145,7 @@ impl BucketStore {
             }
         }
         if moved {
-            lock(&self.cache).save();
+            self.save_cache();
         }
     }
 

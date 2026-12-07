@@ -770,3 +770,49 @@ fn an_added_photo_keeps_its_grid_thumbnail() {
     }
     assert!(r.fake.calls().is_empty(), "{:?}", r.fake.calls());
 }
+
+/// Writing the cache's index (which waits for another process's hold on `index.lock`) never holds up a look at what is
+/// cached: the grid asks for every photo it draws.
+#[test]
+fn a_slow_index_write_doesnt_hold_up_the_grid() {
+    let r = rig("index-lock");
+    r.fake.put("shoot/a.jpg", vec![1; 1000]);
+    let p = path("shoot/a.jpg");
+    drop(r.store.fetch(&p).unwrap());
+    // another process holds the index while it writes
+    let held = std::fs::OpenOptions::new().write(true).open(r.lib.join("cache").join("index.lock")).unwrap();
+    held.lock().unwrap();
+    let store = r.store.clone();
+    let p2 = p.clone();
+    let evicting = std::thread::spawn(move || store.evict(&p2));
+    std::thread::sleep(Duration::from_millis(100));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let store = r.store.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(store.is_local(&p));
+    });
+    let answered = rx.recv_timeout(Duration::from_secs(2));
+    held.unlock().unwrap();
+    assert_eq!(answered, Ok(false), "answered while the index waits");
+    assert!(evicting.join().unwrap().is_some());
+}
+
+/// Two processes putting one original into the cache at once (a finished upload, a download) never share a
+/// temporary file.
+#[test]
+fn two_writers_of_one_cache_file_never_share_a_temporary_file() {
+    let d = crate::tests_xmp::temp_dir("bucket-place");
+    let dest = d.join("cache/main/aa").join(format!("{}.jpg", "a".repeat(64)));
+    let (a, b) = (super::cache::temp_for(&dest), super::cache::temp_for(&dest));
+    assert_ne!(a, b);
+    let src = d.join("src.jpg");
+    std::fs::write(&src, b"bytes").unwrap();
+    // another writer's file in progress, at the name the old code used
+    std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    let theirs = super::cache::path_with_suffix(&dest, ".partial");
+    std::fs::write(&theirs, b"another writer's half").unwrap();
+    super::cache::place_file(&src, &dest, false).unwrap();
+    assert_eq!(std::fs::read(&theirs).unwrap(), b"another writer's half", "left alone");
+    assert_eq!(std::fs::read(&dest).unwrap(), b"bytes");
+    let _ = std::fs::remove_dir_all(&d);
+}

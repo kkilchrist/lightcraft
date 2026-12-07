@@ -12,7 +12,7 @@
 //! cache is under its limit, except pinned files (an original waiting for its upload), files a load holds open
 //! ([`Cache::lease`]) and the file just downloaded.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -397,12 +397,66 @@ impl Cache {
     /// Write `index.json` (atomically), merged with what is in it now: another process using the same folder keeps the
     /// downloads it recorded (the file is read again and written under a lock, `index.lock`). An index on disk that
     /// doesn't read is set aside first, never written over. A failure is logged: the files stay, and the next write
-    /// includes them.
+    /// includes them. (The store writes through [`Self::begin_save`] instead, so the file work is done without its
+    /// lock on the cache.)
     pub fn save(&mut self) {
-        let Some(dir) = self.dir.clone() else { return };
+        if let Some(plan) = self.begin_save() {
+            let done = plan.run();
+            self.end_save(done);
+        }
+    }
+
+    /// What [`Self::save`] writes, taken now: run it ([`SavePlan::run`]) without holding the cache, then hand back the
+    /// result ([`Self::end_save`]).
+    pub fn begin_save(&self) -> Option<SavePlan> {
+        Some(SavePlan { dir: self.dir.clone()?, entries: self.entries.values().cloned().collect(), removed: self.removed.clone() })
+    }
+
+    /// Take in what a save found on disk (another process's downloads) and forget the removals it wrote.
+    pub fn end_save(&mut self, done: SaveDone) {
+        if self.dir.as_deref() != Some(done.dir.as_path()) {
+            return;
+        }
+        for (path, e, file) in done.found {
+            if self.entries.contains_key(&path) || self.removed.contains(&path) {
+                continue;
+            }
+            self.unkeyed.remove(&file);
+            self.entries.insert(path, e);
+        }
+        if done.written {
+            for p in done.removed {
+                self.removed.remove(&p);
+            }
+        }
+    }
+}
+
+/// An index write taken from the cache ([`Cache::begin_save`]).
+pub struct SavePlan {
+    dir: PathBuf,
+    entries: Vec<Entry>,
+    removed: std::collections::HashSet<String>,
+}
+
+/// What an index write found and did ([`Cache::end_save`]).
+pub struct SaveDone {
+    dir: PathBuf,
+    /// Entries on disk the plan didn't have (another process's), with their files.
+    found: Vec<(String, Entry, PathBuf)>,
+    removed: std::collections::HashSet<String>,
+    written: bool,
+}
+
+impl SavePlan {
+    /// The file work of a save: under `index.lock`, read the index on disk, merge, write.
+    pub fn run(self) -> SaveDone {
+        let dir = self.dir;
+        let mut done = SaveDone { dir: dir.clone(), found: Vec::new(), removed: self.removed, written: false };
         let lock_path = dir.join("index.lock");
         let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path);
         let held = lock.as_ref().ok().filter(|f| f.lock().is_ok());
+        let mut entries: BTreeMap<String, Entry> = self.entries.into_iter().map(|e| (Location::new(&e.reference, &e.key).to_path(), e)).collect();
         if let Ok(b) = std::fs::read(dir.join(INDEX)) {
             match serde_json::from_slice::<IndexFile>(&b) {
                 Ok(disk) => {
@@ -412,14 +466,14 @@ impl Cache {
                         }
                         let l = Location::new(&e.reference, &e.key);
                         let path = l.to_path();
-                        if self.entries.contains_key(&path) || self.removed.contains(&path) {
+                        if entries.contains_key(&path) || done.removed.contains(&path) {
                             continue;
                         }
-                        if file_in(&dir, &l).and_then(|f| regular_file(&f)).is_some_and(|len| len == e.size) {
-                            if let Some(f) = file_in(&dir, &l) {
-                                self.unkeyed.remove(&f);
-                            }
-                            self.entries.insert(path, e);
+                        if let Some(f) = file_in(&dir, &l)
+                            && regular_file(&f).is_some_and(|len| len == e.size)
+                        {
+                            done.found.push((path.clone(), e.clone(), f));
+                            entries.insert(path, e);
                         }
                     }
                 }
@@ -427,21 +481,22 @@ impl Cache {
                     let aside = set_aside(&dir.join(INDEX));
                     log::warn!("bucket cache {}: {INDEX} didn't read ({e}): set aside as {aside:?}", dir.display());
                     if aside.is_none() {
-                        return;
+                        return done;
                     }
                 }
             }
         }
-        let mut entries: Vec<Entry> = self.entries.values().cloned().collect();
+        let mut entries: Vec<Entry> = entries.into_values().collect();
         entries.sort_by(|a, b| (&a.reference, &a.key).cmp(&(&b.reference, &b.key)));
         let bytes = serde_json::to_vec_pretty(&IndexFile { version: 2, entries }).unwrap_or_default();
         match lightcraft_catalog::safe_file::write_atomic(&dir.join(INDEX), &bytes) {
-            Ok(()) => self.removed.clear(),
+            Ok(()) => done.written = true,
             Err(e) => log::warn!("bucket cache {}: can't write {INDEX}: {e}", dir.display()),
         }
         if let Some(f) = held {
             let _ = f.unlock();
         }
+        done
     }
 }
 
@@ -468,8 +523,7 @@ pub(crate) fn place_file(src: &Path, dest: &Path, take: bool) -> Result<u64, Str
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
-    let part = path_with_suffix(dest, ".partial");
-    let _ = std::fs::remove_file(&part);
+    let part = path_with_suffix(&temp_for(dest), ".partial");
     let placed = (|| -> Result<u64, String> {
         if take && std::fs::rename(src, &part).is_ok() {
             return std::fs::metadata(&part).map(|m| m.len()).map_err(|e| e.to_string());
@@ -481,6 +535,37 @@ pub(crate) fn place_file(src: &Path, dest: &Path, take: bool) -> Result<u64, Str
         let _ = std::fs::remove_file(&part);
     }
     r
+}
+
+/// A name of this process's own beside `dest` (a file of the cache's layout), `<dest>.<token>-<n>`, for a file on its
+/// way there: no other process writes or removes it while this one runs ([`super::owner`]; the owner file is in the
+/// cache's folder, three levels up).
+pub(crate) fn temp_for(dest: &Path) -> PathBuf {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let token = dest.ancestors().nth(3).map(super::owner::hold).and_then(Result::ok).unwrap_or_else(super::owner::token);
+    path_with_suffix(dest, &format!(".{token}-{n}"))
+}
+
+/// What a file name in a shard is, for [`remove_partials`]: a temporary file of the cache's layout (`<64 hex>.<ext>`
+/// followed by `.partial`, by `.<token>-<n>`, or both), with its owner's token when it names one.
+fn temp_file(name: &str) -> Option<Option<&str>> {
+    let (stem, partial) = match name.strip_suffix(".partial") {
+        Some(n) => (n, true),
+        None => (name, false),
+    };
+    let (hash, rest) = stem.split_once('.')?;
+    let (ext, tail) = match rest.split_once('.') {
+        Some((e, t)) => (e, Some(t)),
+        None => (rest, None),
+    };
+    if !layout_name(&format!("{hash}.{ext}")) {
+        return None;
+    }
+    match tail {
+        None => partial.then_some(None),
+        Some(t) => super::owner::token_of(t).map(Some),
+    }
 }
 
 /// Every file of the cache's layout under `dir`: its path, size and last change (ms since 1970).
@@ -503,7 +588,7 @@ fn layout_files(dir: &Path) -> Vec<(PathBuf, u64, u64)> {
             let Ok(files) = std::fs::read_dir(&sp) else { continue };
             for f in files.flatten() {
                 let fp = f.path();
-                if !f.file_name().to_str().is_some_and(|n| layout_name(n, false)) {
+                if !f.file_name().to_str().is_some_and(layout_name) {
                     continue;
                 }
                 if let Ok(m) = std::fs::symlink_metadata(&fp)
@@ -566,22 +651,17 @@ fn claim(dir: &Path) -> Result<(), String> {
     std::fs::write(&marker, b"LightCraft keeps downloaded originals from buckets in this folder.\n").map_err(|e| format!("{shown}: {e}"))
 }
 
-/// Whether `name` is a cache file's name, `<64 hex>.<ext>` (with `.partial` after it when `partial`).
-fn layout_name(name: &str, partial: bool) -> bool {
-    let name = if partial {
-        match name.strip_suffix(".partial") {
-            Some(n) => n,
-            None => return false,
-        }
-    } else {
-        name
-    };
+/// Whether `name` is a cache file's name, `<64 hex>.<ext>`.
+fn layout_name(name: &str) -> bool {
     let Some((hash, ext)) = name.split_once('.') else { return false };
     hash.len() == 64
         && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         && (1..=8).contains(&ext.len())
         && ext.bytes().all(|b| b.is_ascii_alphanumeric())
 }
+
+/// A temporary file whose owner can't be asked is a crash's leftover once it is this old.
+const STALE_PARTIAL: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// Remove the partial downloads a crash left: `<reference id>/<2 hex>/<64 hex>.<ext>.partial` regular files at exactly
 /// that depth, nothing else, never through a link.
@@ -603,7 +683,22 @@ fn remove_partials(dir: &Path) {
             let Ok(files) = std::fs::read_dir(&sp) else { continue };
             for f in files.flatten() {
                 let fp = f.path();
-                if f.file_name().to_str().is_some_and(|n| layout_name(n, true)) && regular_file(&fp).is_some() {
+                let name = f.file_name();
+                let Some(owner) = name.to_str().and_then(temp_file) else { continue };
+                if regular_file(&fp).is_none() {
+                    continue;
+                }
+                // a running process's download or move is left alone, however old; one whose owner can't be asked
+                // (an older version's) when it is old
+                let gone = match owner.and_then(|t| super::owner::alive(dir, t)) {
+                    Some(alive) => !alive,
+                    None => std::fs::symlink_metadata(&fp)
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age > STALE_PARTIAL),
+                };
+                if gone {
                     let _ = std::fs::remove_file(&fp);
                 }
             }
@@ -643,8 +738,17 @@ mod tests {
         let hash = "a".repeat(64);
         let shard = root.join("main/aa");
         std::fs::create_dir_all(&shard).unwrap();
+        // an older version's partial download, long ago; a gone process's; this (running) process's, however old
         let partial = shard.join(format!("{hash}.arw.partial"));
         std::fs::write(&partial, b"half").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        std::fs::File::options().write(true).open(&partial).unwrap().set_modified(old).unwrap();
+        let gone = shard.join(format!("{hash}.arw.1-2-0.partial"));
+        std::fs::write(&gone, b"half").unwrap();
+        std::fs::write(root.join("1-2.owner"), b"").unwrap();
+        let live = path_with_suffix(&temp_for(&shard.join(format!("{hash}.arw"))), ".partial");
+        std::fs::write(&live, b"half").unwrap();
+        std::fs::File::options().write(true).open(&live).unwrap().set_modified(old).unwrap();
         let stray = [root.join("notes.partial"), shard.join("readme.partial"), root.join("Bad_Ref/aa").join(format!("{hash}.arw.partial"))];
         for f in &stray {
             std::fs::create_dir_all(f.parent().unwrap()).unwrap();
@@ -660,7 +764,8 @@ mod tests {
 
         let mut again = Cache::default();
         again.open(root.clone());
-        assert!(!partial.exists(), "the cache's own partial download is removed");
+        assert!(!partial.exists() && !gone.exists(), "the cache's own leftover partial downloads are removed");
+        assert!(live.exists(), "a running process's download is never removed");
         assert!(stray.iter().all(|f| f.exists()), "files outside the layout stay");
         assert!(target.exists(), "a link is never followed");
         for d in [other, root, outside] {
