@@ -993,6 +993,76 @@ fn an_add_reads_no_range_twice() {
     assert_eq!(r.store.shared_range_bytes(), 0, "the add's blocks are let go when it ends");
 }
 
+/// Another session with the rig's cache folder, reading the same bucket (its library stays the rig's: open there): a
+/// store of its own, which knows of the objects only what the first one kept on this computer.
+fn reopened(r: &Rig) -> (Session, Arc<BucketStore>) {
+    let mut s = Session::new().with_fs();
+    let store = Arc::new(BucketStore::with_connector(s.activity.clone(), r.fake.connector()));
+    s.install_bucket(store.clone());
+    s.bucket_refs = vec![reference()];
+    s.bucket_cache_dir = Some(r.lib.join("cache"));
+    s.reload_buckets();
+    (s, store)
+}
+
+/// What an add learned of its objects (size, ETag) is kept on this computer: a later session reads a photo's
+/// thumbnail by ranges without asking for its size first.
+#[test]
+fn a_later_session_reads_ranges_without_asking_for_the_size() {
+    let mut r = rig("objects-kept");
+    r.fake.put("shoot/a.dng", raw_with_preview(3_000_000));
+    add(&mut r.s, &["shoot/a.dng"]);
+    assert!(r.lib.join("cache").join(super::objects::FILE).is_file(), "the index is written when the add ends");
+
+    let (s, store) = reopened(&r);
+    r.fake.clear_calls();
+    let loader = s.media.preview_loader.clone().unwrap();
+    let p = path("shoot/a.dng");
+    crate::memory::in_background(|| loader(&p, 256)).expect("the embedded preview loads");
+    let calls = r.fake.calls();
+    assert!(!calls.is_empty() && calls.iter().all(|c| matches!(c, Call::Range { .. })), "ranges only, no HEAD: {calls:?}");
+    assert!(!store.is_local(&p));
+}
+
+/// An object replaced since this computer kept its size and ETag: the first ranged read is refused by the bucket (it
+/// asks for the version kept), the entry is dropped, the bucket is asked once what the object is now, and the read
+/// is made again: the new object's picture, never a mix. What is kept afterwards is the new version.
+#[test]
+fn an_object_changed_since_it_was_kept_is_asked_for_afresh() {
+    let mut r = rig("objects-changed");
+    r.fake.put("shoot/a.dng", raw_with_preview(3_000_000));
+    r.fake.put("shoot/b.dng", raw_with_preview(3_000_000));
+    add(&mut r.s, &["shoot/a.dng", "shoot/b.dng"]);
+    // a: another size; b: other bytes of the same size
+    r.fake.put("shoot/a.dng", raw_with_preview(2_000_000));
+    let mut same_size = raw_with_preview(3_000_000);
+    *same_size.last_mut().unwrap() ^= 0xff;
+    r.fake.put("shoot/b.dng", same_size);
+
+    let (s, _store) = reopened(&r);
+    let loader = s.media.preview_loader.clone().unwrap();
+    for key in ["shoot/a.dng", "shoot/b.dng"] {
+        r.fake.clear_calls();
+        let p = path(key);
+        crate::memory::in_background(|| loader(&p, 256)).unwrap_or_else(|| panic!("{key}: read again from the new object"));
+        let heads = r.fake.calls().iter().filter(|c| matches!(c, Call::Head(_))).count();
+        assert_eq!(heads, 1, "{key}: asked once what it is now: {:?}", r.fake.calls());
+        // (and no more: the new version is what this session knows)
+        r.fake.clear_calls();
+        crate::memory::in_background(|| loader(&p, 256)).expect("reads");
+        assert!(r.fake.calls().iter().all(|c| matches!(c, Call::Range { .. })), "{key}: {:?}", r.fake.calls());
+    }
+    drop(s);
+
+    // the new versions are what a third session finds kept
+    let (s, store) = reopened(&r);
+    store.flush_objects();
+    r.fake.clear_calls();
+    let loader = s.media.preview_loader.clone().unwrap();
+    crate::memory::in_background(|| loader(&path("shoot/a.dng"), 256)).expect("reads");
+    assert!(r.fake.calls().iter().all(|c| matches!(c, Call::Range { .. })), "{:?}", r.fake.calls());
+}
+
 /// Writing the cache's index (which waits for another process's hold on `index.lock`) never holds up a look at what is
 /// cached: the grid asks for every photo it draws.
 #[test]

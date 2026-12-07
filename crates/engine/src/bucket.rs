@@ -30,6 +30,8 @@ pub mod machine;
 #[cfg(not(target_arch = "wasm32"))]
 mod object_store;
 #[cfg(not(target_arch = "wasm32"))]
+mod objects;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod owner;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pending;

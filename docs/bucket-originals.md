@@ -133,6 +133,24 @@ A ranged read sends `If-Match` with the ETag first seen: an object replaced in b
 two versions. Small reads are gathered into 256 KiB blocks. In the background a file is not read past 75 % of its
 size in ranges; an interactive reader that asks for half of it or more gets the whole original downloaded instead.
 
+### The object index
+
+What the bucket says of an object (its size, ETag and modification time, from a listing, a `HEAD` or a download) is
+kept for the session and on this computer: `objects.json` in the folder of the cache of originals, by reference id
+and key, never in a library. A later session reads a photo's ranges without asking for its size first.
+
+- It is only a hint. A ranged read asks for the version kept (`If-Match`); when the bucket refuses (the object was
+  replaced), the entry is dropped, the bucket is asked once what the object is now (`HEAD`), and the read is made
+  again. An entry is used only while its reference names the same provider, endpoint and bucket; an object with no
+  ETag is not kept.
+- It is written when an add, a listing or a thumbnail pass ends, and otherwise at most every 5 seconds, never on
+  the window's thread: under `index.lock` the file is read again and merged (the entry seen last wins), then
+  replaced atomically, so two processes sharing the folder keep each other's entries.
+- A file that is missing or doesn't read is an empty index (the next write replaces it). At most 200,000 entries
+  are kept, the ones seen longest ago dropped first.
+- On the window's thread, where no request is sent, sizes kept here are what the sum of a download is made from
+  (below).
+
 ### Downloads that are asked about first
 
 One rule covers every download of a whole original: `MAX_UNPROMPTED_DOWNLOAD`, the most bytes of whole originals one
@@ -154,8 +172,9 @@ neither does an original already on this computer.
   is one photo: it downloads when that original is no larger than the limit, and is refused with `BUCKET_CONFIRM`
   (1 original, its bytes) when it is larger. `bucket.fetch {"ids", "allowDownloads": true}` first is the way on for
   a script. A download that wasn't agreed to also stops once it has taken as many bytes as the limit.
-- On the window's thread, where no request is sent, an object whose size isn't known yet counts as 0 in the sum
-  (after a restart, before its first read); the per-original rule above still holds when it is downloaded.
+- On the window's thread, where no request is sent, an object whose size isn't known (neither said in this session
+  nor kept in the object index) counts as 0 in the sum; the per-original rule above still holds when it is
+  downloaded.
 - In the window each of these opens a question, "N originals need to be downloaded in full (X GB)." with Download
   and Cancel; Download runs the same action with the agreement. A command from the control channel gets the
   refusal as its answer instead, and no dialog.
@@ -764,4 +783,3 @@ has none, so none of this shows there.
 - Dragging files onto a bucket in the sidebar to import them.
 - An export from the smart preview when the bucket can't be reached (there is no proxy-size export option yet).
 - Writing XMP sidecars into the bucket.
-- The object index is kept in memory only: after a restart the first read of each object asks for its size.

@@ -74,7 +74,9 @@ impl crate::Session {
             if let Some((file, _lease)) = st.local_file(path) {
                 return fs_preview(&file.to_string_lossy(), edge);
             }
-            if let Some(image) = st.labelled(&label("preview", path), || bucket_preview(path, edge)) {
+            let read = || st.labelled(&label("preview", path), || bucket_preview(path, edge));
+            // (read with what this computer kept of an older version of the object, replaced since: read again)
+            if let Some(image) = read().or_else(|| if st.take_refreshed(path) { read() } else { None }) {
                 return Some(image);
             }
             // no ranged route: the whole original when a thumbnail may download it (BucketStore::thumbnail_original)
@@ -97,7 +99,9 @@ impl crate::Session {
                 return fs_reduced(&file.to_string_lossy(), edge, with).map_err(|e| worded(e, &file, path));
             }
             if crate::files::is_heif_name(path) {
-                return st.labelled(&label("thumbnail", path), || bucket_reduced(path, edge, with)).map_err(|e| worded(e, Path::new(""), path));
+                let read = || st.labelled(&label("thumbnail", path), || bucket_reduced(path, edge, with));
+                // (as the preview above: once more when what this computer kept of the object was out of date)
+                return read().or_else(|e| if st.take_refreshed(path) { read() } else { Err(e) }).map_err(|e| worded(e, Path::new(""), path));
             }
             let (file, _lease) = st.thumbnail_original(path)?;
             fs_reduced(&file.to_string_lossy(), edge, with).map_err(|e| worded(e, &file, path))

@@ -102,6 +102,8 @@ impl KeepThumbnails {
             };
             out.insert(one.id.0, v);
         }
+        // (what the add learned of its objects is kept for later sessions)
+        self.store.flush_objects();
         out
     }
 }

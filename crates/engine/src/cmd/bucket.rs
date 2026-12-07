@@ -284,6 +284,7 @@ impl BucketList {
     /// List (the requests): on any thread but the window's.
     pub fn run(&mut self) {
         self.listed = Some(self.store.list_all(&self.r.id, &self.prefix, (!self.recursive).then_some('/'), self.max));
+        self.store.flush_objects();
     }
 
     /// The answer, from the listing [`Self::run`] made.
@@ -508,6 +509,8 @@ impl BucketAdd {
             self.store.forget_probed(&paths);
             kept_keys
         });
+        // (what was learned of the objects is kept for later sessions)
+        self.store.flush_objects();
         self.listed = keys;
     }
 

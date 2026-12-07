@@ -177,6 +177,9 @@ struct Remote {
     reference: BucketRef,
     client: Mutex<Option<Arc<dyn ObjectStore>>>,
     objects: RwLock<HashMap<String, ObjectInfo>>,
+    /// The keys whose entry in `objects` is from this computer's object index and that the bucket hasn't said or
+    /// confirmed in this session: the object may have changed since.
+    unconfirmed: RwLock<std::collections::HashSet<String>>,
     /// Until when requests are not made (see [`OFFLINE_BACKOFF`]).
     down_until: Mutex<Option<Instant>>,
     /// The last request found the bucket unreachable (cleared by the next one that reaches it).
@@ -189,6 +192,7 @@ impl Remote {
             reference,
             client: Mutex::new(None),
             objects: RwLock::new(HashMap::new()),
+            unconfirmed: RwLock::new(std::collections::HashSet::new()),
             down_until: Mutex::new(None),
             unreachable: AtomicBool::new(false),
         }
@@ -200,10 +204,29 @@ impl Remote {
 
     fn learn(&self, key: &str, info: ObjectInfo) {
         self.objects.write().unwrap_or_else(PoisonError::into_inner).insert(key.to_string(), info);
+        self.confirm(key);
+    }
+
+    /// Take `info` from this computer's object index: used until the bucket says otherwise.
+    fn recall(&self, key: &str, info: ObjectInfo) {
+        self.objects.write().unwrap_or_else(PoisonError::into_inner).insert(key.to_string(), info);
+        self.unconfirmed.write().unwrap_or_else(PoisonError::into_inner).insert(key.to_string());
+    }
+
+    fn unconfirmed(&self, key: &str) -> bool {
+        self.unconfirmed.read().unwrap_or_else(PoisonError::into_inner).contains(key)
+    }
+
+    /// The bucket answered a request for `key` at the version kept.
+    fn confirm(&self, key: &str) {
+        if self.unconfirmed(key) {
+            self.unconfirmed.write().unwrap_or_else(PoisonError::into_inner).remove(key);
+        }
     }
 
     fn forget(&self, key: &str) {
         self.objects.write().unwrap_or_else(PoisonError::into_inner).remove(key);
+        self.confirm(key);
     }
 }
 
@@ -298,6 +321,11 @@ pub struct BucketStore {
     /// The blocks read of the objects an add is reading, by catalog path, between its readers
     /// ([`BucketStore::share_ranges`]).
     shared: Mutex<HashMap<String, SharedBlocks>>,
+    /// This computer's object index ([`super::objects`]): what earlier sessions learned of the objects.
+    index: Mutex<super::objects::ObjectIndex>,
+    /// The paths whose kept entry turned out to be of an older version while they were being read, and was replaced
+    /// by what the bucket says now: the read is worth one more try ([`BucketStore::take_refreshed`]).
+    refreshed: Mutex<std::collections::HashSet<String>>,
 }
 
 /// The most bytes of blocks kept between the readers of objects being added ([`BucketStore::share_ranges`]).
@@ -428,6 +456,8 @@ impl BucketStore {
             allowed: Mutex::new(HashMap::new()),
             probed: Mutex::new(HashMap::new()),
             shared: Mutex::new(HashMap::new()),
+            index: Mutex::new(super::objects::ObjectIndex::default()),
+            refreshed: Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -490,8 +520,59 @@ impl BucketStore {
             c.open(d);
         }
         let _ = c.evict_to_limit("");
+        let used = c.dir().map(Path::to_path_buf);
         drop(c);
+        if let Some(d) = used {
+            lock(&self.index).open(&d);
+        }
         self.save_cache();
+    }
+
+    /// What is known of `key`: said by the bucket in this session, else kept in this computer's object index (which
+    /// no request has confirmed yet). No request.
+    fn known(&self, remote: &Remote, key: &str) -> Option<ObjectInfo> {
+        if let Some(o) = remote.known(key) {
+            return Some(o);
+        }
+        let rec = lock(&self.index).get(&remote.reference, key)?;
+        let info = ObjectInfo { size: rec.size, etag: rec.etag, last_modified: rec.modified.and_then(|t| chrono::DateTime::from_timestamp(t, 0)) };
+        remote.recall(key, info.clone());
+        Some(info)
+    }
+
+    /// The bucket said `info` of `key`: kept for this session and in this computer's object index.
+    fn learn(&self, remote: &Remote, key: &str, info: ObjectInfo) {
+        lock(&self.index).put(&remote.reference, key, info.size, &info.etag, info.last_modified.map(|t| t.timestamp()));
+        remote.learn(key, info);
+    }
+
+    /// What was known of `key` no longer holds (it changed or is gone): asked for afresh next time.
+    fn forget(&self, remote: &Remote, key: &str) {
+        lock(&self.index).remove(&remote.reference, key);
+        remote.forget(key);
+    }
+
+    /// Write this computer's object index now, when something in it changed: after an add, a listing, a download.
+    /// The file work is done without the index's lock.
+    pub fn flush_objects(&self) {
+        let plan = lock(&self.index).begin_write();
+        if let Some(plan) = plan {
+            let done = plan.run();
+            lock(&self.index).end_write(done);
+        }
+    }
+
+    /// [`Self::flush_objects`] when the last write was a while ago, and never on the window's thread.
+    fn flush_objects_if_due(&self) {
+        if !super::on_window_thread() && lock(&self.index).due() {
+            self.flush_objects();
+        }
+    }
+
+    /// Whether a read of `path` failed because the entry kept of it was of an older version, which has been replaced
+    /// by what the bucket says now: told once, to whoever tries the read again.
+    pub fn take_refreshed(&self, path: &str) -> bool {
+        lock(&self.refreshed).remove(path)
     }
 
     /// Write the cache's index: the file work (a lock another process may hold, a synced write) is done without the
@@ -583,12 +664,13 @@ impl BucketStore {
         if !lightcraft_bucket::valid_key(&l.key) {
             return Err(Failure::Other(UNSAFE_KEY.into()));
         }
-        if let Some(o) = remote.known(&l.key) {
+        if let Some(o) = self.known(remote, &l.key) {
             return Ok(o);
         }
         let meta = self.call(remote, |c| c.head(&l.key))?.ok_or(Failure::Missing)?;
         let info = ObjectInfo { size: meta.size, etag: meta.etag, last_modified: meta.last_modified };
-        remote.learn(&l.key, info.clone());
+        self.learn(remote, &l.key, info.clone());
+        self.flush_objects_if_due();
         Ok(info)
     }
 
@@ -607,7 +689,7 @@ impl BucketStore {
             .labelled("list", || self.call(&remote, |c| c.list(prefix, delimiter, continuation)))
             .map_err(|f| f.text(&remote.reference.display(prefix)))?;
         for o in &page.objects {
-            remote.learn(&o.key, ObjectInfo { size: o.size, etag: o.etag.clone(), last_modified: o.last_modified });
+            self.learn(&remote, &o.key, ObjectInfo { size: o.size, etag: o.etag.clone(), last_modified: o.last_modified });
         }
         Ok(page)
     }
@@ -741,7 +823,7 @@ impl BucketStore {
             let Some(l) = Location::parse(path) else { continue };
             let Ok(remote) = self.remote(&l.reference) else { continue };
             let size = if super::on_window_thread() {
-                remote.known(&l.key).map_or(0, |o| o.size)
+                self.known(&remote, &l.key).map_or(0, |o| o.size)
             } else {
                 self.labelled(&format!("original:{}", l.extension()), || self.object(&remote, &l)).map_or(0, |o| o.size)
             };
@@ -822,8 +904,21 @@ impl BucketStore {
         }
         *n += 1;
         drop(n);
+        // (what this computer kept from an earlier session may be of an older version)
+        let recalled = remote.unconfirmed(&l.key);
         let bound = Bound { max_bytes: info.size.min(limit), etag: Some(info.etag.clone()).filter(|e| !e.is_empty()) };
-        let got = self.fetch_as(path, Some("thumbnail:whole"), Some(&bound));
+        let mut got = self.fetch_as(path, Some("thumbnail:whole"), Some(&bound));
+        if got.is_err() && recalled && remote.known(&l.key).is_none() {
+            // it was: the bucket is asked what the object is now, and it is downloaded when that still fits
+            got = match self.labelled("thumbnail:whole", || self.object(&remote, &l)) {
+                Ok(now) if now.size <= limit => {
+                    let bound = Bound { max_bytes: now.size, etag: Some(now.etag.clone()).filter(|e| !e.is_empty()) };
+                    self.fetch_as(path, Some("thumbnail:whole"), Some(&bound))
+                }
+                Ok(_) => Err(BUCKET_REMOTE.to_string()),
+                Err(f) => Err(f.text(&remote.reference.display(&l.key))),
+            };
+        }
         *lock(count) -= 1;
         turn.notify_one();
         got
@@ -865,7 +960,7 @@ impl BucketStore {
         task.set_unit(Unit::Bytes);
         task.detail(l.file_name());
         let cancel = task.cancel_flag().unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-        let known_size = remote.known(&l.key).map_or(0, |o| o.size);
+        let known_size = self.known(&remote, &l.key).map_or(0, |o| o.size);
         lock(&self.downloads).insert(path.to_string(), (0, known_size));
         task.progress(0, known_size);
         let label = label.map_or_else(|| format!("original:{}", l.extension()), str::to_string);
@@ -894,7 +989,7 @@ impl BucketStore {
             Err(f) => {
                 if matches!(f, Failure::Changed | Failure::Missing) {
                     // (a later download asks the bucket afresh)
-                    remote.forget(&l.key);
+                    self.forget(&remote, &l.key);
                 }
                 // (the client removes its partial file; a file at the destination is never half-written)
                 return Err(f.text(&shown));
@@ -904,7 +999,8 @@ impl BucketStore {
             let _ = std::fs::remove_file(&tmp);
             return Err(format!("{shown}: {}: {e}", dest.display()));
         }
-        remote.learn(&l.key, ObjectInfo { size: meta.size, etag: meta.etag.clone(), last_modified: meta.last_modified });
+        self.learn(&remote, &l.key, ObjectInfo { size: meta.size, etag: meta.etag.clone(), last_modified: meta.last_modified });
+        self.flush_objects_if_due();
         // recorded and held in one step: no other download can evict it between the two
         let mut c = lock(&self.cache);
         c.insert(&l, meta.size, &meta.etag);
@@ -941,6 +1037,7 @@ impl BucketStore {
         let background = !super::downloads_allowed();
         // (what another reader of this add read already)
         let blocks = self.take_shared(path, &info.etag);
+        let recalled = remote.unconfirmed(&l.key);
         Ok(Box::new(BucketRange {
             store: self.clone(),
             remote,
@@ -954,6 +1051,7 @@ impl BucketStore {
             label: current_label(),
             local: None,
             sink,
+            recalled,
         }))
     }
 
@@ -1082,6 +1180,15 @@ impl BucketStore {
     }
 
     fn ranged_probe_now(self: &Arc<Self>, path: &str) -> Option<Result<ProbeInfo, String>> {
+        let described = self.ranged_probe_once(path);
+        // (read with what this computer kept of an older version, replaced since: read again)
+        if !matches!(described, Some(Ok(_))) && self.take_refreshed(path) {
+            return self.ranged_probe_once(path);
+        }
+        described
+    }
+
+    fn ranged_probe_once(self: &Arc<Self>, path: &str) -> Option<Result<ProbeInfo, String>> {
         let l = Location::parse(path)?;
         if self.is_local(path) {
             return None;
@@ -1138,7 +1245,8 @@ impl BucketStore {
     /// The object's modification time as the catalog stores file times (local civil time), when known.
     pub fn modified_of(&self, path: &str) -> Option<String> {
         let l = Location::parse(path)?;
-        let t = self.remote(&l.reference).ok()?.known(&l.key)?.last_modified?;
+        let remote = self.remote(&l.reference).ok()?;
+        let t = self.known(&remote, &l.key)?.last_modified?;
         Some(crate::import::local_civil(t.timestamp()))
     }
 
@@ -1370,7 +1478,7 @@ impl BucketStore {
         })?;
         self.pending.write().unwrap_or_else(PoisonError::into_inner).items.remove(&path);
         if let Ok(remote) = self.remote(&l.reference) {
-            remote.learn(&l.key, ObjectInfo { size, etag: etag.to_string(), last_modified: None });
+            self.learn(&remote, &l.key, ObjectInfo { size, etag: etag.to_string(), last_modified: None });
         }
         Ok(())
     }
@@ -1549,7 +1657,9 @@ impl BucketStore {
             self.call(remote, |c| if etag.is_empty() { c.get_range(&l.key, offset, len) } else { c.get_range_if_match(&l.key, etag, offset, len) });
         if matches!(r, Err(Failure::Changed) | Err(Failure::Missing)) {
             // a later open asks the bucket afresh
-            remote.forget(&l.key);
+            self.forget(remote, &l.key);
+        } else if r.is_ok() {
+            remote.confirm(&l.key);
         }
         r
     }
@@ -1594,9 +1704,26 @@ struct BucketRange {
     label: String,
     local: Option<Box<dyn RangeFile>>,
     sink: Option<Arc<AtomicU64>>,
+    /// What is known of the object is from this computer's object index, and no request has confirmed it yet.
+    recalled: bool,
 }
 
 impl BucketRange {
+    /// The first request for an object known only from this computer's object index found another version in the
+    /// bucket: what was kept is dropped (by the request), and the bucket is asked what the object is now. `true` when
+    /// it is the same size, so this reader goes on with the new version; else the reader, which was told the old
+    /// size, fails, and whoever asked reads again ([`BucketStore::take_refreshed`]).
+    fn refresh(&mut self) -> bool {
+        let Ok(now) = self.store.object(&self.remote, &self.location) else { return false };
+        self.recalled = false;
+        if now.size == self.info.size {
+            self.info = now;
+            return true;
+        }
+        lock(&self.store.refreshed).insert(self.path.clone());
+        false
+    }
+
     fn fetch_run(&mut self, first: u64, last: u64) -> std::io::Result<()> {
         let start = first * BLOCK;
         let end = ((last + 1) * BLOCK).min(self.info.size);
@@ -1604,10 +1731,12 @@ impl BucketRange {
         if self.background && self.fetched.saturating_add(len).saturating_mul(100) > self.info.size.saturating_mul(BACKGROUND_SHARE_PCT) {
             return Err(std::io::Error::other(BUCKET_REMOTE));
         }
-        let data = self
-            .store
-            .get_range(&self.remote, &self.location, &self.info.etag, start, len)
-            .map_err(|f| std::io::Error::other(f.text(&self.remote.reference.display(&self.location.key))))?;
+        let mut got = self.store.get_range(&self.remote, &self.location, &self.info.etag, start, len);
+        if matches!(got, Err(Failure::Changed)) && self.recalled && self.blocks.is_empty() && self.refresh() {
+            got = self.store.get_range(&self.remote, &self.location, &self.info.etag, start, len);
+        }
+        self.recalled = false;
+        let data = got.map_err(|f| std::io::Error::other(f.text(&self.remote.reference.display(&self.location.key))))?;
         if data.len() as u64 != len {
             return Err(std::io::Error::other(format!("{}: short range ({} of {len} bytes)", self.path, data.len())));
         }
