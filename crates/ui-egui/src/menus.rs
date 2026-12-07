@@ -28,6 +28,10 @@ fn thumb_size_view(app: &LightcraftApp) -> bool {
 }
 
 pub fn ui_enabled(app: &LightcraftApp, id: &str) -> bool {
+    // a photo in a bucket has no file on this computer to rename, locate or show
+    if crate::bucket::refused_for_selection(app, id).is_some() {
+        return false;
+    }
     match id {
         "library.selectOnlyActive" => app.session.active().is_some(),
         "view.thumbSizeUp" | "view.thumbSizeDown" => thumb_size_view(app),
@@ -52,7 +56,10 @@ pub fn ui_enabled(app: &LightcraftApp, id: &str) -> bool {
             // decides, so no disk or share is touched while a menu is drawn
             app.services.open_with.is_some()
                 && app.session.active().and_then(|id| app.session.catalog.photo(id)).is_some_and(|p| match &p.source {
-                    lightcraft_engine::catalog::Source::File { path } => lightcraft_engine::open_path::is_media(std::path::Path::new(path)),
+                    // (an original in a bucket is no file another application can open)
+                    lightcraft_engine::catalog::Source::File { path } => {
+                        !lightcraft_engine::bucket::is_bucket_path(path) && lightcraft_engine::open_path::is_media(std::path::Path::new(path))
+                    }
                     _ => false,
                 })
         }
@@ -63,6 +70,7 @@ pub fn ui_enabled(app: &LightcraftApp, id: &str) -> bool {
                 )
         }
         "app.showInFolders" => show_in_folders_enabled(app, None),
+        "dialog.connectBucket" => crate::bucket::reads_buckets(app),
         "app.openSamModelFolder" => app.session.segmenter.dir.is_some() && app.services.open_with.is_some(),
         "file.exportPresets" => app.session.presets.iter().any(|p| !p.builtin),
         "file.exportMaskEffects" => !app.session.mask_effects.is_empty(),

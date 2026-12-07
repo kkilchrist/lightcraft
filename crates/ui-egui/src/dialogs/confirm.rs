@@ -30,6 +30,7 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
                 filter["only"] = json!([]);
                 filter["labels"] = json!([]);
                 filter["virtualCopy"] = serde_json::Value::Null;
+                filter["inBucket"] = serde_json::Value::Null;
                 filter["unlabeled"] = json!(false);
                 filter["flags"] = json!([]);
                 filter["ruleSet"] = serde_json::Value::Null;
@@ -256,6 +257,13 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
             app.run("file.importLightroom", catalog.as_ref().map_or_else(|| json!({}), |c| json!({"path": c})))
         }
         d @ Dialog::LightroomDestination { .. } => crate::lightroom_destination::confirm(app, d),
+        d @ Dialog::ConnectBucket { .. } => super::connect_bucket::confirm(app, d),
+        Dialog::DisconnectBucket { id, .. } => {
+            let r = app.run("bucket.disconnect", json!({"ref": id}))?;
+            // (what was listed of it is no longer shown)
+            app.ui.bucket.failed.clear();
+            Ok(r)
+        }
         Dialog::LensDatabase { dir, mirrors } => {
             crate::lens_db::download(app, std::path::Path::new(dir), mirrors.clone()).map(|()| json!({"downloading": true}))
         }

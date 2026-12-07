@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 pub enum SidebarSection {
     Albums,
     Local,
+    /// The buckets the library reads originals from (`docs/bucket-originals.md`): native builds only.
+    Buckets,
     ByDate,
     Folders,
     Keywords,
@@ -20,14 +22,21 @@ pub enum SidebarSection {
 
 impl SidebarSection {
     /// Every section, in the order a new library shows them.
-    pub const ALL: [SidebarSection; 5] =
-        [SidebarSection::Albums, SidebarSection::Local, SidebarSection::ByDate, SidebarSection::Folders, SidebarSection::Keywords];
+    pub const ALL: [SidebarSection; 6] = [
+        SidebarSection::Albums,
+        SidebarSection::Local,
+        SidebarSection::Buckets,
+        SidebarSection::ByDate,
+        SidebarSection::Folders,
+        SidebarSection::Keywords,
+    ];
 
     /// The name commands, the saved UI state and widget ids (`sidebarSection:<id>`) use.
     pub const fn id(self) -> &'static str {
         match self {
             SidebarSection::Albums => "albums",
             SidebarSection::Local => "local",
+            SidebarSection::Buckets => "buckets",
             SidebarSection::ByDate => "byDate",
             SidebarSection::Folders => "folders",
             SidebarSection::Keywords => "keywords",
@@ -39,6 +48,7 @@ impl SidebarSection {
         match self {
             SidebarSection::Albums => "Albums",
             SidebarSection::Local => "Local",
+            SidebarSection::Buckets => "Buckets",
             SidebarSection::ByDate => "By Date",
             SidebarSection::Folders => "Folders",
             SidebarSection::Keywords => "Keywords",
@@ -50,6 +60,7 @@ impl SidebarSection {
         match self {
             SidebarSection::Albums => "No albums yet",
             SidebarSection::Local => "No folders to browse",
+            SidebarSection::Buckets => "No buckets connected",
             SidebarSection::ByDate => "No photos yet",
             SidebarSection::Folders => "No imported folders yet",
             SidebarSection::Keywords => "No keywords yet",
@@ -60,9 +71,10 @@ impl SidebarSection {
         Self::ALL.into_iter().find(|s| s.id() == id)
     }
 
-    /// Whether this build has the section at all (Local browses folders on disk: not on the web).
+    /// Whether this build has the section at all (Local browses folders on disk, Buckets reads originals from
+    /// buckets: not on the web).
     pub const fn available(self) -> bool {
-        !(cfg!(target_arch = "wasm32") && matches!(self, SidebarSection::Local))
+        !(cfg!(target_arch = "wasm32") && matches!(self, SidebarSection::Local | SidebarSection::Buckets))
     }
 
     /// The ids of every section, for error messages (`albums|local|…`).
@@ -271,7 +283,7 @@ impl SidebarLayout {
 
 #[cfg(test)]
 mod tests {
-    use super::SidebarSection::{Albums, ByDate, Folders, Keywords, Local};
+    use super::SidebarSection::{Albums, Buckets, ByDate, Folders, Keywords, Local};
     use super::*;
     use serde_json::json;
 
@@ -287,7 +299,7 @@ mod tests {
     #[test]
     fn a_new_sidebar_shows_every_section_open_in_the_usual_order() {
         let layout = SidebarLayout::default();
-        assert_eq!(order(&layout), [Albums, Local, ByDate, Folders, Keywords]);
+        assert_eq!(order(&layout), [Albums, Local, Buckets, ByDate, Folders, Keywords]);
         assert!(layout.sections().iter().all(|s| !s.hidden && !s.collapsed));
         assert!(layout.is_default());
     }
@@ -318,7 +330,7 @@ mod tests {
             null,
             {"id": "albums", "hidden": "yes", "collapsed": 1}
         ]));
-        assert_eq!(order(&layout), [Keywords, Folders, Albums, Local, ByDate]);
+        assert_eq!(order(&layout), [Keywords, Folders, Albums, Local, Buckets, ByDate]);
         assert!(layout.is_collapsed(Keywords) && !layout.is_hidden(Keywords), "the first entry for a section counts");
         assert!(!layout.is_hidden(Albums) && !layout.is_collapsed(Albums), "a flag that isn't true or false is off");
     }
@@ -339,10 +351,10 @@ mod tests {
         let mut layout = SidebarLayout::default();
         layout.set_collapsed(ByDate, true);
         layout.set_hidden(ByDate, true);
-        assert_eq!(layout.shown().collect::<Vec<_>>(), [Albums, Local, Folders, Keywords]);
+        assert_eq!(layout.shown().collect::<Vec<_>>(), [Albums, Local, Buckets, Folders, Keywords]);
         assert!(!layout.is_default());
         layout.set_hidden(ByDate, false);
-        assert_eq!(layout.shown().collect::<Vec<_>>(), [Albums, Local, ByDate, Folders, Keywords]);
+        assert_eq!(layout.shown().collect::<Vec<_>>(), [Albums, Local, Buckets, ByDate, Folders, Keywords]);
         assert!(layout.is_collapsed(ByDate));
     }
 
@@ -361,14 +373,14 @@ mod tests {
     fn a_section_moves_above_another_or_to_the_end() {
         let mut layout = SidebarLayout::default();
         assert!(layout.move_before(Keywords, Some(Local)));
-        assert_eq!(order(&layout), [Albums, Keywords, Local, ByDate, Folders]);
+        assert_eq!(order(&layout), [Albums, Keywords, Local, Buckets, ByDate, Folders]);
         assert!(layout.move_before(Albums, None));
-        assert_eq!(order(&layout), [Keywords, Local, ByDate, Folders, Albums]);
+        assert_eq!(order(&layout), [Keywords, Local, Buckets, ByDate, Folders, Albums]);
         // nothing to do: above itself, where it already is
         assert!(!layout.move_before(Local, Some(Local)));
-        assert!(!layout.move_before(Local, Some(ByDate)));
+        assert!(!layout.move_before(Local, Some(Buckets)));
         assert!(!layout.move_before(Albums, None));
-        assert_eq!(order(&layout), [Keywords, Local, ByDate, Folders, Albums]);
+        assert_eq!(order(&layout), [Keywords, Local, Buckets, ByDate, Folders, Albums]);
     }
 
     /// Given a hidden section between two shown ones, when the upper one is dropped right where
@@ -377,12 +389,13 @@ mod tests {
     fn a_move_that_cannot_be_seen_is_no_move() {
         let mut layout = SidebarLayout::default();
         layout.set_hidden(Local, true);
+        layout.set_hidden(Buckets, true);
         let was = layout.clone();
         assert!(!layout.move_before(Albums, Some(ByDate)), "Albums is already right above By Date, as far as anyone can see");
         assert_eq!(layout, was);
         // a hidden section can still be put elsewhere (it shows there when it is shown again)
         assert!(layout.move_before(Local, None));
-        assert_eq!(order(&layout), [Albums, ByDate, Folders, Keywords, Local]);
+        assert_eq!(order(&layout), [Albums, Buckets, ByDate, Folders, Keywords, Local]);
     }
 
     /// Moving a section keeps whether it is hidden or folded.
@@ -399,6 +412,7 @@ mod tests {
     fn a_section_moves_one_place_among_the_shown_ones() {
         let mut layout = SidebarLayout::default();
         layout.set_hidden(ByDate, true);
+        layout.set_hidden(Buckets, true);
         // down past the hidden By Date in one step
         assert!(layout.can_move(Local, false));
         assert!(layout.move_by(Local, false));
@@ -426,7 +440,7 @@ mod tests {
     #[test]
     fn an_arrangement_that_is_asked_for_is_read_strictly() {
         let layout = SidebarLayout::parse(&json!(["keywords", {"id": "albums", "hidden": true, "collapsed": null}])).unwrap();
-        assert_eq!(order(&layout), [Keywords, Albums, Local, ByDate, Folders]);
+        assert_eq!(order(&layout), [Keywords, Albums, Local, Buckets, ByDate, Folders]);
         assert!(layout.is_hidden(Albums) && !layout.is_collapsed(Albums));
         assert!(SidebarLayout::parse(&json!([])).unwrap().is_default());
         for (asked, says) in [
@@ -450,6 +464,6 @@ mod tests {
             assert_eq!(serde_json::to_value(s).unwrap(), json!(s.id()));
         }
         assert_eq!(SidebarSection::from_id("Albums"), None);
-        assert_eq!(SidebarSection::ids(), "albums|local|byDate|folders|keywords");
+        assert_eq!(SidebarSection::ids(), "albums|local|buckets|byDate|folders|keywords");
     }
 }

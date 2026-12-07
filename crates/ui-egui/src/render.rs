@@ -1919,6 +1919,27 @@ impl Renderer {
         }
     }
 
+    /// Ask again for what failed because an original is in a bucket (not downloaded, the bucket unreachable, the
+    /// download cancelled: the whole error is one of the engine's sentinels): an original downloaded or a bucket back
+    /// changes nothing in the catalog, so the failure remembered for it would stand. `photo`: only that photo's.
+    pub fn retry_bucket(&mut self, photo: Option<PhotoId>) {
+        use lightcraft_engine::bucket::{BUCKET_CANCELLED, BUCKET_OFFLINE, BUCKET_REMOTE};
+        let slots: Vec<Slot> = self
+            .failed
+            .iter()
+            .filter(|(_, f)| [BUCKET_REMOTE, BUCKET_OFFLINE, BUCKET_CANCELLED].contains(&f.1.as_str()) && photo.is_none_or(|p| f.3 == p))
+            .map(|(s, _)| *s)
+            .collect();
+        for slot in slots {
+            self.failed.remove(&slot);
+            self.quick_tried.remove(&slot);
+            self.requests.remove(&slot);
+            if let Slot::Thumb(id) = slot {
+                self.quick_tried.remove(&Slot::ThumbQuick(id));
+            }
+        }
+    }
+
     /// Whether an online-only answer to request `request_id` for `photo` predates the last retry that covers it.
     fn online_only_is_stale(&self, photo: PhotoId, request_id: u64) -> bool {
         request_id < self.online_only_retried_at.max(self.online_only_opened_at.get(&photo).copied().unwrap_or(0))

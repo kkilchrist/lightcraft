@@ -37,6 +37,22 @@ pub struct NameEdit {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Dialog {
+    /// File ▸ Connect Bucket… (`dialog.connectBucket`, [`crate::dialogs::connect_bucket`]): a name for the connection
+    /// (the reference's id), the credentials profiles it reads and uploads with (empty: none) and the folder in the
+    /// bucket (empty: all of it).
+    ConnectBucket {
+        name: String,
+        read_profile: String,
+        write_profile: String,
+        prefix: String,
+    },
+    /// Buckets ▸ Disconnect…: confirm removing reference `id` (`display` as people see it), under which the library
+    /// has `photos` photos.
+    DisconnectBucket {
+        id: String,
+        display: String,
+        photos: usize,
+    },
     /// A Lightroom import result stays readable after its activity row disappears.
     LightroomResult {
         summary: String,

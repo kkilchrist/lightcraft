@@ -318,6 +318,9 @@ fn header_button(section: SidebarSection) -> Option<HeaderButton> {
         SidebarSection::Keywords => {
             Some(HeaderButton { id: "keywordNew", icon: Icon::Plus, tooltip: "Create Keyword Tag", action: HeaderAction::Run(new_keyword) })
         }
+        SidebarSection::Buckets => {
+            Some(HeaderButton { id: "bucketConnect", icon: Icon::Plus, tooltip: "Connect Bucket…", action: HeaderAction::Run(connect_bucket) })
+        }
         SidebarSection::Local | SidebarSection::ByDate | SidebarSection::Folders => None,
     }
 }
@@ -346,6 +349,13 @@ fn show_header_button(app: &mut LightcraftApp, ui: &mut egui::Ui, header: Rect, 
                 .opened_by(&resp.response, Trigger::Click)
                 .show(&mut hdr, |ui, _| items(app, ui));
         }
+    }
+}
+
+/// Buckets' +: Connect Bucket….
+fn connect_bucket(app: &mut LightcraftApp, ctx: &egui::Context) {
+    if let Err(e) = app.run("dialog.connectBucket", json!({})) {
+        app.toast(ctx, e);
     }
 }
 

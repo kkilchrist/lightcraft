@@ -32,6 +32,7 @@ pub(crate) use sam_model::show_model_folder;
 use sam_model::{sam_by_hand, sam_model_body};
 use slideshow_export::slideshow_export_body;
 
+pub mod connect_bucket;
 pub mod credits;
 pub mod faces;
 pub mod import;
@@ -265,6 +266,7 @@ fn dialog_width(dlg: &Dialog) -> f32 {
         Dialog::FaceModel { .. } => 460.0,
         Dialog::LightroomCatalog { .. } => 440.0,
         Dialog::LightroomDestination { .. } => 480.0,
+        Dialog::ConnectBucket { .. } => 460.0,
         Dialog::Welcome { .. } => 460.0,
         Dialog::LensDatabase { .. } => 440.0,
         Dialog::ManageEffects { .. } => 560.0,
@@ -874,6 +876,8 @@ fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
         Dialog::MovePhotos { .. } => "Move Photos",
         Dialog::LightroomCatalog { .. } => "Lightroom Classic Catalog",
         Dialog::LightroomDestination { .. } => "Import Lightroom Catalog",
+        Dialog::ConnectBucket { .. } => "Connect Bucket",
+        Dialog::DisconnectBucket { .. } => "Disconnect Bucket",
         Dialog::LensDatabase { .. } => "Lens Profiles",
         Dialog::SaveEffect { .. } => "New Effect Preset",
         Dialog::ManageEffects { .. } => "Manage Effect Presets",
@@ -1001,6 +1005,8 @@ fn fixed_ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> &'s
         Dialog::RemoveFolder { .. } => "Remove",
         Dialog::LightroomCatalog { .. } => "Import Lightroom Catalog…",
         d @ Dialog::LightroomDestination { .. } => crate::lightroom_destination::ok_label(d),
+        Dialog::ConnectBucket { .. } => "Connect",
+        Dialog::DisconnectBucket { .. } => "Disconnect",
         Dialog::Welcome { .. } => "",
         Dialog::LensDatabase { .. } => "Download",
         Dialog::SynchronizeFolder { .. } if informational => "Close",
@@ -1049,7 +1055,8 @@ fn can_confirm(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> bool {
     );
     let bad_rules = matches!(dlg, Dialog::SmartRules { id, rules, .. }
         if no_match_album(app, *id).is_none() && !rules.check_for(&app.session.catalog, id.map(lightcraft_catalog::AlbumId)).is_empty());
-    !rename_blocked && (informational || (!waiting && !bad_rules))
+    let bucket_blocked = matches!(dlg, Dialog::ConnectBucket { .. }) && !connect_bucket::can_confirm(app, dlg);
+    !rename_blocked && !bucket_blocked && (informational || (!waiting && !bad_rules))
 }
 
 /// Say where a folder made on disk is: the new folder holds no photos yet, so the Folders list may not show it.
@@ -1163,7 +1170,7 @@ fn prompt_verb(command: &str) -> &'static str {
 /// Whether a dialog stays open after its action succeeded (the SAM 3 dialog while the model
 /// downloads).
 pub fn keeps_open(app: &LightcraftApp, dlg: &Dialog) -> bool {
-    matches!(dlg, Dialog::SamModel { .. }) && !app.session.segmenter.installed()
+    (matches!(dlg, Dialog::SamModel { .. }) && !app.session.segmenter.installed()) || connect_bucket::keeps_open(dlg)
 }
 
 /// The body of the AutoStack dialog.
@@ -2158,6 +2165,22 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
         d @ Dialog::SynchronizeFolder { .. } => crate::sync::body(app, ui, d),
         Dialog::LightroomCatalog { .. } => lightroom_catalog_body(app, ui, t, dlg),
         d @ Dialog::LightroomDestination { .. } => crate::lightroom_destination::body(app, ui, d),
+        d @ Dialog::ConnectBucket { .. } => connect_bucket::body(app, ui, t, confirm, d),
+        Dialog::DisconnectBucket { display, photos, .. } => {
+            ui.label(crate::i18n::tr_format!("Disconnect {display} from this library?", display = display));
+            let kept = if *photos == 1 {
+                crate::i18n::tr("Its 1 photo stays in the library with its edits and Smart Preview.").to_string()
+            } else {
+                crate::i18n::tr_format!("Its {n} photos stay in the library with their edits and Smart Previews.", n = photos)
+            };
+            ui.label(egui::RichText::new(kept).color(t.text_dim));
+            ui.label(
+                egui::RichText::new(crate::i18n::tr(
+                    "Nothing in the bucket is deleted. Their originals can't be opened until the bucket is connected again with the same name.",
+                ))
+                .color(t.text_dim),
+            );
+        }
         Dialog::LensDatabase { .. } => crate::lens_db::offer(ui),
         Dialog::RemoveFolder { .. } => remove_folder_body(ui, t, dlg),
         // About is mounted on the root UI, not here: the framework shell has no body for it.

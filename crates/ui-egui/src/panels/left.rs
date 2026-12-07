@@ -12,6 +12,7 @@ use crate::theme::Tokens;
 use crate::widgets::{icon_button, register};
 
 mod albums;
+mod buckets;
 mod dates;
 mod folders;
 mod keywords;
@@ -26,6 +27,9 @@ use albums::albums_rows;
 pub(crate) use albums::drag_auto_scroll;
 pub(crate) use albums::forget_hover;
 pub use albums::{album_drag_feedback, auto_scroll_speed};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use buckets::forget_listings as forget_bucket_listings;
+pub(crate) use buckets::listings_running as bucket_listings_running;
 pub(crate) use dates::browse_all_photos;
 use dates::date_rows;
 pub(crate) use folders::{created_text, folder_row_of, move_photos, moved_text};
@@ -161,6 +165,14 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     SidebarSection::Local => {
                         let Some(local) = &local else { continue };
                         section(app, ui, s, local.places.places.len(), |app, ui| local_rows(app, ui, local))
+                    }
+                    SidebarSection::Buckets => {
+                        // (a session that doesn't read buckets has nothing to show here: the web, some tests)
+                        if !crate::bucket::reads_buckets(app) {
+                            continue;
+                        }
+                        let rows = app.session.bucket_refs.len() + 1;
+                        section(app, ui, s, rows, buckets::bucket_rows)
                     }
                     SidebarSection::ByDate => {
                         let rows = app.caches.date_groups(&app.session.catalog).len();

@@ -1344,6 +1344,7 @@ fn ui_commands_8(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
             }
             Ok(Value::Null)
         }
+        "dialog.connectBucket" => crate::dialogs::connect_bucket::open(app, p),
         "dialog.newFolder" => {
             app.ui.dialog = Some(Dialog::NewAlbum {
                 name: p.get("name").and_then(Value::as_str).unwrap_or("").into(),
