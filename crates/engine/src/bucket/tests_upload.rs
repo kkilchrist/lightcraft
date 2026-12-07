@@ -414,3 +414,36 @@ fn an_import_that_fails_after_adding_photos_still_uploads_them() {
     drop(r);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The client that verifies an upload must reach the bucket recorded at import as the writer does: a read profile
+/// that now resolves elsewhere stops the upload before any request, saying so; the original waits.
+#[test]
+fn an_upload_waits_when_its_reader_is_another_bucket() {
+    let dir = crate::tests_xmp::temp_dir("bucket-import-reader");
+    // imported where the write profile is missing: it waits
+    let (fake, ok) = (FakeBucket::new(), Arc::new(AtomicBool::new(false)));
+    let mut r = session(&dir, &fake, &ok);
+    let src = photos(&dir, 1);
+    let id = ids(&import(&mut r.s, &[&src], json!({})))[0];
+    drop(r);
+    // a session whose read profile reaches another bucket
+    let elsewhere = FakeBucket::new();
+    *elsewhere.identity.lock().unwrap() = Some(super::Destination { bucket: "photos-2".into(), ..FakeBucket::default_identity() });
+    let (w, rd) = (fake.clone(), elsewhere.clone());
+    let split: Connector =
+        Arc::new(move |b: &BucketRef, _| Ok(if b.read_profile == "upload" { w.clone() } else { rd.clone() } as Arc<dyn ObjectStore>));
+    let mut s = Session::new().with_fs();
+    s.open_library(dir.join("Library"), false).unwrap();
+    let store = Arc::new(BucketStore::with_connector(s.activity.clone(), split));
+    s.install_bucket(store.clone());
+    s.bucket_refs = vec![reference()];
+    s.bucket_cache_dir = Some(dir.join("cache"));
+    s.reload_buckets();
+    fake.clear_calls();
+    let u = uploads(&mut s, json!({"retry": true, "wait": true}));
+    assert!(u["uploads"][0]["reason"].as_str().is_some_and(|t| t.contains("photos-2")), "{u}");
+    assert!(fake.calls().is_empty() && elsewhere.calls().is_empty(), "{:?}", fake.calls());
+    assert_eq!(store.state(&path_of(&s, id)), BucketState::PendingUpload);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use lightcraft_bucket::{Client, Config, Counters, Credentials, OpKind, Profile, Provider, Secret};
 use lightcraft_bucket_upload::{
-    LABEL, MANIFESTS, Options, Outcome, Progress, Source, UploadError, Uploader, VERIFY_LABEL, hash_file, object_key, percent_encode,
+    Check, LABEL, MANIFESTS, Options, Outcome, Progress, Source, UploadError, Uploader, VERIFY_LABEL, hash_file, object_key, percent_encode,
 };
 use md5::Digest;
 use server::{BUCKET, FORBIDDEN, Server};
@@ -36,7 +36,7 @@ fn client(s: &Server) -> Client {
 }
 
 fn opts(conditional_put: bool) -> Options {
-    Options { prefix: "lib/".into(), conditional_put, parallel: 3, work_dir: None }
+    Options { prefix: "lib/".into(), conditional_put, parallel: 3, work_dir: None, read_back_limit: lightcraft_bucket_upload::READ_BACK_LIMIT }
 }
 
 fn tmp(name: &str) -> PathBuf {
@@ -245,7 +245,7 @@ fn without_a_reader_a_conditional_write_keeps_an_existing_object() {
     let sources = files(&dir);
     let up = Uploader::new(&c, None, opts(true)).unwrap();
     let first = up.upload_file(&sources[0], &|_, _| {}, &AtomicBool::new(false)).unwrap();
-    assert_eq!((first.outcome, first.verified, first.md5_checked), (Outcome::Uploaded, false, true), "the PUT's ETag is checked");
+    assert_eq!((first.outcome, first.verified, first.md5_checked), (Outcome::Uploaded, true, true), "the PUT's ETag is checked");
     let again = up.upload_file(&sources[0], &|_, _| {}, &AtomicBool::new(false)).unwrap();
     assert_eq!((again.outcome, again.verified), (Outcome::Skipped, false));
     assert!(s.requests().iter().all(|q| q.method == "PUT"), "no lookups without a reader");
@@ -284,4 +284,37 @@ fn the_secret_never_appears_in_errors_or_progress() {
     for t in &texts {
         assert!(!t.contains(SECRET) && !t.contains("UploadSecret"), "{t}");
     }
+}
+
+/// Where the bucket's ETag isn't an MD5 (multipart uploads, some providers), an object is verified by the
+/// content-sha256 it was sent with, else by reading it back (up to the limit); only its size matching leaves it
+/// unverified, never verified; other content of the same size is an error.
+#[test]
+fn an_object_without_an_md5_etag_is_verified_by_its_hash_or_read_back() {
+    let s = Server::start();
+    *s.state.etag_of.lock().unwrap() = Some(|b: &[u8]| format!("opaque-{}-{}", b.len(), b.first().copied().unwrap_or(0)));
+    let c = client(&s);
+    let dir = tmp("noMd5");
+    let sources = files(&dir);
+    let up = Uploader::new(&c, Some(&c), opts(false)).unwrap();
+    let sent = up.upload_file(&sources[0], &|_, _| {}, &AtomicBool::new(false)).unwrap();
+    assert_eq!((sent.outcome, sent.check, sent.verified), (Outcome::Uploaded, Check::Sha256Metadata, true));
+    // there already, without the metadata (put by another tool): read back and hashed
+    let h = hash_file(&sources[1].path, &AtomicBool::new(false)).unwrap();
+    let key = up.key_for(&h.sha256, &sources[1].name);
+    s.put(&key, &std::fs::read(&sources[1].path).unwrap());
+    let found = up.upload_file(&sources[1], &|_, _| {}, &AtomicBool::new(false)).unwrap();
+    assert_eq!((found.outcome, found.check, found.verified), (Outcome::Skipped, Check::ReadBack, true));
+    assert!(s.requests().iter().any(|q| q.method == "GET" && q.header("range").is_some()));
+    // over the read-back limit: only its size is known, so it is unverified (never taken as verified)
+    let no_read = Uploader::new(&c, Some(&c), Options { read_back_limit: 0, ..opts(false) }).unwrap();
+    let left = no_read.upload_file(&sources[1], &|_, _| {}, &AtomicBool::new(false)).unwrap();
+    assert_eq!((left.check, left.verified), (Check::SizeOnly, false));
+    // other content of the same size under that key: refused
+    let h = hash_file(&sources[2].path, &AtomicBool::new(false)).unwrap();
+    let key = up.key_for(&h.sha256, &sources[2].name);
+    let mut other = std::fs::read(&sources[2].path).unwrap();
+    other[10] ^= 0xff;
+    s.put(&key, &other);
+    assert!(matches!(up.upload_file(&sources[2], &|_, _| {}, &AtomicBool::new(false)), Err(UploadError::Conflict { .. })));
 }

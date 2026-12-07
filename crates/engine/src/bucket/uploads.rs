@@ -131,6 +131,10 @@ impl Reader for Store {
     fn head(&self, key: &str) -> Result<Option<ObjectMeta>, Error> {
         self.0.head(key)
     }
+
+    fn get_range(&self, key: &str, etag: &str, offset: u64, len: u64) -> Result<Vec<u8>, Error> {
+        self.0.get_range_if_match(key, etag, offset, len)
+    }
 }
 
 /// Why an upload didn't happen.
@@ -443,6 +447,7 @@ impl Uploads {
                 etag: None,
                 verified: true,
                 md5_checked: false,
+                check: lightcraft_bucket_upload::Check::SizeOnly,
             })
             .collect();
         let store = &self.inner.store;
@@ -458,6 +463,7 @@ impl Uploads {
             let w = store.writer(&r)?;
             let rd = store.client_for(&r)?;
             check_destination(batch.destination.clone(), w.destination().map_err(|e| sanitize(&e.to_string())), &r)?;
+            check_destination(batch.destination.clone(), rd.destination().map_err(|e| sanitize(&e.to_string())), &r)?;
             let (w, rd) = (Store(w), Store(rd));
             let up = self.uploader(&r, &w, &rd).map_err(|e| e.to_string())?;
             up.write_manifest(&files, &AtomicBool::new(false)).map_err(|e| sanitize(&e.to_string()))
@@ -475,7 +481,8 @@ impl Uploads {
     fn uploader<'a>(&self, r: &BucketRef, w: &'a Store, rd: &'a Store) -> Result<Uploader<'a>, UploadError> {
         let conditional_put = lightcraft_bucket::Provider::parse(&r.provider).is_some_and(|p| p.capabilities().conditional_put);
         let work_dir = self.inner.store.pending_dir().map(|d| d.dir().to_path_buf());
-        let opts = Options { prefix: r.prefix.clone(), conditional_put, parallel: 1, work_dir };
+        let opts =
+            Options { prefix: r.prefix.clone(), conditional_put, parallel: 1, work_dir, read_back_limit: lightcraft_bucket_upload::READ_BACK_LIMIT };
         Ok(Uploader::new(w, Some(rd), opts)?.with_counters(self.inner.store.counters().clone()))
     }
 
@@ -520,9 +527,10 @@ impl Uploads {
         let done = up.upload(&src, &hashed, &rec.key, &progress, cancel).map_err(not_done)?;
         if !done.verified {
             // (kept: the object couldn't be shown to be this file, so this copy may be the only one)
+            // (only its size matched: over the read-back limit, with no MD5 ETag and no content-sha256 metadata)
             return Err(NotDone::Failed(format!(
-                "uploaded, but the object couldn't be verified as this file ({}); the original is kept",
-                if done.outcome == Outcome::Skipped { "an object of that key was there" } else { "unverified" }
+                "unverified: the object in the bucket ({}) couldn't be shown to be this file, only its size matched; the original is kept",
+                if done.outcome == Outcome::Skipped { "there before this upload" } else { "just uploaded" }
             )));
         }
         if let Some(batch) = &rec.batch {

@@ -19,9 +19,15 @@ pub trait Writer: Sync {
     fn put(&self, key: &str, src: &Path, opts: &PutOptions) -> Result<PutResult, Error>;
 }
 
-/// What looks objects up (`HEAD`): the reference's read client. A write-only key can't.
+/// What looks objects up (`HEAD`) and reads them back: the reference's read client. A write-only key can't.
 pub trait Reader: Sync {
     fn head(&self, key: &str) -> Result<Option<ObjectMeta>, Error>;
+    /// Bytes `offset..offset+len` of `key`, only while its ETag is `etag` (to verify an upload by reading it back).
+    /// A reader that can't returns an error, and such an object stays unverified.
+    fn get_range(&self, key: &str, etag: &str, offset: u64, len: u64) -> Result<Vec<u8>, Error> {
+        let _ = (key, etag, offset, len);
+        Err(Error::Io("this reader can't read objects back".into()))
+    }
 }
 
 impl Writer for Client {
@@ -34,6 +40,32 @@ impl Reader for Client {
     fn head(&self, key: &str) -> Result<Option<ObjectMeta>, Error> {
         Client::head(self, key)
     }
+
+    fn get_range(&self, key: &str, etag: &str, offset: u64, len: u64) -> Result<Vec<u8>, Error> {
+        Client::get_range_if_match(self, key, etag, offset, len)
+    }
+}
+
+/// The largest object [`Uploader::upload`] verifies by reading it back whole, when the bucket gives neither an MD5
+/// ETag nor the `content-sha256` metadata it was sent with (512 MiB: far above a raw photo; a bigger one is left
+/// unverified rather than read again).
+pub const READ_BACK_LIMIT: u64 = 512 << 20;
+
+/// The size of each ranged read of a read-back.
+const READ_BACK_CHUNK: u64 = 8 << 20;
+
+/// How an object in the bucket was shown to be the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Check {
+    /// Its ETag is an MD5, and the file's.
+    Md5,
+    /// Its `content-sha256` metadata is the file's SHA-256.
+    Sha256Metadata,
+    /// It was read back and hashed: the file's SHA-256.
+    ReadBack,
+    /// Only its size could be compared (no reader, or over [`READ_BACK_LIMIT`] with nothing else to go by): not
+    /// verified.
+    SizeOnly,
 }
 
 /// How an [`Uploader`] works.
@@ -47,12 +79,20 @@ pub struct Options {
     pub parallel: usize,
     /// Where the manifest is written before it is uploaded (default: the system's temporary folder).
     pub work_dir: Option<PathBuf>,
+    /// The largest object verified by reading it back ([`READ_BACK_LIMIT`]; 0: never read back).
+    pub read_back_limit: u64,
 }
 
 impl Options {
     /// The options for `provider`: its conditional writes, 4 at once.
     pub fn new(provider: Provider, prefix: &str) -> Options {
-        Options { prefix: prefix.to_string(), conditional_put: provider.capabilities().conditional_put, parallel: 4, work_dir: None }
+        Options {
+            prefix: prefix.to_string(),
+            conditional_put: provider.capabilities().conditional_put,
+            parallel: 4,
+            work_dir: None,
+            read_back_limit: READ_BACK_LIMIT,
+        }
     }
 }
 
@@ -104,11 +144,13 @@ pub struct Done {
     pub outcome: Outcome,
     /// The object's ETag as the bucket last reported it.
     pub etag: Option<String>,
-    /// The object was looked up with the read client and its size (and MD5 ETag, when it has one) matched. `false`
-    /// only without a read client.
+    /// The object was shown to hold the file's content (`check` is not [`Check::SizeOnly`]). An unverified upload
+    /// isn't an error, but the caller must not treat the object as the file's only copy.
     pub verified: bool,
     /// Its ETag is an MD5 and was compared with the file's.
     pub md5_checked: bool,
+    /// How it was verified.
+    pub check: Check,
 }
 
 /// Progress of one file of a run.
@@ -207,7 +249,7 @@ impl<'a> Uploader<'a> {
         if cancel.load(Ordering::Relaxed) {
             return Err(UploadError::Cancelled);
         }
-        let done = |outcome, etag: Option<String>, verified, md5_checked| Done {
+        let done = |outcome, etag: Option<String>, check: Check| Done {
             key: key.to_string(),
             name: src.name.clone(),
             size: hashed.size,
@@ -215,12 +257,13 @@ impl<'a> Uploader<'a> {
             captured: src.captured.clone(),
             outcome,
             etag,
-            verified,
-            md5_checked,
+            verified: check != Check::SizeOnly,
+            md5_checked: check == Check::Md5,
+            check,
         };
         if let Some(meta) = self.look_up(key)? {
-            let md5_checked = same_object(key, &meta, hashed, conflict)?;
-            return Ok(done(Outcome::Skipped, Some(meta.etag), true, md5_checked));
+            let check = self.same_object(key, &meta, hashed, conflict)?;
+            return Ok(done(Outcome::Skipped, Some(meta.etag), check));
         }
         let metadata = object_metadata(&src.name, src.captured.as_deref(), &hashed.sha256);
         let ext = crate::extension_of(&src.name).unwrap_or_default();
@@ -242,10 +285,10 @@ impl<'a> Uploader<'a> {
             Err(Error::PreconditionFailed { .. }) => {
                 return match self.look_up(key)? {
                     Some(meta) => {
-                        let md5_checked = same_object(key, &meta, hashed, conflict)?;
-                        Ok(done(Outcome::Skipped, Some(meta.etag), true, md5_checked))
+                        let check = self.same_object(key, &meta, hashed, conflict)?;
+                        Ok(done(Outcome::Skipped, Some(meta.etag), check))
                     }
-                    None if self.reader.is_none() => Ok(done(Outcome::Skipped, None, false, false)),
+                    None if self.reader.is_none() => Ok(done(Outcome::Skipped, None, Check::SizeOnly)),
                     None => Err(UploadError::Verify { key: key.to_string(), what: "refused as existing, but not found".into() }),
                 };
             }
@@ -256,11 +299,71 @@ impl<'a> Uploader<'a> {
             return Err(UploadError::Verify { key: key.to_string(), what: "the ETag of the upload isn't the file's MD5".into() });
         }
         if self.reader.is_none() {
-            return Ok(done(Outcome::Uploaded, put.etag, false, put_md5));
+            return Ok(done(Outcome::Uploaded, put.etag, if put_md5 { Check::Md5 } else { Check::SizeOnly }));
         }
         let meta = self.look_up(key)?.ok_or_else(|| UploadError::Verify { key: key.to_string(), what: "not found after the upload".into() })?;
-        let md5_checked = same_object(key, &meta, hashed, verify)?;
-        Ok(done(Outcome::Uploaded, Some(meta.etag), true, md5_checked || put_md5))
+        let check = self.same_object(key, &meta, hashed, verify)?;
+        let check = if check == Check::SizeOnly
+            && put_md5
+            && put.etag.as_deref().is_some_and(|e| e.trim_matches('"').eq_ignore_ascii_case(meta.etag.trim_matches('"')))
+        {
+            Check::Md5
+        } else {
+            check
+        };
+        Ok(done(Outcome::Uploaded, Some(meta.etag), check))
+    }
+
+    /// Whether the object `meta` describes holds the file `hashed` describes: its size, then its MD5 ETag, else its
+    /// `content-sha256` metadata, else (up to [`Options::read_back_limit`]) its bytes read back and hashed. A
+    /// mismatch is an error made by `make`; [`Check::SizeOnly`] when nothing but the size could be compared.
+    fn same_object(
+        &self,
+        key: &str,
+        meta: &ObjectMeta,
+        hashed: &Hashed,
+        make: fn(key: String, what: String) -> UploadError,
+    ) -> Result<Check, UploadError> {
+        if meta.size != hashed.size {
+            return Err(make(key.to_string(), format!("{} bytes, not {}", meta.size, hashed.size)));
+        }
+        if is_md5_etag(&meta.etag) {
+            if !meta.etag.trim_matches('"').eq_ignore_ascii_case(&hashed.md5) {
+                return Err(make(key.to_string(), "an ETag that isn't the file's MD5".into()));
+            }
+            return Ok(Check::Md5);
+        }
+        if let Some((_, sha)) = meta.metadata.iter().find(|(n, _)| n.eq_ignore_ascii_case("content-sha256")) {
+            if !sha.trim().eq_ignore_ascii_case(&hashed.sha256) {
+                return Err(make(key.to_string(), "its content-sha256 isn't the file's".into()));
+            }
+            return Ok(Check::Sha256Metadata);
+        }
+        let Some(reader) = self.reader else { return Ok(Check::SizeOnly) };
+        if meta.size > self.opts.read_back_limit {
+            return Ok(Check::SizeOnly);
+        }
+        let _label = self.scope(VERIFY_LABEL);
+        let mut h = sha2::Sha256::new();
+        let mut at = 0u64;
+        while at < meta.size {
+            let len = READ_BACK_CHUNK.min(meta.size - at);
+            let bytes = match reader.get_range(key, &meta.etag, at, len) {
+                Ok(b) => b,
+                // (can't be read back: unverified, never a mismatch)
+                Err(Error::Io(_)) => return Ok(Check::SizeOnly),
+                Err(e) => return Err(UploadError::bucket(key, e)),
+            };
+            if bytes.len() as u64 != len {
+                return Err(make(key.to_string(), "it reads back shorter than its size".into()));
+            }
+            h.update(&bytes);
+            at += len;
+        }
+        if crate::hash::hex(&h.finalize()) != hashed.sha256 {
+            return Err(make(key.to_string(), "it reads back as other content".into()));
+        }
+        Ok(Check::ReadBack)
     }
 
     /// `HEAD` through the read client (`None` without one).
@@ -358,19 +461,6 @@ impl<'a> Uploader<'a> {
 
 /// Whether `meta` describes the file `hashed`: the same size, and the same MD5 when its ETag is one (`Ok(true)`
 /// when that was compared). Otherwise the error `make` builds.
-fn same_object(key: &str, meta: &ObjectMeta, hashed: &Hashed, make: fn(key: String, what: String) -> UploadError) -> Result<bool, UploadError> {
-    if meta.size != hashed.size {
-        return Err(make(key.to_string(), format!("{} bytes, not {}", meta.size, hashed.size)));
-    }
-    if is_md5_etag(&meta.etag) {
-        if !meta.etag.eq_ignore_ascii_case(&hashed.md5) {
-            return Err(make(key.to_string(), "an ETag that isn't the file's MD5".into()));
-        }
-        return Ok(true);
-    }
-    Ok(false)
-}
-
 fn conflict(key: String, what: String) -> UploadError {
     UploadError::Conflict { key, what }
 }

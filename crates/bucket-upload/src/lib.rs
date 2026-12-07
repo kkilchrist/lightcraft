@@ -35,4 +35,4 @@ pub use error::UploadError;
 pub use hash::{Hashed, copy_hashing, hash_file};
 pub use manifest::{MANIFEST_FORMAT, manifest_json, manifest_key};
 pub use names::{MANIFESTS, ORIGINALS, content_type, extension_of, is_md5_etag, object_key, object_metadata, percent_encode};
-pub use upload::{Done, LABEL, Options, Outcome, Progress, Reader, Report, Source, Uploader, VERIFY_LABEL, Writer};
+pub use upload::{Check, Done, LABEL, Options, Outcome, Progress, READ_BACK_LIMIT, Reader, Report, Source, Uploader, VERIFY_LABEL, Writer};
