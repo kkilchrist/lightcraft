@@ -366,7 +366,7 @@ fn a_waiting_original_survives_a_bad_index_undo_disconnect_and_another_process()
     std::fs::write(dir.join("cache").join("index.json"), b"{\"entries\": [").unwrap();
     // another process holds one of them
     let other = super::pending::PendingDir::open(&pending).unwrap();
-    let scan = other.scan();
+    let scan = other.scan().unwrap();
     assert_eq!(scan.items.len(), 2, "{scan:?}");
     let held = other.lock(&scan.items[0].id).unwrap().unwrap();
     ok.store(true, Ordering::Relaxed);
@@ -447,5 +447,103 @@ fn an_upload_waits_when_its_reader_is_another_bucket() {
     assert!(fake.calls().is_empty() && elsewhere.calls().is_empty(), "{:?}", fake.calls());
     assert_eq!(store.state(&path_of(&s, id)), BucketState::PendingUpload);
     drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A session on library `name` under `dir`, sharing this computer's folders (`dir/machine`: the folder of pending
+/// uploads) with every other session made so.
+fn session_on(dir: &Path, name: &str, fake: &Arc<FakeBucket>, write_ok: &Arc<AtomicBool>) -> Rig {
+    let mut s = Session::new().with_fs();
+    s.open_library(dir.join(name), false).unwrap();
+    let store = Arc::new(BucketStore::with_connector(s.activity.clone(), connector(fake, write_ok)));
+    s.install_bucket(store.clone());
+    s.bucket_refs = vec![reference()];
+    s.bucket_cache_dir = Some(dir.join(format!("{name}-cache")));
+    s.bucket_machine_dir = Some(dir.join("machine"));
+    s.reload_buckets();
+    Rig { s, store }
+}
+
+fn import_params(paths: &[&Path]) -> Value {
+    json!({"ref": "main", "paths": paths.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>()})
+}
+
+/// Two imports of the same bytes overlap (two windows, or the app and the CLI): the one that goes no further never
+/// removes the original the other one adds, and that original is uploaded.
+#[test]
+fn an_import_that_goes_no_further_never_removes_what_another_import_adds() {
+    let dir = crate::tests_xmp::temp_dir("bucket-import-overlap");
+    let (fake, ok) = (FakeBucket::new(), Arc::new(AtomicBool::new(true)));
+    let (mut a, mut b) = (session_on(&dir, "A", &fake, &ok), session_on(&dir, "B", &fake, &ok));
+    let src = photos(&dir, 2);
+    let mut ia = super::UploadImport::new(&mut a.s, &import_params(&[&src])).unwrap();
+    ia.prepare();
+    let mut ib = super::UploadImport::new(&mut b.s, &import_params(&[&src])).unwrap();
+    ib.prepare();
+    // while both decide, nothing is uploaded, whoever looks at the folder
+    uploads(&mut a.s, json!({"retry": true}));
+    let u = uploads(&mut b.s, json!({"wait": true, "timeoutS": 1}));
+    assert_eq!(fake.puts(), 0, "{u}");
+    // A goes no further (another library was opened in its window)
+    ia.abandon(&mut a.s);
+    let left = b.store.pending_dir().unwrap().scan().unwrap();
+    assert_eq!(left.items.len(), 2, "B still needs them: {left:?}");
+    // B adds its photos: their originals are uploaded
+    let out = ib.finish(&mut b.s).unwrap();
+    let ids = ids(&out);
+    assert_eq!(ids.len(), 2, "{out}");
+    let u = uploads(&mut b.s, json!({"wait": true}));
+    assert_eq!(u["pending"], 0, "{u}");
+    for id in ids {
+        let p = path_of(&b.s, id);
+        assert!(fake.has(&super::Location::parse(&p).unwrap().key), "{p}");
+    }
+    drop((a, b));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An import that goes no further uploads nothing, even when the queue looks at the folder meanwhile (Try Again,
+/// another process): its originals were only staging, and are taken back.
+#[test]
+fn an_import_that_goes_no_further_uploads_nothing() {
+    let dir = crate::tests_xmp::temp_dir("bucket-import-cancelled");
+    let (fake, ok) = (FakeBucket::new(), Arc::new(AtomicBool::new(true)));
+    let (mut a, mut other) = (session_on(&dir, "A", &fake, &ok), session_on(&dir, "O", &fake, &ok));
+    let src = photos(&dir, 3);
+    let mut ia = super::UploadImport::new(&mut a.s, &import_params(&[&src])).unwrap();
+    ia.prepare();
+    uploads(&mut a.s, json!({"retry": true}));
+    uploads(&mut other.s, json!({"retry": true, "wait": true, "timeoutS": 1}));
+    assert_eq!(fake.puts(), 0);
+    ia.abandon(&mut a.s);
+    uploads(&mut other.s, json!({"retry": true, "wait": true, "timeoutS": 1}));
+    assert_eq!(fake.puts(), 0, "nothing of a cancelled import reaches the bucket");
+    let left = a.store.pending_dir().unwrap().scan().unwrap();
+    assert!(left.items.is_empty() && left.missing.is_empty(), "taken back: {left:?}");
+    drop((a, other));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An original another session uploads while an import still claims it is in the bucket for that import: no record
+/// of a file that is gone comes back, and the import's manifest is written.
+#[test]
+fn an_original_uploaded_elsewhere_meanwhile_completes_the_import() {
+    let dir = crate::tests_xmp::temp_dir("bucket-import-elsewhere");
+    let (fake, ok) = (FakeBucket::new(), Arc::new(AtomicBool::new(true)));
+    let (mut a, mut b) = (session_on(&dir, "A", &fake, &ok), session_on(&dir, "B", &fake, &ok));
+    let src = photos(&dir, 1);
+    // B imports and uploads; A staged the same bytes meanwhile and adds its photo after
+    let mut ia = super::UploadImport::new(&mut a.s, &import_params(&[&src])).unwrap();
+    ia.prepare();
+    import(&mut b.s, &[&src], json!({"wait": true}));
+    assert_eq!(fake.puts(), 2, "B's original and its manifest");
+    let out = ia.finish(&mut a.s).unwrap();
+    assert_eq!(ids(&out).len(), 1, "{out}");
+    let u = uploads(&mut a.s, json!({"wait": true}));
+    assert!(u["missing"].as_array().unwrap().is_empty(), "no record of nothing: {u}");
+    assert_eq!(u["pending"], 0, "{u}");
+    let manifests = fake.calls().iter().filter(|c| format!("{c:?}").contains("manifests/")).count();
+    assert!(manifests >= 2, "A's manifest too: {:?}", fake.calls());
+    drop((a, b));
     let _ = std::fs::remove_dir_all(&dir);
 }

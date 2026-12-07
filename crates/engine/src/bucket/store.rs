@@ -15,7 +15,7 @@ use serde_json::Value;
 
 use super::cache::{Cache, DEFAULT_LIMIT_MB, Destination, Pin};
 use super::object_store::{Connector, ObjectStore, default_connector};
-use super::pending::{Item, ItemLock, PendingDir, Record, Staged};
+use super::pending::{Claim, Item, ItemLock, Kept, PendingDir, Record, Staged};
 use super::{BUCKET_CANCELLED, BUCKET_OFFLINE, BUCKET_REMOTE, BucketRef, Location};
 use crate::activity::{Activity, Cancel, Unit};
 use crate::media::{ProbeInfo, RangeFile};
@@ -132,6 +132,9 @@ pub struct CacheReport {
     /// Why that folder isn't in use, when it isn't (then nothing can be imported with upload).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_error: Option<String>,
+    /// Why that folder can't be read now (the counts above are from the last time it could): what waits is unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_unreadable: Option<String>,
 }
 
 /// The folder of originals waiting for upload, as the store knows it.
@@ -143,6 +146,8 @@ struct PendingState {
     items: HashMap<String, Item>,
     missing: Vec<Item>,
     orphans: usize,
+    /// Why the folder couldn't be read the last time (what was read before is kept meanwhile).
+    unreadable: Option<String>,
 }
 
 /// The uploader's queue (not part of this module): registered with [`BucketStore::register_upload_queue`], it tells
@@ -879,6 +884,7 @@ impl BucketStore {
             pending_missing: p.missing.len(),
             pending_orphans: p.orphans,
             pending_error: p.error.clone(),
+            pending_unreadable: p.unreadable.clone(),
         }
     }
 
@@ -905,13 +911,29 @@ impl BucketStore {
     }
 
     /// Read again what waits in the folder (another process may have added or finished some).
+    /// A folder that can't be read (a drive gone, no permission) keeps what was read before, and says so
+    /// ([`Self::pending_unreadable`]): never "nothing waits".
     pub fn rescan_pending(&self) {
         let Some(dir) = self.pending_dir() else { return };
-        let scan = dir.scan();
-        let mut p = self.pending.write().unwrap_or_else(PoisonError::into_inner);
-        p.items = scan.items.into_iter().map(|i| (i.record.path(), i)).collect();
-        p.missing = scan.missing;
-        p.orphans = scan.orphans;
+        dir.settle_crashed_claims();
+        match dir.scan() {
+            Ok(scan) => {
+                let mut p = self.pending.write().unwrap_or_else(PoisonError::into_inner);
+                p.items = scan.items.into_iter().map(|i| (i.record.path(), i)).collect();
+                p.missing = scan.missing;
+                p.orphans = scan.orphans;
+                p.unreadable = None;
+            }
+            Err(e) => {
+                log::warn!("bucket pending: the folder of originals waiting to upload can't be read: {e}");
+                self.pending.write().unwrap_or_else(PoisonError::into_inner).unreadable = Some(e);
+            }
+        }
+    }
+
+    /// Why the folder of originals waiting for their upload can't be read now, when it can't.
+    pub fn pending_unreadable(&self) -> Option<String> {
+        self.pending.read().unwrap_or_else(PoisonError::into_inner).unreadable.clone()
     }
 
     /// The folder of originals waiting for their upload, when one is in use.
@@ -951,8 +973,8 @@ impl BucketStore {
         r: &BucketRef,
         destination: &Destination,
         library: &str,
+        claim: &Claim,
         cancel: &AtomicBool,
-        progress: Option<&AtomicU64>,
     ) -> Result<Staged, String> {
         let dir = self.pending_dir().ok_or_else(|| self.pending_error().unwrap_or_else(|| "no folder for originals waiting for upload".into()))?;
         let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -965,18 +987,38 @@ impl BucketStore {
             library: library.to_string(),
             ..Record::default()
         };
-        let staged = dir.stage(src, record, |sha| lightcraft_bucket_upload::object_key(&r.prefix, sha, &name), cancel, progress)?;
+        let staged = dir.stage(src, record, |sha| lightcraft_bucket_upload::object_key(&r.prefix, sha, &name), claim, cancel, None)?;
         self.pending.write().unwrap_or_else(PoisonError::into_inner).items.insert(staged.item.record.path(), staged.item.clone());
         Ok(staged)
     }
 
-    /// Take back an original staged by [`Self::stage_pending`] that won't be uploaded (its import didn't add it).
-    pub fn discard_pending(&self, item: &Item) {
+    /// The claims of an import that stages originals ([`PendingDir::claim`]).
+    pub fn claim_pending(&self) -> Result<Claim, String> {
+        self.pending_dir().ok_or_else(|| self.pending_error().unwrap_or_else(|| "no folder for originals waiting for upload".into()))?.claim()
+    }
+
+    /// An import doesn't keep `item` (see [`PendingDir::take_back`]).
+    pub fn take_back_pending(&self, item: &Item, claim: &Claim) {
         if let Some(dir) = self.pending_dir()
-            && dir.discard(item)
+            && dir.take_back(item, claim)
         {
             self.pending.write().unwrap_or_else(PoisonError::into_inner).items.remove(&item.record.path());
         }
+    }
+
+    /// An import keeps `item` (see [`PendingDir::keep`]).
+    pub fn keep_pending(&self, item: &Item, claim: &Claim, batch: &str, captured: Option<String>) -> Option<Kept> {
+        let kept = self.pending_dir()?.keep(item, claim, batch, captured);
+        let mut p = self.pending.write().unwrap_or_else(PoisonError::into_inner);
+        match &kept {
+            Kept::Waiting(i) => {
+                p.items.insert(i.record.path(), (**i).clone());
+            }
+            Kept::InBucket => {
+                p.items.remove(&item.record.path());
+            }
+        }
+        Some(kept)
     }
 
     /// Hold the original `item` for its upload: `None` while another process (or worker) has it.

@@ -30,6 +30,9 @@ use crate::activity::{Activity, Cancel, TaskGuard, Unit};
 /// Files uploaded at once.
 pub const PARALLEL: usize = 4;
 
+/// After a manifest couldn't be written, the next try waits this long.
+const MANIFEST_BACKOFF: Duration = Duration::from_secs(30);
+
 /// Where one upload is.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
@@ -50,7 +53,15 @@ pub enum JobState {
 
 struct Job {
     item: Item,
+    /// Its catalog path (`item.record.path()`, kept: looked up for every photo the grid draws).
+    path: String,
     state: JobState,
+}
+
+impl Job {
+    fn new(item: Item) -> Job {
+        Job { path: item.record.path(), item, state: JobState::Queued }
+    }
 }
 
 /// What an import's files came to, once every one of them was in the bucket.
@@ -75,8 +86,13 @@ struct Row {
 
 #[derive(Default)]
 struct State {
-    /// By catalog path.
+    /// By the original's id in the folder of pending uploads (two originals may have one catalog path: the same key
+    /// in two buckets that two libraries both call by one reference id).
     jobs: BTreeMap<String, Job>,
+    /// No manifest is tried before this (one failed: the bucket may be offline).
+    manifests_after: Option<Instant>,
+    /// A thread is writing manifests.
+    manifesting: bool,
     reports: Vec<BatchReport>,
     workers: usize,
     /// Manifests being written (a wait isn't over until they are).
@@ -143,6 +159,8 @@ enum NotDone {
     Elsewhere,
     /// Another process finished it.
     Gone,
+    /// An import is still deciding whether it keeps it: queued again once it has.
+    Staging,
     Failed(String),
     Cancelled,
 }
@@ -179,53 +197,60 @@ impl Uploads {
 
     /// Read the folder of pending uploads again, queue every original waiting there that the queue didn't have, and
     /// start: after a library opened or its references changed (`again`: failed, cancelled and waiting uploads are
-    /// tried again too), or to see what other processes added or finished.
+    /// tried again too), or to see what other processes added or finished. No request is made here (manifests due are
+    /// written on a thread of their own), so any thread may call it.
     pub fn reload(&self, again: bool) {
         self.inner.store.rescan_pending();
         let (items, _) = self.inner.store.pending_items();
+        let dir = self.inner.store.pending_dir();
+        // (an original an import is still deciding about isn't uploaded yet: queued when the import keeps it)
+        let items: Vec<Item> = items.into_iter().filter(|i| dir.as_ref().is_none_or(|d| d.uploadable(i))).collect();
+        // (when the folder can't be read, what was read before stays queued)
+        let unreadable = self.inner.store.pending_unreadable().is_some();
         {
             let mut st = lock(&self.inner.state);
-            let paths: Vec<String> = items.iter().map(|i| i.record.path()).collect();
-            st.jobs.retain(|p, j| paths.contains(p) || matches!(j.state, JobState::Uploading { .. }));
+            let ids: std::collections::HashSet<&str> = items.iter().map(|i| i.id.as_str()).collect();
+            st.jobs.retain(|id, j| unreadable || ids.contains(id.as_str()) || matches!(j.state, JobState::Uploading { .. }));
             for item in items {
-                let path = item.record.path();
-                match st.jobs.get_mut(&path) {
+                match st.jobs.get_mut(&item.id) {
                     Some(j) if matches!(j.state, JobState::Uploading { .. }) => {}
                     Some(j) => {
                         if again || j.state == JobState::Elsewhere {
                             j.state = JobState::Queued;
                         }
+                        j.path = item.record.path();
                         j.item = item;
                     }
                     None => {
                         if let Some(row) = st.row.as_mut() {
                             row.total = row.total.saturating_add(item.record.size);
                         }
-                        st.jobs.insert(path, Job { item, state: JobState::Queued });
+                        st.jobs.insert(item.id.clone(), Job::new(item));
                     }
                 }
             }
         }
         self.start();
-        self.write_manifests();
+        self.manifests_later();
     }
 
-    /// Queue the uploads of originals just staged (they are in the folder already: this only starts them sooner).
+    /// Queue the uploads of originals an import just kept (they are in the folder already: this only starts them
+    /// sooner), and write the manifests of imports now complete (on a thread).
     pub fn enqueue(&self, items: Vec<Item>) {
         {
             let mut st = lock(&self.inner.state);
             for item in items {
-                let path = item.record.path();
-                if st.jobs.get(&path).is_some_and(|j| matches!(j.state, JobState::Uploading { .. })) {
+                if st.jobs.get(&item.id).is_some_and(|j| matches!(j.state, JobState::Uploading { .. })) {
                     continue;
                 }
                 if let Some(row) = st.row.as_mut() {
                     row.total = row.total.saturating_add(item.record.size);
                 }
-                st.jobs.insert(path, Job { item, state: JobState::Queued });
+                st.jobs.insert(item.id.clone(), Job::new(item));
             }
         }
         self.start();
+        self.manifests_later();
     }
 
     /// Queue again the uploads that failed, were cancelled, waited or were another process's (all, or those of
@@ -234,8 +259,8 @@ impl Uploads {
         let n = {
             let mut st = lock(&self.inner.state);
             let mut n = 0;
-            for (p, j) in st.jobs.iter_mut() {
-                if paths.is_some_and(|ps| !ps.contains(p)) {
+            for j in st.jobs.values_mut() {
+                if paths.is_some_and(|ps| !ps.contains(&j.path)) {
                     continue;
                 }
                 if matches!(j.state, JobState::Failed { .. } | JobState::Cancelled | JobState::Waiting { .. } | JobState::Elsewhere) {
@@ -251,7 +276,9 @@ impl Uploads {
 
     /// Every upload not yet done, by catalog path, with its state.
     pub fn list(&self) -> Vec<(String, Item, JobState)> {
-        lock(&self.inner.state).jobs.iter().map(|(p, j)| (p.clone(), j.item.clone(), j.state.clone())).collect()
+        let mut v: Vec<_> = lock(&self.inner.state).jobs.values().map(|j| (j.path.clone(), j.item.clone(), j.state.clone())).collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
     }
 
     /// What the imports whose files were all uploaded came to (this session), oldest first.
@@ -261,7 +288,7 @@ impl Uploads {
 
     /// The state of `path`'s upload, `None` when there is none (done, or never queued).
     pub fn state_of(&self, path: &str) -> Option<JobState> {
-        lock(&self.inner.state).jobs.get(path).map(|j| j.state.clone())
+        lock(&self.inner.state).jobs.values().find(|j| j.path == path).map(|j| j.state.clone())
     }
 
     /// Wait until no upload is queued or running here (of `paths` only, when given), at most `limit`; uploads another
@@ -272,8 +299,8 @@ impl Uploads {
         let mut last_look = Instant::now();
         let mut st = lock(&self.inner.state);
         loop {
-            let busy = st.jobs.iter().any(|(p, j)| {
-                paths.is_none_or(|ps| ps.contains(p)) && matches!(j.state, JobState::Queued | JobState::Uploading { .. } | JobState::Elsewhere)
+            let busy = st.jobs.values().any(|j| {
+                paths.is_none_or(|ps| ps.contains(&j.path)) && matches!(j.state, JobState::Queued | JobState::Uploading { .. } | JobState::Elsewhere)
             });
             if !busy && st.writing == 0 {
                 return true;
@@ -333,9 +360,9 @@ impl Uploads {
                         j.state = JobState::Cancelled;
                     }
                 }
-                let found = st.jobs.iter_mut().find(|(_, j)| j.state == JobState::Queued).map(|(p, j)| {
+                let found = st.jobs.iter_mut().find(|(_, j)| j.state == JobState::Queued).map(|(id, j)| {
                     j.state = JobState::Uploading { done: 0, total: j.item.record.size };
-                    (p.clone(), j.item.clone())
+                    (id.clone(), j.item.clone())
                 });
                 match (found, cancel) {
                     (Some((path, item)), Some(cancel)) => {
@@ -390,13 +417,13 @@ impl Uploads {
                 // (a wait isn't over until the manifests this may complete are written: see `work`)
                 st.writing += 1;
             }
-            Err(NotDone::Gone) => {
+            Err(NotDone::Gone | NotDone::Staging) => {
                 st.jobs.remove(path);
             }
             Err(NotDone::Waiting(reason)) => set(JobState::Waiting { reason }),
             Err(NotDone::Elsewhere) => set(JobState::Elsewhere),
             Err(NotDone::Failed(error)) => {
-                log::warn!("bucket upload of {}: {error}", self.inner.store.display(path));
+                log::warn!("bucket upload of {}: {error}", self.inner.store.display(&item.record.path()));
                 set(JobState::Failed { error });
             }
             Err(NotDone::Cancelled) => set(JobState::Cancelled),
@@ -409,7 +436,14 @@ impl Uploads {
     /// while it is written). A manifest that fails to be written is tried again later.
     fn write_manifests(&self) {
         let Some(dir) = self.inner.store.pending_dir() else { return };
+        if lock(&self.inner.state).manifests_after.is_some_and(|t| Instant::now() < t) {
+            return;
+        }
         for (batch, record, done) in dir.complete_batches() {
+            // (not to a bucket in its offline backoff: tried again after it)
+            if self.inner.store.in_backoff(&record.reference) {
+                continue;
+            }
             let Some(held) = dir.lock_batch(&batch) else { continue };
             lock(&self.inner.state).writing += 1;
             let report = self.write_manifest(&batch, &record, &done);
@@ -422,9 +456,37 @@ impl Uploads {
             }
             if failed {
                 drop(held);
+                lock(&self.inner.state).manifests_after = Some(Instant::now() + MANIFEST_BACKOFF);
+                break;
             } else {
                 dir.close_batch(&batch, Some(held));
             }
+        }
+    }
+
+    /// [`Self::write_manifests`] on a thread of its own (one at a time); a wait counts it as work in progress.
+    fn manifests_later(&self) {
+        {
+            let mut st = lock(&self.inner.state);
+            if st.manifesting || st.manifests_after.is_some_and(|t| Instant::now() < t) {
+                return;
+            }
+            st.manifesting = true;
+            st.writing += 1;
+        }
+        let me = self.clone();
+        let spawned = std::thread::Builder::new().name("lc-bucket-manifests".into()).spawn(move || {
+            me.write_manifests();
+            let mut st = lock(&me.inner.state);
+            st.manifesting = false;
+            st.writing = st.writing.saturating_sub(1);
+            me.inner.changed.notify_all();
+        });
+        if let Err(e) = spawned {
+            log::warn!("bucket uploads: no thread for manifests: {e}");
+            let mut st = lock(&self.inner.state);
+            st.manifesting = false;
+            st.writing = st.writing.saturating_sub(1);
         }
     }
 
@@ -486,12 +548,16 @@ impl Uploads {
         Ok(Uploader::new(w, Some(rd), opts)?.with_counters(self.inner.store.counters().clone()))
     }
 
-    fn upload_one(&self, path: &str, item: &Item, cancel: &AtomicBool) -> Result<Done, NotDone> {
+    fn upload_one(&self, job: &str, item: &Item, cancel: &AtomicBool) -> Result<Done, NotDone> {
+        let path = &item.record.path();
         let store = &self.inner.store;
         let dir = store.pending_dir().ok_or_else(|| NotDone::Waiting("no folder of pending uploads on this computer".into()))?;
         let held = dir.lock(&item.id).map_err(NotDone::Failed)?.ok_or(NotDone::Elsewhere)?;
         // (read again under the lock: another process may have finished it)
         let item = dir.item(&item.id).ok_or(NotDone::Gone)?;
+        if !dir.uploadable(&item) {
+            return Err(NotDone::Staging);
+        }
         if !item.file.is_file() {
             return Err(NotDone::Failed("its record is here but the original's file is gone".into()));
         }
@@ -519,7 +585,7 @@ impl Uploads {
         };
         let progress = |done: u64, total: u64| {
             let mut st = lock(&self.inner.state);
-            if let Some(j) = st.jobs.get_mut(path) {
+            if let Some(j) = st.jobs.get_mut(job) {
                 j.state = JobState::Uploading { done, total };
             }
             st.show_progress();
@@ -582,7 +648,7 @@ fn not_done(e: UploadError) -> NotDone {
 
 impl UploadQueue for Uploads {
     fn progress(&self, path: &str) -> Option<(u64, u64)> {
-        match lock(&self.inner.state).jobs.get(path).map(|j| &j.state) {
+        match lock(&self.inner.state).jobs.values().find(|j| j.path == path).map(|j| &j.state) {
             Some(JobState::Uploading { done, total }) => Some((*done, *total)),
             _ => None,
         }

@@ -226,9 +226,10 @@ fn the_cache_keeps_to_its_limit_and_keeps_pinned_files() {
     // an original waiting for its upload is in a folder of its own, outside the cache: no limit or eviction reaches it
     let src = r.lib.join("new.jpg");
     std::fs::write(&src, mb(9)).unwrap();
+    let claim = r.store.claim_pending().unwrap();
     let staged = r
         .store
-        .stage_pending(&src, &reference(), &super::fake::FakeBucket::default_identity(), "", &std::sync::atomic::AtomicBool::new(false), None)
+        .stage_pending(&src, &reference(), &super::fake::FakeBucket::default_identity(), "", &claim, &std::sync::atomic::AtomicBool::new(false))
         .unwrap();
     let pending = staged.item.record.path();
     fetch("a");
