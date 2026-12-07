@@ -981,11 +981,16 @@ impl BucketStore {
     /// imported with upload), and read what waits there. Originals an older version pinned in the cache are moved
     /// into it first (copied, recorded, and only then taken out of the cache).
     pub fn configure_pending(&self, dir: Option<PathBuf>) {
+        self.configure_pending_in(dir, None);
+    }
+
+    /// [`Self::configure_pending`], keeping the folders made in `made` (see [`PendingDir::remembered_in`]).
+    pub fn configure_pending_in(&self, dir: Option<PathBuf>, made: Option<PathBuf>) {
         {
             let mut p = self.pending.write().unwrap_or_else(PoisonError::into_inner);
             if p.dir.as_ref().map(|d| d.dir()) != dir.as_deref() {
                 *p = PendingState::default();
-                match dir.as_deref().map(PendingDir::open) {
+                match dir.as_deref().map(|d| PendingDir::open(d).map(|o| o.remembered_in(made.clone()))) {
                     Some(Ok(d)) => p.dir = Some(d),
                     Some(Err(e)) => {
                         log::warn!("bucket pending: {e}");

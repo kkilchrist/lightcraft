@@ -150,7 +150,8 @@ fn disconnect(s: &mut Session, p: &Value) -> Result<Value> {
     s.bucket_refs.retain(|o| o.id != r.id);
     save_or_restore(s, |s| s.bucket_refs = before)?;
     if let Some(file) = s.bucket_approvals_file()
-        && let Err(e) = crate::bucket::approvals::forget(&file, &crate::bucket::approvals::library_key(s), &r.id)
+        && let Some(library) = crate::bucket::approvals::library_key(s)
+        && let Err(e) = crate::bucket::approvals::forget(&file, &library, &r.id)
     {
         log::warn!("bucket.disconnect: {e}");
     }

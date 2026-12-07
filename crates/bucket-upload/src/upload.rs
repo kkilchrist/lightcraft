@@ -428,7 +428,8 @@ impl<'a> Uploader<'a> {
         let key = manifest_key(&self.opts.prefix, created, &id);
         let text = serde_json::to_vec_pretty(&manifest_json(&id, created, files)).map_err(|e| UploadError::Read(e.to_string()))?;
         let dir = self.opts.work_dir.clone().unwrap_or_else(std::env::temp_dir);
-        let file = dir.join(format!("lightcraft-manifest-{}-{id}.json", std::process::id()));
+        // (`.partial`: a leftover of a crash is a temporary file to whoever cleans `dir`)
+        let file = dir.join(format!("lightcraft-manifest-{}-{id}.json.partial", std::process::id()));
         std::fs::write(&file, &text).map_err(|e| UploadError::Read(format!("{}: {e}", file.display())))?;
         let r = self.put_manifest(&key, &file, text.len() as u64, cancel);
         // (our own temporary file, never anything in the bucket)

@@ -185,19 +185,23 @@ impl crate::Session {
 
     /// The ids of the library's references this computer hasn't approved as they are now.
     pub fn unapproved_bucket_refs(&self) -> Vec<String> {
+        // (a library not on disk has no approvals in the file: each is given in its session)
         let library = super::approvals::library_key(self);
         let file = self.bucket_approvals_file();
         self.bucket_refs
             .iter()
-            .filter(|r| !file.as_deref().is_some_and(|f| super::approvals::is_approved(f, &library, r)))
+            .filter(|r| !file.as_deref().zip(library.as_deref()).is_some_and(|(f, l)| super::approvals::is_approved(f, l, r)))
             .map(|r| r.id.clone())
             .collect()
     }
 
     /// Record `r` (one of the library's references) as approved on this computer and use it.
     pub fn approve_bucket_ref(&mut self, r: &super::BucketRef) -> Result<(), String> {
-        let file = self.bucket_approvals_file().ok_or("no settings folder on this computer to keep the approval in")?;
-        super::approvals::approve(&file, &super::approvals::library_key(self), r)?;
+        // (a library not on disk: approved for this session only)
+        if let Some(library) = super::approvals::library_key(self) {
+            let file = self.bucket_approvals_file().ok_or("no settings folder on this computer to keep the approval in")?;
+            super::approvals::approve(&file, &library, r)?;
+        }
         self.bucket_unapproved.retain(|id| *id != r.id);
         Ok(())
     }
@@ -219,7 +223,10 @@ impl crate::Session {
         store.configure_cache(dir, super::machine::cache_limit_mb(machine.as_deref(), host).0);
         store.set_thumbnail_download_limit(super::machine::thumbnail_download_mb(machine.as_deref()).0.saturating_mul(1 << 20));
         store.set_thumbnail_budget(super::machine::thumbnail_budget_mb(machine.as_deref()).0.saturating_mul(1 << 20));
-        store.configure_pending(super::pending::pending_root(machine.as_deref(), host));
+        store.configure_pending_in(
+            super::pending::pending_root(machine.as_deref(), host),
+            machine.as_deref().map(|m| m.join(super::pending::MADE_LIST)),
+        );
         // originals pinned for their upload resume (or wait, saying why) with this library's references
         if let Some(u) = &self.bucket_uploads {
             u.reload(true);

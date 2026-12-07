@@ -45,13 +45,11 @@ struct ApprovalsFile {
 
 const FORMAT: &str = "lightcraft-bucket-approvals";
 
-/// How a library is named in an approval: its folder, made absolute and resolved (empty for a library not on disk).
-pub fn library_key(s: &crate::Session) -> String {
-    s.library
-        .as_ref()
-        .filter(|l| l.on_disk)
-        .map(|l| std::fs::canonicalize(&l.dir).unwrap_or_else(|_| l.dir.clone()).to_string_lossy().into_owned())
-        .unwrap_or_default()
+/// How a library is named in an approval: its folder, made absolute and resolved. `None` for a library not on disk
+/// (or none): it has no name another session could share, so its approvals are kept in the session only, never in the
+/// file (an approval given to one such library must never let in another's references).
+pub fn library_key(s: &crate::Session) -> Option<String> {
+    s.library.as_ref().filter(|l| l.on_disk).map(|l| std::fs::canonicalize(&l.dir).unwrap_or_else(|_| l.dir.clone()).to_string_lossy().into_owned())
 }
 
 fn endpoint_of(r: &BucketRef) -> String {

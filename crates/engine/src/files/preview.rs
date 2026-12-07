@@ -133,7 +133,13 @@ pub fn preview_loader_over(opener: RangeOpener) -> PreviewLoader {
         if file.len() > crate::read_file::MAX_MEDIA_BYTES {
             return None;
         }
-        let len = usize::try_from(file.len()).unwrap_or(usize::MAX);
+        // a file in a bucket is read whole (the last resort below) only when small, and never in the background (its
+        // reads there stop well short of the whole object): a size from a listing or a header never sizes a large
+        // allocation (a larger original is downloaded into the cache and read there instead)
+        let bucket = crate::bucket::is_bucket_path(path);
+        let whole_max = if bucket { BUCKET_WHOLE_READ_MAX } else { crate::read_file::MAX_MEDIA_BYTES };
+        let whole_ok = file.len() <= whole_max && !(bucket && crate::memory::is_background());
+        let len = usize::try_from(if bucket { file.len().min(whole_max) } else { file.len() }).unwrap_or(usize::MAX);
         let gate = crate::memory::work_gate();
         let _permit = if crate::memory::is_background() { gate.acquire(len.saturating_mul(2)) } else { gate.acquire_urgent(len.saturating_mul(2)) };
         if let Some(image) = preview_window_of(&mut *file, path, max_edge)
@@ -143,9 +149,16 @@ pub fn preview_loader_over(opener: RangeOpener) -> PreviewLoader {
         {
             return Some(image);
         }
-        embedded_preview_srgb(&read_whole(&mut *file, crate::read_file::MAX_MEDIA_BYTES).ok()?, max_edge)
+        if !whole_ok {
+            return None;
+        }
+        embedded_preview_srgb(&read_whole(&mut *file, whole_max).ok()?, max_edge)
     })
 }
+
+/// The largest file in a bucket a preview reads whole by ranges (the last resort, after its header): as much as a grid
+/// thumbnail may download whole by default.
+pub const BUCKET_WHOLE_READ_MAX: u64 = 64 << 20;
 
 /// What [`preview_window_of`] read from a file, so a caller can see what a preview cost.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

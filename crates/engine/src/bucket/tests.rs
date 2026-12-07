@@ -608,6 +608,38 @@ fn a_reference_from_a_library_waits_for_this_computers_approval() {
     assert!(u.bucket_unapproved.is_empty(), "{:?}", u.bucket_unapproved);
 }
 
+/// A library not on disk has no folder to name it by: an approval given to one is its session's, never written for
+/// another such library (one opened later, in this process or another) to match.
+#[test]
+fn an_approval_of_a_library_not_on_disk_is_never_anothers() {
+    let r = rig("memory-approval");
+    let creds = r.lib.join("credentials");
+    std::fs::write(&creds, "[test]\nprovider = s3\nregion = us-east-1\nbucket = photos-1\nkey_id = k\nsecret = s\n").unwrap();
+    r.store.set_credentials_file(creds);
+    let machine = r.lib.join("memory-machine");
+    let open = |store: &Arc<BucketStore>| {
+        let mut s = Session::new();
+        s.bucket_machine_dir = Some(machine.clone());
+        s.install_bucket(store.clone());
+        let stores = crate::library::LibraryStores {
+            dir: "memory".into(),
+            catalog: Box::new(lightcraft_catalog::MemStore::new()),
+            files: Box::new(lightcraft_catalog::MemStore::new()),
+            on_disk: false,
+        };
+        s.open_library_in(stores, false).unwrap();
+        s.bucket_refs = vec![reference()];
+        s.bucket_unapproved = s.unapproved_bucket_refs();
+        s
+    };
+    let mut a = open(&r.store);
+    assert_eq!(a.bucket_unapproved, ["main"], "not approved to begin with");
+    a.execute("bucket.approve", &json!({"ref": "main"})).unwrap();
+    assert!(a.bucket_unapproved.is_empty(), "approved in its session");
+    let b = open(&r.store);
+    assert_eq!(b.bucket_unapproved, ["main"], "another library not on disk isn't approved by it");
+}
+
 /// `bucket.connect` right after a window checked the reference off its UI thread doesn't list the bucket again (on
 /// the window's thread); once the check is used, or two minutes on, it lists.
 #[test]

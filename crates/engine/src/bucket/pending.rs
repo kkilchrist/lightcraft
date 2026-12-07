@@ -129,7 +129,14 @@ pub enum Kept {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingDir {
     dir: PathBuf,
+    /// The list (on the system disk, in this computer's folder) of the folders of waiting originals LightCraft made:
+    /// one of them gone is on a drive that isn't connected (or was removed by hand), never made afresh
+    /// ([`Self::remembered_in`]).
+    made: Option<PathBuf>,
 }
+
+/// The name of the list of folders of waiting originals made on this computer, in its folder ([`PendingDir::remembered_in`]).
+pub const MADE_LIST: &str = "bucket-pending-made.txt";
 
 fn is_hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -291,7 +298,7 @@ impl PendingDir {
         if let Some(why) = super::machine::missing_volume(dir) {
             return Err(why);
         }
-        let p = PendingDir { dir: dir.to_path_buf() };
+        let p = PendingDir { dir: dir.to_path_buf(), made: None };
         match std::fs::symlink_metadata(dir) {
             // (made when the first original is put there: opening a library makes no folder)
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(p),
@@ -303,6 +310,51 @@ impl PendingDir {
         p.ensure()?;
         p.remove_stale_incoming();
         Ok(p)
+    }
+
+    /// Keep the folders made in the list `list` (a file on the system disk, [`MADE_LIST`] in this computer's folder),
+    /// and refuse to make one again that it names: a folder of waiting originals that was there and is gone is on a
+    /// drive that isn't connected, whatever its mount point (a fresh folder there would hide the real one's only
+    /// copies once the drive is back), or was removed by hand (take it out of the list to start afresh). A folder in
+    /// use already is added.
+    pub fn remembered_in(mut self, list: Option<PathBuf>) -> PendingDir {
+        self.made = list;
+        if std::fs::symlink_metadata(self.dir.join(MARKER)).is_ok_and(|m| m.is_file()) {
+            self.remember();
+        }
+        self
+    }
+
+    /// Whether the list names this folder as one LightCraft made.
+    fn was_made(&self) -> bool {
+        let Some(list) = &self.made else { return false };
+        let me = self.dir.to_string_lossy();
+        std::fs::read_to_string(list).is_ok_and(|t| t.lines().any(|l| l == me))
+    }
+
+    /// Add this folder to the list (once).
+    fn remember(&self) {
+        let Some(list) = &self.made else { return };
+        if self.was_made() {
+            return;
+        }
+        let line = format!("{}\n", self.dir.to_string_lossy());
+        let wrote =
+            std::fs::OpenOptions::new().create(true).append(true).open(list).and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+        if let Err(e) = wrote {
+            log::warn!("{}: {e}", list.display());
+        }
+    }
+
+    /// Why this folder, once made here, must not be made again now (it is gone).
+    fn gone(&self) -> Option<String> {
+        (std::fs::symlink_metadata(&self.dir).is_err() && self.was_made()).then(|| {
+            format!(
+                "{}: the folder of originals waiting to upload was here and is gone: is its drive connected? (if it was removed on purpose, take it out of {})",
+                self.dir.display(),
+                self.made.as_deref().map(|l| l.display().to_string()).unwrap_or_default()
+            )
+        })
     }
 
     /// Make the folder (and its marker and sub-folders) when it isn't there yet; refuse one that isn't ours.
@@ -319,7 +371,7 @@ impl PendingDir {
             return Ok(());
         }
         let shown = dir.display();
-        if let Some(why) = super::machine::missing_volume(dir) {
+        if let Some(why) = super::machine::missing_volume(dir).or_else(|| self.gone()) {
             return Err(why);
         }
         if std::fs::symlink_metadata(dir).is_err() {
@@ -336,11 +388,19 @@ impl PendingDir {
         for sub in [INCOMING, BATCHES, CLAIMS] {
             std::fs::create_dir_all(dir.join(sub)).map_err(|e| format!("{}: {e}", dir.join(sub).display()))?;
         }
+        self.remember();
         Ok(())
     }
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Where an upload writes its temporary files (a manifest before it is sent): `incoming/`, whose leftovers of a
+    /// crash are removed as the copies' are, never the folder's root.
+    pub fn work_dir(&self) -> Result<PathBuf, String> {
+        self.ensure()?;
+        Ok(self.dir.join(INCOMING))
     }
 
     fn record_path(&self, id: &str) -> PathBuf {
@@ -378,7 +438,10 @@ impl PendingDir {
         let mut scan = Scan::default();
         let rd = match std::fs::read_dir(&self.dir) {
             Ok(rd) => rd,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && super::machine::missing_volume(&self.dir).is_none() => return Ok(scan),
+            // (not made yet: nothing waits; one made before and gone is an error, never "nothing waits")
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && super::machine::missing_volume(&self.dir).is_none() && self.gone().is_none() => {
+                return Ok(scan);
+            }
             Err(e) => return Err(format!("{}: {e}", self.dir.display())),
         };
         let mut data: Vec<String> = Vec::new();
@@ -1066,11 +1129,46 @@ mod tests {
         let gone = d.join(INCOMING).join("1-2-0.partial");
         std::fs::write(&gone, b"half").unwrap();
         std::fs::write(d.join(INCOMING).join("1-2.owner"), b"").unwrap();
+        // an upload's temporary manifest left by a crash (named by no owner): removed once old
+        let manifest = p.work_dir().unwrap().join("lightcraft-manifest-9-abc.json.partial");
+        std::fs::write(&manifest, b"{}").unwrap();
+        std::fs::File::options().write(true).open(&manifest).unwrap().set_modified(old).unwrap();
         PendingDir::open(&d).unwrap();
         assert!(mine.exists(), "a running process's copy, however old");
         assert!(!gone.exists(), "a gone process's copy");
+        assert!(!manifest.exists(), "a crashed upload's manifest");
         let _ = std::fs::remove_file(f);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A folder of waiting originals that was made here and is gone now (its drive unmounted, wherever it mounts) is
+    /// never made afresh: staging into it and reading it are errors, until it is back.
+    #[test]
+    fn a_folder_made_here_and_gone_is_never_made_again() {
+        let base = dir("made");
+        std::fs::create_dir_all(&base).unwrap();
+        let d = base.join("drive").join("pending");
+        let list = Some(base.join(MADE_LIST));
+        let p = PendingDir::open(&d).unwrap().remembered_in(list.clone());
+        let c = p.claim().unwrap();
+        let f = src("made", b"only copy");
+        stage(&p, &f, &c);
+        drop(c);
+        // the drive goes (its mount point stays, as an empty folder on the system disk)
+        let away = base.join("unplugged");
+        std::fs::rename(base.join("drive"), &away).unwrap();
+        std::fs::create_dir_all(base.join("drive")).unwrap();
+        let q = PendingDir::open(&d).unwrap().remembered_in(list.clone());
+        assert!(q.claim().is_err_and(|e| e.contains("drive connected")), "never made afresh");
+        assert!(!d.exists());
+        assert!(q.scan().is_err(), "can't be read: never \"nothing waits\"");
+        // back: as it was
+        std::fs::remove_dir(base.join("drive")).unwrap();
+        std::fs::rename(&away, base.join("drive")).unwrap();
+        let back = PendingDir::open(&d).unwrap().remembered_in(list);
+        assert_eq!(back.scan().unwrap().items.len(), 1);
+        let _ = std::fs::remove_file(f);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A lock file removed by a holder that finished, while another process had it open, gives no second holder.

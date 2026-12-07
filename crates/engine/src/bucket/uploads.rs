@@ -542,7 +542,8 @@ impl Uploads {
 
     fn uploader<'a>(&self, r: &BucketRef, w: &'a Store, rd: &'a Store) -> Result<Uploader<'a>, UploadError> {
         let conditional_put = lightcraft_bucket::Provider::parse(&r.provider).is_some_and(|p| p.capabilities().conditional_put);
-        let work_dir = self.inner.store.pending_dir().map(|d| d.dir().to_path_buf());
+        // (a temporary manifest goes where a crash's leftovers are cleaned: never the folder's root)
+        let work_dir = self.inner.store.pending_dir().and_then(|d| d.work_dir().ok());
         let opts =
             Options { prefix: r.prefix.clone(), conditional_put, parallel: 1, work_dir, read_back_limit: lightcraft_bucket_upload::READ_BACK_LIMIT };
         Ok(Uploader::new(w, Some(rd), opts)?.with_counters(self.inner.store.counters().clone()))
