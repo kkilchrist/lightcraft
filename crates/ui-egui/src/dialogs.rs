@@ -2193,17 +2193,18 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
                 .color(t.text_dim),
             );
             if *uploads > 0 {
-                // the originals not uploaded yet stay in the folder of originals waiting to upload: nothing is lost
+                // the originals not uploaded yet stay in the folder of originals waiting to upload: nothing is lost, and
+                // each record names its bucket and profiles, so its upload doesn't need the reference (bucket::uploads)
+                let _ = id;
                 let text = if *uploads == 1 {
-                    crate::i18n::tr_format!(
-                        "1 original imported into this bucket isn't uploaded yet. LightCraft's only copy of it is on this computer: it is kept, and its upload goes on once the bucket is connected again as “{id}”.",
-                        id = id,
+                    crate::i18n::tr(
+                        "1 original imported into this bucket isn't uploaded yet. LightCraft's only copy of it is on this computer: it is kept, and still uploads to this bucket in the background (Bucket Uploads shows it).",
                     )
+                    .to_string()
                 } else {
                     crate::i18n::tr_format!(
-                        "{n} originals imported into this bucket aren't uploaded yet. LightCraft's only copy of them is on this computer: they are kept, and their uploads go on once the bucket is connected again as “{id}”.",
+                        "{n} originals imported into this bucket aren't uploaded yet. LightCraft's only copy of them is on this computer: they are kept, and still upload to this bucket in the background (Bucket Uploads shows them).",
                         n = uploads,
-                        id = id,
                     )
                 };
                 let r = ui.add(egui::Label::new(egui::RichText::new(text).color(t.caution)).wrap());

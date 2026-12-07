@@ -308,6 +308,8 @@ fn an_upload_that_cant_start_waits_with_its_reason_and_disconnect_names_the_uplo
     assert!(matches!(r.h.app.ui.dialog, Some(Dialog::DisconnectBucket { uploads: 2, .. })), "{:?}", r.h.app.ui.dialog);
     r.h.step();
     assert!(has(&r.h, "text:disconnectBucketUploads"), "the warning names them");
+    let painted = r.h.painted_text();
+    assert!(painted.iter().any(|t| t.contains("still upload to this bucket in the background")), "the warning says the uploads go on: {painted:?}");
     let ok = r.h.request("ui.dialog.confirm", json!({}), T);
     assert_eq!(ok["ok"], true, "{ok}");
     assert!(r.h.app.session.bucket_refs.is_empty());
@@ -316,12 +318,11 @@ fn an_upload_that_cant_start_waits_with_its_reason_and_disconnect_names_the_uplo
     assert_eq!(paths.len(), 2, "still waiting");
     assert!(paths.iter().all(|p| r.store.is_local(p)), "the originals are still on this computer");
 
-    // connected again under the same name (with the profile here now): the uploads go on and finish
+    // not connected again: with the profile here now, the uploads go on to the bucket each was imported into
     r.write_ok.store(true, Ordering::Relaxed);
-    run(&mut r.h, "bucket.connect", json!({"id": "main", "readProfile": "read", "writeProfile": "upload", "prefix": "lib/"}));
     run(&mut r.h, "bucket.uploads", json!({"retry": true}));
     assert!(wait_uploads(&r));
-    assert!(crate::bucket::pending_originals(&r.h.app).is_empty(), "uploaded once reconnected");
+    assert!(crate::bucket::pending_originals(&r.h.app).is_empty(), "uploaded with the reference disconnected");
     assert!(paths.iter().all(|p| r.fake.has(&lightcraft_engine::bucket::Location::parse(p).unwrap().key)));
 }
 
