@@ -1058,6 +1058,8 @@ fn uploads_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     // records whose original file is gone: never uploaded, never removed (a person decides)
     out["missing"] = json!(missing.iter().map(|i| json!({"path": i.record.path(), "location": store.display(&i.record.path()), "name": i.record.name, "file": i.file.to_string_lossy()})).collect::<Vec<_>>());
     out["folder"] = json!(store.pending_dir().map(|d| d.dir().to_string_lossy().into_owned()));
+    // the folder can't be read now: what was read before is listed, and more may wait there (never "all uploaded")
+    out["error"] = json!(store.pending_unreadable().map(|e| format!("the folder of originals waiting to upload can't be read: {e}")));
     out["imports"] = json!(uploads.reports());
     Ok(out)
 }

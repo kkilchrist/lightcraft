@@ -83,6 +83,9 @@ pub enum BucketState {
     Uploading { done: u64, total: u64 },
     /// Not in the cache, and the last request to its bucket found it unreachable.
     Unreachable,
+    /// Not in the cache, and the folder of originals waiting to upload can't be read now: it may wait there (this
+    /// computer's only copy), so it is never said to be in the bucket.
+    Unknown,
 }
 
 /// How the ranged header probe (or the whole-file probe) described a file at import.
@@ -929,6 +932,7 @@ impl BucketStore {
         match cached {
             Some(Some(Pin::PendingUpload)) => BucketState::PendingUpload,
             Some(None) => BucketState::Local,
+            None if self.pending.read().unwrap_or_else(PoisonError::into_inner).unreadable.is_some() => BucketState::Unknown,
             None => {
                 let down = Location::parse(path).and_then(|l| self.remote(&l.reference).ok()).is_some_and(|r| r.unreachable.load(Ordering::Relaxed));
                 if down { BucketState::Unreachable } else { BucketState::Remote }

@@ -427,3 +427,47 @@ fn no_bucket_request_runs_on_the_window_thread() {
     assert!(r.h.settle(T));
     assert_eq!(lightcraft_engine::bucket::window_violations() - before, 0, "requests tried on the window's thread");
 }
+
+/// While the folder of originals waiting to upload can't be read (a drive unplugged, no permission), the window never
+/// says everything is uploaded: Bucket Uploads says the folder can't be read and keeps what it knew, the Buckets
+/// section keeps a row for it, Settings says so, and a photo not downloaded is "unknown", not "in the bucket".
+#[cfg(unix)]
+#[test]
+fn a_folder_of_waiting_originals_that_cant_be_read_is_never_all_uploaded() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut r = rig("unreadable", 2, Some("upload"));
+    // one photo already in the bucket, not downloaded
+    r.fake.put("lib/x.png", png(9));
+    run(&mut r.h, "bucket.add", json!({"ref": "main", "keys": ["lib/x.png"]}));
+    run(&mut r.h, "bucket.evict", json!({}));
+    let added = photos(&r.h)[0];
+    assert_eq!(r.store.state(&path_of(&r.h, added)), BucketState::Remote);
+    // two waiting to upload, held
+    r.fake.hold_uploads.store(true, Ordering::Relaxed);
+    import_folder(&mut r);
+    let folder = r.store.pending_dir().unwrap().dir().to_path_buf();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let read = run(&mut r.h, "bucket.uploads", json!({}));
+    assert!(read["error"].as_str().is_some_and(|e| e.contains("can't be read")), "{read}");
+    assert_eq!(read["pending"], 2, "what was read before is kept: {read}");
+    assert_eq!(r.store.state(&path_of(&r.h, added)), BucketState::Unknown, "never said to be in the bucket");
+    for _ in 0..3 {
+        r.h.step();
+    }
+    assert!(has(&r.h, "source:bucket:uploads"), "Buckets keeps its uploads row");
+    run(&mut r.h, "dialog.bucketUploads", json!({}));
+    for _ in 0..3 {
+        r.h.step();
+    }
+    let said = r.h.painted_text().join("\n");
+    assert!(said.contains("can't be read"), "{said}");
+    assert!(!said.contains("Every original imported into a bucket is in it"), "{said}");
+    let cache = run(&mut r.h, "bucket.cache", json!({}));
+    assert!(cache["pendingUnreadable"].is_string(), "{cache}");
+    // back: read again, and the uploads go on
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let read = run(&mut r.h, "bucket.uploads", json!({}));
+    assert!(read["error"].is_null(), "{read}");
+    r.fake.hold_uploads.store(false, Ordering::Relaxed);
+    assert!(wait_uploads(&r));
+}

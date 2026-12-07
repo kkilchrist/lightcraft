@@ -23,14 +23,22 @@ pub(crate) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     list.sort_by_key(|o| (!o.state.retryable(), o.name.to_lowercase()));
     let stopped = list.iter().filter(|o| o.state.retryable()).count();
     let n = list.len();
-    let summary = if n == 0 {
+    let unreadable = crate::bucket::pending_unreadable(app);
+    let summary = if let Some(why) = &unreadable {
+        // (what was read before is listed; more may wait there: never "every original is in it")
+        crate::i18n::tr_format!(
+            "The folder of originals waiting to upload can't be read ({why}): {n} known not in the bucket yet; there may be more.",
+            why = why,
+            n = n
+        )
+    } else if n == 0 {
         crate::i18n::tr("Every original imported into a bucket is in it.").to_string()
     } else if stopped > 0 {
         crate::i18n::tr_format!("{n} original{} not in the bucket yet · {stopped} stopped", crate::i18n::plural_s(n), n = n, stopped = stopped)
     } else {
         crate::i18n::tr_format!("{n} original{} not in the bucket yet", crate::i18n::plural_s(n), n = n)
     };
-    let r = ui.label(egui::RichText::new(summary).color(t.text));
+    let r = ui.add(egui::Label::new(egui::RichText::new(summary).color(if unreadable.is_some() { t.caution } else { t.text })).wrap());
     crate::widgets::register_response("text:bucketUploadsSummary", r.rect, &r);
     crate::widgets::announce_live(&r);
     if n > 0 {

@@ -326,7 +326,12 @@ pub(super) fn bucket_rows(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
     // the originals not in their bucket yet: a row while there are any, so they are never out of sight
     let pending = crate::bucket::pending_originals(app);
-    if !pending.is_empty() {
+    if crate::bucket::pending_unreadable(app).is_some() {
+        // (what waits can't be read: never quiet, never "all uploaded")
+        cx.rows.push(SideRow::new(UPLOADS, "clock", crate::i18n::tr("Uploads Unknown")).key(UPLOADS).tip(crate::i18n::tr(
+            "The folder of originals waiting to upload can't be read: some originals may be only there. Opens Bucket Uploads.",
+        )));
+    } else if !pending.is_empty() {
         let n = pending.len();
         // (one that can't start yet waits; one that failed or was cancelled stopped)
         let stopped = pending.iter().filter(|o| matches!(o.state, crate::bucket::Upload::Failed(_) | crate::bucket::Upload::Cancelled)).count();

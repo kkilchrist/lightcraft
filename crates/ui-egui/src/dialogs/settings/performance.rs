@@ -229,7 +229,8 @@ fn bucket_originals(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         crate::widgets::register_response("text:settingsBucketNotice", r.rect, &r);
     }
     // the originals imported into a bucket and not uploaded yet: a folder of their own, never cleared from here
-    if waiting > 0 || cache["pendingError"].is_string() || cache["pendingMissing"].as_u64().unwrap_or(0) > 0 {
+    if waiting > 0 || cache["pendingError"].is_string() || cache["pendingUnreadable"].is_string() || cache["pendingMissing"].as_u64().unwrap_or(0) > 0
+    {
         row(ui, t, crate::i18n::tr("Waiting to upload"), |ui| {
             let text = crate::i18n::tr_format!(
                 "{n} original{} · {mb} MB",
@@ -254,6 +255,9 @@ fn bucket_originals(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         }
         if let Some(e) = cache["pendingError"].as_str() {
             notes.push(e.to_string());
+        }
+        if let Some(e) = cache["pendingUnreadable"].as_str() {
+            notes.push(crate::i18n::tr_format!("The folder of originals waiting to upload can't be read ({e}): there may be more waiting.", e = e));
         }
         let r = ui.horizontal(|ui| {
             ui.add_space(LABEL_W);

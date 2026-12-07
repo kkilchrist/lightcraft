@@ -327,7 +327,8 @@ fn bucket_lines(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, p: &ligh
         other => crate::bucket::headline(other),
     };
     ui.add_space(6.0);
-    let caution = matches!(state, Where::Unreachable | Where::UploadWaiting | Where::UploadStopped) || (matches!(state, Where::Remote) && !smart);
+    let caution = matches!(state, Where::Unreachable | Where::UploadWaiting | Where::UploadStopped | Where::Unknown)
+        || (matches!(state, Where::Remote) && !smart);
     let line = ui.add(egui::Label::new(egui::RichText::new(&text).color(if caution { t.caution } else { t.text_label })).wrap());
     crate::widgets::register_response("text:infoBucketState", line.rect, &line);
     crate::widgets::announce_live(&line);
@@ -395,6 +396,13 @@ fn bucket_lines(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, p: &ligh
             if !smart
                 && text_button(ui, "infoBucketSmart", crate::i18n::tr("Build Smart Preview"), false).clicked()
                 && let Err(e) = app.run("library.smartPreviews", json!({"ids": [p.id.0], "background": true}))
+            {
+                app.toast(ui.ctx(), e);
+            }
+        }
+        Where::Unknown => {
+            if text_button(ui, "infoBucketUploads", crate::i18n::tr("Bucket Uploads…"), false).clicked()
+                && let Err(e) = app.run("dialog.bucketUploads", json!({}))
             {
                 app.toast(ui.ctx(), e);
             }

@@ -32,6 +32,8 @@ pub(crate) enum Where {
     UploadStopped,
     /// Not downloaded, and the bucket couldn't be reached a moment ago.
     Unreachable,
+    /// Not downloaded, and the folder of originals waiting to upload can't be read: it may wait there.
+    Unknown,
 }
 
 /// What the window keeps of the downloads it started (Info ▸ Download Original): the reason the last one of a photo
@@ -78,6 +80,20 @@ pub(crate) fn reads_buckets(app: &LightcraftApp) -> bool {
     }
 }
 
+/// Why the folder of originals waiting to upload can't be read now, when it can't: then what waits is unknown, and the
+/// window never says every original is in its bucket.
+pub(crate) fn pending_unreadable(app: &LightcraftApp) -> Option<String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        app.session.bucket.as_ref()?.pending_unreadable()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = app;
+        None
+    }
+}
+
 /// Where the photo's original is now, when it is in a bucket: from memory, as `bucket.status` answers.
 pub(crate) fn state_of(app: &LightcraftApp, photo: &Photo) -> Option<Where> {
     let path = path_of(photo)?;
@@ -96,6 +112,7 @@ pub(crate) fn state_of(app: &LightcraftApp, photo: &Photo) -> Option<Where> {
             },
             S::Uploading { done, total } => Where::Uploading { done, total },
             S::Unreachable => Where::Unreachable,
+            S::Unknown => Where::Unknown,
         })
     }
     #[cfg(target_arch = "wasm32")]
@@ -150,6 +167,7 @@ pub(crate) fn headline(state: Where) -> String {
         Where::Uploading { done, total } if total > 0 => tr_format!("Uploading original… {done} of {total} MB", done = mb(done), total = mb(total)),
         Where::Uploading { .. } => tr("Uploading original…").to_string(),
         Where::Unreachable => tr("Bucket can't be reached").to_string(),
+        Where::Unknown => tr("Upload unknown").to_string(),
     }
 }
 
@@ -167,6 +185,9 @@ pub(crate) fn hint(state: Where) -> &'static str {
         }
         Where::UploadStopped => "Not in the bucket yet: the original is only on this computer. Info and Bucket Uploads say why and try again.",
         Where::Unreachable => "Photos with a Smart Preview can still be edited; LightCraft tries the bucket again shortly.",
+        Where::Unknown => {
+            "The folder of originals waiting to upload can't be read, so whether this original is in the bucket yet is unknown: it may be only in that folder. Keep the card until the folder is back."
+        }
     })
 }
 
