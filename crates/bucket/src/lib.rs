@@ -28,7 +28,7 @@ mod profile;
 pub mod sigv4;
 mod xml;
 
-pub use client::{Client, Config, ListPage, ObjectMeta, ObjectSummary, PutOptions, PutResult, valid_key};
+pub use client::{Client, Config, ListPage, ObjectMeta, ObjectSummary, PutOptions, PutResult, valid_bucket_name, valid_key};
 pub use counters::{Counters, LabelGuard, OpKind, Record, Snapshot};
 pub use error::Error;
 pub use profile::{

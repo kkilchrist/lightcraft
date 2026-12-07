@@ -77,11 +77,31 @@ pub fn valid_key(key: &str) -> bool {
     !key.is_empty() && !key.chars().any(char::is_control) && !key.split('/').any(|seg| seg == "." || seg == "..")
 }
 
-/// Whether `host` is this computer (`localhost`, `127.0.0.0/8`, `::1`): the only hosts a plain `http://` endpoint may
-/// name.
+/// Whether `host` is this computer: exactly `localhost`, a `127.0.0.0/8` address or `::1`, written as such (no other
+/// name, which could resolve anywhere). The only hosts a plain `http://` endpoint may name.
 fn is_loopback(host: &str) -> bool {
-    let h = host.trim_start_matches('[').trim_end_matches(']');
-    h.eq_ignore_ascii_case("localhost") || h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let ip = match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        Some(v6) => v6.parse::<std::net::Ipv6Addr>().map(std::net::IpAddr::V6),
+        // (a URL parser may hand an IPv6 host over without its brackets)
+        None => host.parse::<std::net::IpAddr>(),
+    };
+    ip.is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Whether `name` is a bucket name a request can carry in its host or path as it is: 3 to 63 of lower-case letters,
+/// digits, `-` and `.`, in labels separated by single dots that start and end with a letter or digit, and not an IPv4
+/// address (the S3 rules, which R2 and B2 keep too).
+pub fn valid_bucket_name(name: &str) -> bool {
+    (3..=63).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+        && name.split('.').all(|label| {
+            let b = label.as_bytes();
+            matches!((b.first(), b.last()), (Some(f), Some(l)) if f.is_ascii_alphanumeric() && l.is_ascii_alphanumeric())
+        })
+        && name.parse::<std::net::Ipv4Addr>().is_err()
 }
 
 /// What `HEAD` says about an object.
@@ -237,15 +257,21 @@ impl Client {
         if parsed.path != "/" {
             return Err(Error::Config("the endpoint must be a scheme, host and port only (no path)".into()));
         }
-        if !parsed.tls && !is_loopback(&parsed.host) {
-            return Err(Error::Config("the endpoint must be https:// (plain http:// only for a server on this computer)".into()));
+        if !valid_bucket_name(&profile.bucket) {
+            return Err(Error::Config(
+                "the bucket name must be 3 to 63 lower-case letters, digits, `-` and `.` (labels between dots start and end with a letter or digit; not an IP address)".into(),
+            ));
         }
-        if profile.bucket.is_empty() || profile.bucket.contains(['/', ' ']) {
-            return Err(Error::Config("the bucket name is empty or has a `/` or space".into()));
+        if !parsed.tls && profile.addressing == AddressingStyle::VirtualHosted {
+            return Err(Error::Config("plain http:// needs path-style addressing (`addressing = path`)".into()));
         }
         let mut endpoint = Target { tls: parsed.tls, host: parsed.host, port: parsed.port };
         if profile.addressing == AddressingStyle::VirtualHosted {
             endpoint.host = format!("{}.{}", profile.bucket, endpoint.host);
+        }
+        // (on the host actually connected to)
+        if !endpoint.tls && !is_loopback(&endpoint.host) {
+            return Err(Error::Config("the endpoint must be https:// (plain http:// only for a server on this computer)".into()));
         }
         let pool = Pool::new(config.max_idle_per_host, config.pool_idle_time);
         Ok(Client { profile, endpoint, config, pool, counters, never: AtomicBool::new(false) })

@@ -418,3 +418,22 @@ fn keys_that_cant_be_named_safely_are_refused_and_left_out_of_listings() {
     // names that only look like dots are fine
     assert!(lightcraft_bucket::valid_key("a/..b/c.d/...jpg"));
 }
+
+/// The loopback check is on the host actually connected to, and strict: a bucket name can't turn `localhost` into
+/// another host (plain http is path-style only), and names that only look like loopback are refused.
+#[test]
+fn plain_http_loopback_is_checked_on_the_connected_host_and_strictly() {
+    use lightcraft_bucket::AddressingStyle;
+    let mut virt = profile("http://localhost:9000".into());
+    virt.addressing = AddressingStyle::VirtualHosted;
+    assert!(matches!(Client::with_config(virt, config(), Arc::new(Counters::new())), Err(Error::Config(m)) if m.contains("path-style")));
+    for host in ["localhost.evil.com", "127.0.0.1.nip.io", "notlocalhost", "0.0.0.0", "[::ffff:10.0.0.1]", "127.1"] {
+        let e = Client::with_config(profile(format!("http://{host}:9000")), config(), Arc::new(Counters::new())).err();
+        assert!(matches!(&e, Some(Error::Config(m)) if m.contains("https")), "{host}: {e:?}");
+    }
+    assert!(Client::with_config(profile("http://127.8.9.10:9000".into()), config(), Arc::new(Counters::new())).is_ok());
+    // a bucket name that isn't a DNS-safe name is refused in the client too
+    let mut odd = profile("http://127.0.0.1:9000".into());
+    odd.bucket = "x.evil.com@127".into();
+    assert!(matches!(Client::with_config(odd, config(), Arc::new(Counters::new())), Err(Error::Config(m)) if m.contains("bucket name")));
+}

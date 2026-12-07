@@ -247,6 +247,11 @@ pub fn parse_credentials(text: &str, name: &str) -> Result<Profile, Error> {
         Some("virtual") | Some("virtual-hosted") => p.addressing = AddressingStyle::VirtualHosted,
         Some(_) => return Err(Error::Config(format!("profile [{name}]: `addressing` must be `path` or `virtual`"))),
     }
+    if !crate::valid_bucket_name(&p.bucket) {
+        return Err(Error::Config(format!(
+            "profile [{name}]: the bucket name must be 3 to 63 lower-case letters, digits, `-` and `.` (labels start and end with a letter or digit; not an IP address)"
+        )));
+    }
     p.endpoint_url()?;
     Ok(p)
 }
@@ -265,9 +270,9 @@ pub fn load_profile(path: Option<&Path>, name: &str) -> Result<Profile, Error> {
 mod tests {
     use super::*;
 
-    const FILE: &str = "# test file\n[s3-read]\nprovider = s3\nregion = us-west-2\nbucket = b1\nkey_id = AKIDEXAMPLE\nsecret = se#cr=et\n\n\
-        [b2-read]\nprovider = B2\nendpoint = https://s3.us-west-004.backblazeb2.com/\nregion = us-west-004\nbucket = b2b\nkey_id = k\nsecret = s\n\
-        ; comment\n[r2]\nprovider = r2\nendpoint = https://acct.r2.cloudflarestorage.com\nbucket = r\nprefix = /photos/\nkey_id = k\nsecret = s\n";
+    const FILE: &str = "# test file\n[s3-read]\nprovider = s3\nregion = us-west-2\nbucket = bucket-1\nkey_id = AKIDEXAMPLE\nsecret = se#cr=et\n\n\
+        [b2-read]\nprovider = B2\nendpoint = https://s3.us-west-004.backblazeb2.com/\nregion = us-west-004\nbucket = bucket-b2\nkey_id = k\nsecret = s\n\
+        ; comment\n[r2]\nprovider = r2\nendpoint = https://acct.r2.cloudflarestorage.com\nbucket = bucket-r2\nprefix = /photos/\nkey_id = k\nsecret = s\n";
 
     #[test]
     fn reads_each_provider_with_its_defaults() {
@@ -287,12 +292,21 @@ mod tests {
     #[test]
     fn missing_settings_and_profiles_are_errors_that_do_not_quote_the_file() {
         assert!(parse_credentials(FILE, "nope").is_err());
-        assert!(parse_credentials("[a]\nprovider = s3\nregion = x\nbucket = b\nkey_id = k\n", "a").is_err());
+        assert!(parse_credentials("[a]\nprovider = s3\nregion = x\nbucket = bucket-b\nkey_id = k\n", "a").is_err());
         // B2 has no default endpoint
-        assert!(parse_credentials("[a]\nprovider = b2\nregion = x\nbucket = b\nkey_id = k\nsecret = s\n", "a").is_err());
+        assert!(parse_credentials("[a]\nprovider = b2\nregion = x\nbucket = bucket-b\nkey_id = k\nsecret = s\n", "a").is_err());
         let e = parse_credentials("[a]\nprovider = s3\nhunter2-secret-line\n", "a").unwrap_err();
         assert!(!e.to_string().contains("hunter2"), "{e}");
         assert!(parse_credentials("secret = x\n[a]\n", "a").is_err());
+    }
+
+    #[test]
+    fn a_bucket_name_outside_the_dns_rules_is_refused_at_load() {
+        let with = |b: &str| parse_credentials(&format!("[a]\nprovider = s3\nregion = x\nbucket = {b}\nkey_id = k\nsecret = s\n"), "a");
+        assert!(with("my-photos.2026").is_ok());
+        for bad in ["ab", "My-Photos", "a..b", "-ab", "ab-", "a.-b", "192.168.0.1", "evil.com:80#", "a_b", &"a".repeat(64)] {
+            assert!(matches!(with(bad), Err(Error::Config(m)) if m.contains("bucket name")), "{bad}");
+        }
     }
 
     #[test]
@@ -301,6 +315,6 @@ mod tests {
         let shown = format!("{p:?} {:#?}", p.credentials);
         assert!(!shown.contains("se#cr=et"), "{shown}");
         assert!(!shown.contains("AKIDEXAMPLE"), "the key id stays out too: {shown}");
-        assert!(shown.contains("S3") && shown.contains("b1"), "the rest of the profile still shows: {shown}");
+        assert!(shown.contains("S3") && shown.contains("bucket-1"), "the rest of the profile still shows: {shown}");
     }
 }
