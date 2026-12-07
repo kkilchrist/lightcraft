@@ -37,6 +37,7 @@ mod source;
 pub use cache::DenoiseIndex;
 #[cfg(test)]
 pub(crate) use cache::rendered_budget;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use quick::embedded_thumb_key;
 pub use quick::{QuickJob, QuickSource, content_key, lens_key, source_info};
 pub use render::{

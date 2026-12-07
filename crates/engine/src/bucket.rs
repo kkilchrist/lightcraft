@@ -33,6 +33,7 @@ mod object_store;
 pub mod pending;
 #[cfg(not(target_arch = "wasm32"))]
 mod store;
+#[cfg(not(target_arch = "wasm32"))]
 mod thumbs;
 #[cfg(not(target_arch = "wasm32"))]
 mod uploads;
@@ -44,6 +45,7 @@ pub use crate::cmd::bucket::{BucketAdd, BucketFetch, UploadImport, import_waited
 pub use cache::{Destination, Pin};
 #[cfg(not(target_arch = "wasm32"))]
 pub use object_store::{CREDENTIALS_ENV, Connector, ObjectStore, check_against_profile, connector_with_file, credentials_path, default_connector};
+#[cfg(not(target_arch = "wasm32"))]
 pub use store::{BucketState, BucketStore, CacheReport, Lease, OFFLINE_BACKOFF, ObjectInfo, ProbeRoute, RangedTally, UploadQueue};
 #[cfg(not(target_arch = "wasm32"))]
 pub use thumbs::{KeepThumbnails, merge_thumbnails};
