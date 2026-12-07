@@ -231,3 +231,11 @@ eframe = { git = "https://github.com/storytold/egui.git", rev = "07c20531f89717e
 egui_demo_lib = { git = "https://github.com/storytold/egui.git", rev = "07c20531f89717e461c0f387dd1f9649553f9321" }
 egui_inspection = { git = "https://github.com/storytold/egui.git", rev = "07c20531f89717e461c0f387dd1f9649553f9321" }
 winit = { git = "https://github.com/storytold/winit.git", rev = "a517b3846ee8457d84ee4975110bfda6797c44dc" }
+
+# Fork only: craft-heif, craft-metadata and craft-tiff from kkilchrist/craft-libs branch `a7v` (e9a1548): the HEIF
+# focus read (#4981), ranged thumbnails (#4992), the HEIF header probe (#4994), Sony frame numbers (#4996), heic-rs
+# 0.1.5 for 4:2:2 HIF (#3029) and Sony's JPEG thumbnail passed over.
+[patch."https://github.com/storytold/craft-libs"]
+craft-heif = { git = "https://github.com/kkilchrist/craft-libs", rev = "e9a154882aa993305dc604a6862d25181f88b7dd" }
+craft-metadata = { git = "https://github.com/kkilchrist/craft-libs", rev = "e9a154882aa993305dc604a6862d25181f88b7dd" }
+craft-tiff = { git = "https://github.com/kkilchrist/craft-libs", rev = "e9a154882aa993305dc604a6862d25181f88b7dd" }
