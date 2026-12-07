@@ -9,7 +9,7 @@ mod aidefringe;
 mod before;
 pub(crate) mod browse;
 #[cfg(not(target_arch = "wasm32"))]
-mod bucket;
+pub(crate) mod bucket;
 mod color;
 pub(crate) mod convert;
 mod cull;

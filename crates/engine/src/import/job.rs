@@ -30,11 +30,23 @@ pub fn import_watched(
     cancel: &std::sync::atomic::AtomicBool,
     task: &crate::activity::TaskHandle,
 ) -> crate::Result<ImportReport> {
-    use std::sync::atomic::Ordering::Relaxed;
     let mut job = ImportJob::new(s, opts.clone())?;
+    let prepared = prepare_watched(&mut job, paths, cancel, task);
+    commit_job(s, &mut job, prepared)
+}
+
+/// The half of [`import_watched`] that needs no session, so it can run on any thread: [`ImportJob::prepare`] of
+/// `paths`, reporting `(done, total)` files to `task` meanwhile (every 100 ms).
+pub fn prepare_watched(
+    job: &mut ImportJob,
+    paths: &[String],
+    cancel: &std::sync::atomic::AtomicBool,
+    task: &crate::activity::TaskHandle,
+) -> Prepared {
+    use std::sync::atomic::Ordering::Relaxed;
     let (done, total) = (job.done.clone(), job.total.clone());
     let finished = std::sync::atomic::AtomicBool::new(false);
-    let prepared = std::thread::scope(|sc| {
+    std::thread::scope(|sc| {
         sc.spawn(|| {
             while !finished.load(Relaxed) {
                 task.progress(done.load(Relaxed) as u64, total.load(Relaxed) as u64);
@@ -44,7 +56,11 @@ pub fn import_watched(
         let r = job.prepare(paths, cancel);
         finished.store(true, Relaxed);
         r
-    });
+    })
+}
+
+/// The other half of [`import_watched`], on the session's thread: add what [`prepare_watched`] readied to the catalog.
+pub fn commit_job(s: &mut Session, job: &mut ImportJob, prepared: Prepared) -> crate::Result<ImportReport> {
     s.import_probes.extend(std::mem::take(&mut job.cache));
     commit_prepared(s, &job.opts, &job.now, prepared)
 }
