@@ -68,6 +68,9 @@ fn write_dng_beside(file_bytes: Option<&crate::merge::ByteReader>, path: &str, b
 fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.convertToDng";
     let ids = s.targets(p)?;
+    // (raws in a bucket are downloaded for it: asked about first past this computer's limit)
+    let _agreed =
+        crate::bucket::confirm_photos(s, &ids, crate::bucket::downloads_agreed(p)).map_err(|e| crate::EngineError::Other(format!("{C}: {e}")))?;
     let mut ops = Vec::new();
     let mut converted = Vec::new();
     let mut skipped = Vec::new();

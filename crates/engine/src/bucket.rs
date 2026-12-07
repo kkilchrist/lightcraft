@@ -17,7 +17,7 @@ pub mod location;
 
 pub use location::{BucketRef, Location, SCHEME, display_path, is_bucket_path, valid_prefix, valid_ref_id};
 
-pub use crate::media::{BUCKET_CANCELLED, BUCKET_OFFLINE, BUCKET_REMOTE};
+pub use crate::media::{BUCKET_CANCELLED, BUCKET_CONFIRM, BUCKET_OFFLINE, BUCKET_REMOTE};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod approvals;
@@ -42,13 +42,16 @@ mod uploads;
 
 /// `bucket.import` in steps, for a window that reads the files off its UI thread.
 #[cfg(not(target_arch = "wasm32"))]
-pub use crate::cmd::bucket::{BucketAdd, BucketFetch, BucketList, UploadImport, connect_check, import_waited, keep_thumbnails};
+pub use crate::cmd::bucket::{BucketAdd, BucketFetch, BucketList, UploadImport, connect_check, download_need_of, import_waited, keep_thumbnails};
 #[cfg(not(target_arch = "wasm32"))]
 pub use cache::{Destination, Pin};
 #[cfg(not(target_arch = "wasm32"))]
 pub use object_store::{CREDENTIALS_ENV, Connector, ObjectStore, check_against_profile, connector_with_file, credentials_path, default_connector};
 #[cfg(not(target_arch = "wasm32"))]
-pub use store::{BucketState, BucketStore, CacheReport, Lease, OFFLINE_BACKOFF, ObjectInfo, ProbeRoute, RangedTally, UploadQueue};
+pub use store::{
+    BucketState, BucketStore, CacheReport, DownloadNeed, DownloadsAllowed, Lease, MAX_UNPROMPTED_DOWNLOAD, OFFLINE_BACKOFF, ObjectInfo, ProbeRoute,
+    RangedTally, UploadQueue,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use thumbs::{KeepThumbnails, merge_thumbnails};
 #[cfg(not(target_arch = "wasm32"))]
@@ -103,8 +106,8 @@ pub(crate) fn off_window_thread(what: &str) -> Result<(), String> {
     Err(BUCKET_ON_WINDOW_THREAD.to_string())
 }
 
-/// Run `f` as a grid thumbnail's job: the one kind of work that may download a small original whole
-/// ([`BucketStore::thumbnail_original`]), within this computer's limits.
+/// Run `f` as a grid thumbnail's job: the one kind of background work that may download an original whole
+/// ([`BucketStore::thumbnail_original`]), when it is no larger than this computer allows without asking.
 pub fn for_grid_thumbnail<R>(f: impl FnOnce() -> R) -> R {
     let was = GRID_THUMBNAIL.with(|b| b.replace(true));
     let r = f();
@@ -142,12 +145,66 @@ pub fn downloads_allowed() -> bool {
     !crate::memory::is_background() && !NO_DOWNLOADS.with(|b| b.get()) && !on_window_thread()
 }
 
-/// Whether this thread may download a small original whole for a thumbnail ([`BucketStore::thumbnail_original`]):
+/// Whether this thread may download an original whole for a thumbnail ([`BucketStore::thumbnail_original`]):
 /// only in a grid thumbnail's job ([`for_grid_thumbnail`]), never in automatic work run [`without_downloads`] (the
 /// background preparation, the face scan) nor elsewhere in the background (Find Similar, the loupe's look-ahead), which
-/// would otherwise download every small original of a library.
+/// would otherwise download every such original of a library.
 pub fn thumbnail_downloads_allowed() -> bool {
     GRID_THUMBNAIL.with(|b| b.get()) && !NO_DOWNLOADS.with(|b| b.get()) && !on_window_thread()
+}
+
+/// The refusal of an action that would download `files` whole originals, `bytes` in all, more than this computer
+/// allows without the person agreeing first: [`BUCKET_CONFIRM`] and the two numbers.
+pub fn confirm_text(files: usize, bytes: u64) -> String {
+    format!("{BUCKET_CONFIRM} ({files} original{}, {bytes} bytes)", if files == 1 { "" } else { "s" })
+}
+
+/// The originals and bytes a [`BUCKET_CONFIRM`] refusal names, when `error` is one (or carries one: a command's
+/// error has its name in front).
+pub fn confirm_of(error: &str) -> Option<(usize, u64)> {
+    let rest = error.get(error.find(BUCKET_CONFIRM)? + BUCKET_CONFIRM.len()..)?;
+    let inner = rest.strip_prefix(" (")?.split(')').next()?;
+    let (files, bytes) = inner.split_once(", ")?;
+    Some((files.split(' ').next()?.parse().ok()?, bytes.split(' ').next()?.parse().ok()?))
+}
+
+/// The rule for an action that reads the originals of photos `ids`: when those in a bucket and not on this computer
+/// add up to more than this computer downloads without asking ([`BucketStore::max_unprompted_download`]), it is
+/// refused ([`confirm_text`]: how many and how many bytes) unless the person `agreed` (the action's
+/// `allowDownloads: true`). The answer is kept while the action's work runs: with it, the originals agreed to
+/// download whatever their size.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn confirm_photos(
+    s: &crate::Session,
+    ids: &[lightcraft_catalog::PhotoId],
+    agreed: bool,
+) -> Result<Option<std::sync::Arc<DownloadsAllowed>>, String> {
+    let Some(store) = s.bucket.clone() else { return Ok(None) };
+    let paths: Vec<String> = ids
+        .iter()
+        .filter_map(|id| match s.catalog.photo(*id).map(|ph| &ph.source) {
+            Some(lightcraft_catalog::Source::File { path }) if is_bucket_path(path) => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    Ok(store.confirm_downloads(&paths, agreed)?.map(std::sync::Arc::new))
+}
+
+/// No buckets on the web: nothing to agree to.
+#[cfg(target_arch = "wasm32")]
+pub struct DownloadsAllowed;
+
+#[cfg(target_arch = "wasm32")]
+pub fn confirm_photos(_: &crate::Session, _: &[lightcraft_catalog::PhotoId], _: bool) -> Result<Option<std::sync::Arc<DownloadsAllowed>>, String> {
+    Ok(None)
+}
+
+/// Whether a command's params say the person agreed to the whole downloads it needs (`allowDownloads: true`).
+pub fn downloads_agreed(p: &serde_json::Value) -> bool {
+    p.get("allowDownloads").and_then(serde_json::Value::as_bool) == Some(true)
 }
 
 /// The refusal for a feature that needs a local file: `"<what> isn't available for a photo in a bucket"`.

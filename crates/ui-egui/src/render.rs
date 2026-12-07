@@ -1939,7 +1939,10 @@ impl Renderer {
         let slots: Vec<Slot> = self
             .failed
             .iter()
-            .filter(|(_, f)| [BUCKET_REMOTE, BUCKET_OFFLINE, BUCKET_CANCELLED].contains(&f.1.as_str()) && photo.is_none_or(|p| f.3 == p))
+            .filter(|(_, f)| {
+                ([BUCKET_REMOTE, BUCKET_OFFLINE, BUCKET_CANCELLED].contains(&f.1.as_str()) || lightcraft_engine::bucket::confirm_of(&f.1).is_some())
+                    && photo.is_none_or(|p| f.3 == p)
+            })
             .map(|(s, _)| *s)
             .collect();
         for slot in slots {

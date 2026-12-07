@@ -43,7 +43,7 @@ impl Default for ExportOptions {
 
 /// The `app.export` params that are not export options: which photos, where to, a preset to start
 /// from, and the desktop app's background flag.
-pub const TARGET_PARAMS: &[&str] = &["id", "ids", "path", "dir", "preset", "background"];
+pub const TARGET_PARAMS: &[&str] = &["id", "ids", "path", "dir", "preset", "background", "allowDownloads"];
 
 /// The export option params [`ExportOptions::from_json`] reads (and [`ExportOptions::to_json`] writes).
 pub const OPTION_PARAMS: &[&str] = &[
@@ -294,7 +294,7 @@ impl ExportOptions {
                     }
                     serde_json::from_value::<Resize>(v.clone()).map_err(|e| bad(format!("`{k}`: {e}")))?;
                 }
-                "dontEnlarge" | "removeLocation" | "background" | "hdr" | "jxlLossless" | "jxlProgressive" => {
+                "dontEnlarge" | "removeLocation" | "background" | "allowDownloads" | "hdr" | "jxlLossless" | "jxlProgressive" => {
                     boolean(k, v)?;
                 }
                 "addToPhotos" => {

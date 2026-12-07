@@ -47,6 +47,11 @@ pub struct BucketUi {
     pub(crate) connect: crate::dialogs::connect_bucket::ConnectState,
     /// The Import to Bucket dialog's state besides its fields, and whether such an import is running.
     pub(crate) import: crate::dialogs::import_to_bucket::ImportState,
+    /// A command from the control channel is running: a refusal that needs a person's agreement is its answer, and no
+    /// dialog is opened for it.
+    pub(crate) from_control: bool,
+    /// Folders being added from the Buckets section (reference and prefix), until their add ends.
+    pub(crate) adding: usize,
 }
 
 /// The photo's `bucket://` location, when its original is in a bucket.
@@ -151,6 +156,43 @@ pub(crate) fn mb(n: u64) -> String {
     format!("{:.1}", n as f64 / 1_048_576.0)
 }
 
+/// `n` bytes for people: "850 MB", "1.2 GB".
+pub(crate) fn size_text(n: u64) -> String {
+    let mb = n as f64 / 1_048_576.0;
+    if mb >= 1000.0 { format!("{:.1} GB", mb / 1024.0) } else { format!("{} MB", mb.round().max(1.0)) }
+}
+
+/// What the window asks before a download past this computer's limit: "3 originals need to be downloaded in full
+/// (1.2 GB)."
+pub(crate) fn downloads_question(files: usize, bytes: u64) -> String {
+    if files == 1 {
+        crate::i18n::tr_format!("1 original needs to be downloaded in full ({size}).", size = size_text(bytes))
+    } else {
+        crate::i18n::tr_format!("{n} originals need to be downloaded in full ({size}).", n = files, size = size_text(bytes))
+    }
+}
+
+/// Download was chosen in the question ([`crate::state::Dialog::ConfirmDownloads`]): go on with what was asked for,
+/// with the person's agreement.
+pub(crate) fn downloads_confirmed(app: &mut LightcraftApp, then: &crate::state::DownloadsThen) -> Result<serde_json::Value, String> {
+    use crate::state::DownloadsThen;
+    match then {
+        DownloadsThen::Command { id, params } => {
+            let mut params = params.clone();
+            if !params.is_object() {
+                params = serde_json::json!({});
+            }
+            params["allowDownloads"] = serde_json::json!(true);
+            app.run(id, params)
+        }
+        DownloadsThen::Download { ids, smart } => {
+            let ids: Vec<PhotoId> = ids.iter().map(|i| PhotoId(*i)).collect();
+            start_downloads(app, &ids, *smart, true).map(|()| serde_json::json!({"downloading": ids.len()}))
+        }
+        DownloadsThen::Add { reference, keys } => add_keys(app, reference, keys.clone(), true),
+    }
+}
+
 /// What the badge and the cell say of a state: a short headline and, on hover, what can be done.
 pub(crate) fn headline(state: Where) -> String {
     use crate::i18n::{tr, tr_format};
@@ -237,6 +279,8 @@ pub(crate) enum Sentinel {
     Offline,
     /// The download was cancelled.
     Cancelled,
+    /// More than this computer downloads without asking: how many originals and bytes.
+    Confirm { files: usize, bytes: u64 },
 }
 
 pub(crate) fn sentinel(error: &str) -> Option<Sentinel> {
@@ -248,7 +292,7 @@ pub(crate) fn sentinel(error: &str) -> Option<Sentinel> {
     } else if error == BUCKET_CANCELLED {
         Some(Sentinel::Cancelled)
     } else {
-        None
+        lightcraft_engine::bucket::confirm_of(error).map(|(files, bytes)| Sentinel::Confirm { files, bytes })
     }
 }
 
@@ -258,6 +302,7 @@ pub(crate) fn error_text(error: &str) -> String {
         Some(Sentinel::Remote) => crate::i18n::tr("The original is in the bucket").to_string(),
         Some(Sentinel::Offline) => crate::i18n::tr("The bucket can't be reached").to_string(),
         Some(Sentinel::Cancelled) => crate::i18n::tr("Download cancelled").to_string(),
+        Some(Sentinel::Confirm { files, bytes }) => downloads_question(files, bytes),
         None => error.to_string(),
     }
 }
@@ -266,10 +311,18 @@ pub(crate) fn error_text(error: &str) -> String {
 /// `bucket.fetch` does: each has its `bucketDownload` row on the activity stack, which cancels it. When done, the
 /// renderer is told the originals are here, and a failure is kept for the Info panel and the loupe.
 /// With `then_smart`, the Smart Previews of the photos downloaded are built after (in the background).
+/// More than this computer downloads without asking is asked about first ([`crate::state::Dialog::ConfirmDownloads`]).
 pub(crate) fn download(app: &mut LightcraftApp, ctx: &egui::Context, ids: &[PhotoId], then_smart: bool) {
+    if let Err(e) = start_downloads(app, ids, then_smart, false) {
+        app.toast(ctx, e);
+    }
+}
+
+/// [`download`]; `agreed`: the person said Download to the question, so nothing is asked.
+fn start_downloads(app: &mut LightcraftApp, ids: &[PhotoId], then_smart: bool, agreed: bool) -> Result<(), String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let Some(store) = app.session.bucket.clone() else { return };
+        let Some(store) = app.session.bucket.clone() else { return Ok(()) };
         let todo: Vec<(PhotoId, String)> = ids
             .iter()
             .filter(|id| !app.ui.bucket.fetching.contains(id))
@@ -277,8 +330,17 @@ pub(crate) fn download(app: &mut LightcraftApp, ctx: &egui::Context, ids: &[Phot
             .filter(|(_, path)| !store.is_local(path))
             .collect();
         if todo.is_empty() {
-            return;
+            return Ok(());
         }
+        let paths: Vec<String> = todo.iter().map(|(_, path)| path.clone()).collect();
+        // (sized from what is known of the objects: no request on this thread)
+        let need = store.download_need(&paths);
+        if !agreed && need.bytes > store.max_unprompted_download() {
+            let then = crate::state::DownloadsThen::Download { ids: todo.iter().map(|(id, _)| id.0).collect(), smart: then_smart };
+            app.ui.dialog = Some(crate::state::Dialog::ConfirmDownloads { files: need.files.len(), bytes: need.bytes, then });
+            return Ok(());
+        }
+        let allowed = agreed.then(|| store.allow_downloads(&paths));
         for (id, path) in &todo {
             // (asked for: the reference is tried at once, even while it waits after an unreachable answer)
             if let Some(r) = ref_of(path) {
@@ -287,7 +349,11 @@ pub(crate) fn download(app: &mut LightcraftApp, ctx: &egui::Context, ids: &[Phot
             app.ui.bucket.failed.remove(id);
             app.ui.bucket.fetching.push(*id);
         }
-        let work = move || todo.into_iter().map(|(id, path)| (id, store.fetch(&path).map(|_| ()))).collect::<Vec<_>>();
+        let work = move || {
+            let results = todo.into_iter().map(|(id, path)| (id, store.fetch(&path).map(|_| ()))).collect::<Vec<_>>();
+            drop(allowed);
+            results
+        };
         let done = move |app: &mut LightcraftApp, ctx: &egui::Context, results: Vec<(PhotoId, Result<(), String>)>| {
             let mut fetched = Vec::new();
             for (id, r) in results {
@@ -309,18 +375,78 @@ pub(crate) fn download(app: &mut LightcraftApp, ctx: &egui::Context, ids: &[Phot
         };
         if let Err(e) = crate::tasks::spawn(app, crate::i18n::tr("Downloading originals"), None, work, done) {
             app.ui.bucket.fetching.retain(|f| !ids.contains(f));
-            app.toast(ctx, e);
+            return Err(e);
         }
+        Ok(())
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = (app, ctx, ids, then_smart);
+        let _ = (app, ids, then_smart, agreed);
+        Ok(())
+    }
+}
+
+/// Add objects `keys` of bucket reference `reference` to the library where they are, as `bucket.add` does, in its
+/// steps: the requests on a worker (every object described by ranged reads first; its `bucketAdd` row on the activity
+/// stack counts them and stops it), the photos added on this thread, their thumbnails kept on a worker. The objects
+/// that can only be described from the whole file are downloaded when they add up to no more than this computer
+/// downloads without asking; otherwise the rest is added and the person is asked about those
+/// ([`crate::state::Dialog::ConfirmDownloads`]). `agreed`: they said Download.
+pub(crate) fn add_keys(app: &mut LightcraftApp, reference: &str, keys: Vec<String>, agreed: bool) -> Result<serde_json::Value, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use lightcraft_engine::bucket::BucketAdd;
+        let n = keys.len();
+        let generation = app.session.library_generation();
+        let reference = reference.to_string();
+        let params = serde_json::json!({"ref": reference, "keys": keys, "allowDownloads": agreed});
+        let mut job = BucketAdd::new(&mut app.session, &params).map_err(|e| e.to_string())?;
+        let work = move || {
+            job.prepare();
+            job
+        };
+        let done = move |app: &mut LightcraftApp, ctx: &egui::Context, job: BucketAdd| {
+            app.ui.bucket.adding = app.ui.bucket.adding.saturating_sub(1);
+            if app.session.library_generation() != generation {
+                return job.abandon();
+            }
+            let r = app.session.execute_fn("bucket.add", |s| job.finish(s)).map_err(|e| e.to_string());
+            originals_changed(app);
+            match r {
+                Ok(v) => {
+                    let held: Vec<String> =
+                        v["needsDownload"]["files"].as_array().into_iter().flatten().filter_map(|f| f["key"].as_str().map(str::to_string)).collect();
+                    if !held.is_empty() {
+                        let bytes = v["needsDownload"]["bytes"].as_u64().unwrap_or(0);
+                        let then = crate::state::DownloadsThen::Add { reference: reference.clone(), keys: held.clone() };
+                        app.ui.dialog = Some(crate::state::Dialog::ConfirmDownloads { files: held.len(), bytes, then });
+                    }
+                    if v["cancelled"] == true {
+                        app.toast(ctx, crate::i18n::tr("Adding photos was stopped"));
+                    } else if let Some(f) = v["failed"].as_array().filter(|f| !f.is_empty()) {
+                        app.toast(ctx, crate::i18n::tr_format!("{n} photo(s) couldn't be added", n = f.len()));
+                    }
+                    crate::bucket_control::keep_thumbnails(app, &v);
+                }
+                Err(e) => app.toast(ctx, error_text(e.strip_prefix("bucket.add: ").unwrap_or(&e))),
+            }
+            ctx.request_repaint();
+        };
+        crate::tasks::spawn(app, crate::i18n::tr("Adding photos from a bucket"), None, work, done)?;
+        app.ui.bucket.adding += 1;
+        Ok(serde_json::json!({"adding": n}))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (app, reference, keys, agreed);
+        Err(crate::i18n::tr("This window doesn't read buckets").to_string())
     }
 }
 
 /// When the photo `p` names (`id`, else the active one) is in a bucket and its original isn't on this computer:
 /// download it on a worker thread (its `bucketDownload` row on the activity stack cancels it), then run `then` with `p`
-/// again on the UI thread. Whether it did (then `then` must not run now: it would download on the UI thread).
+/// again on the UI thread. Whether it did (then `then` must not run now: it would download on the UI thread). One
+/// larger than this computer downloads without asking is asked about first (`p`'s `allowDownloads`: agreed).
 pub(crate) fn download_then(app: &mut LightcraftApp, _ctx: &egui::Context, p: &serde_json::Value, then: &'static str) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -330,13 +456,25 @@ pub(crate) fn download_then(app: &mut LightcraftApp, _ctx: &egui::Context, p: &s
         if store.is_local(&path) {
             return false;
         }
+        let agreed = lightcraft_engine::bucket::downloads_agreed(p);
+        let need = store.download_need(std::slice::from_ref(&path));
+        if !agreed && need.bytes > store.max_unprompted_download() {
+            let then = crate::state::DownloadsThen::Command { id: then.to_string(), params: p.clone() };
+            app.ui.dialog = Some(crate::state::Dialog::ConfirmDownloads { files: need.files.len(), bytes: need.bytes, then });
+            return true;
+        }
+        let allowed = agreed.then(|| store.allow_downloads(std::slice::from_ref(&path)));
         if let Some(r) = ref_of(&path) {
             store.try_again(r);
         }
         let p = p.clone();
         // (the download's lease is held until `then` has run: the original can't leave the cache in between, which
         // would leave `then` without it on the UI thread)
-        let work = move || store.fetch(&path).map(|(_, lease)| lease);
+        let work = move || {
+            let r = store.fetch(&path).map(|(_, lease)| lease);
+            drop(allowed);
+            r
+        };
         let done = move |app: &mut LightcraftApp, ctx: &egui::Context, r: Result<lightcraft_engine::bucket::Lease, String>| match r {
             Ok(lease) => {
                 originals_changed(app);

@@ -147,8 +147,8 @@ fn a_background_raw_thumbnail_reads_ranges_only() {
 }
 
 /// A photo with no ranged route (a JPEG's pixels, a raw's full decode) answers `BUCKET_REMOTE` in the background and
-/// asks nothing of the bucket's object but its size: a full decode always, a thumbnail when this computer's thumbnail
-/// download limit is 0 (else see `a_thumbnail_downloads_a_small_original_whole_within_the_limit`).
+/// asks nothing of the bucket's object but its size: a full decode always, a thumbnail when the original is larger
+/// than this computer downloads without asking (else see `a_thumbnail_downloads_an_original_whole_within_the_limit`).
 #[test]
 fn background_loads_of_a_remote_original_answer_remote() {
     let r = rig("remote");
@@ -160,7 +160,7 @@ fn background_loads_of_a_remote_original_answer_remote() {
         let p = path(key);
         let e = crate::bucket::without_downloads(|| full(&p, 256, RawDecode::default())).map(|_| ()).unwrap_err();
         assert_eq!(e, BUCKET_REMOTE, "{key}");
-        r.store.set_thumbnail_download_limit(0);
+        r.store.set_max_unprompted_download(0);
         let e = crate::memory::in_background(|| reduced(&p, 256, RawDecode::default())).map(|_| ()).unwrap_err();
         assert_eq!(e, BUCKET_REMOTE, "{key}");
     }
@@ -703,17 +703,17 @@ fn a_grid_thumbnail_that_cant_be_made_is_an_error() {
     add(&mut r.s, &["shoot/a.jpg"]);
     let id = r.s.active().unwrap();
     r.s.execute("bucket.evict", &json!({})).unwrap();
-    r.s.execute("bucket.cache", &json!({"thumbnailDownloadMb": 0})).unwrap();
+    r.s.execute("bucket.cache", &json!({"maxUnpromptedDownloadMb": 0})).unwrap();
     let e = r.s.execute("photo.gridThumbnail", &json!({"id": id.0, "fresh": true})).unwrap_err();
     assert!(e.to_string().contains(BUCKET_REMOTE), "{e}");
     assert_ne!(e.kind(), crate::ErrorKind::BadParams);
 }
 
 /// A grid thumbnail with no stored thumbnail and no ranged route downloads the original whole in the background, when
-/// it is at most this computer's thumbnail download limit: into the cache of originals, counted as `thumbnail:whole`.
-/// Above the limit, or with it 0, the thumbnail is BUCKET_REMOTE and nothing is downloaded.
+/// it is no larger than this computer downloads without asking (each cell is an action of its own): into the cache of
+/// originals, counted as `thumbnail:whole`. A larger one is BUCKET_REMOTE and nothing is downloaded.
 #[test]
-fn a_thumbnail_downloads_a_small_original_whole_within_the_limit() {
+fn a_thumbnail_downloads_an_original_whole_within_the_limit() {
     let mut r = rig("thumb-whole");
     r.fake.put("shoot/a.jpg", jpeg(96, 64, 3));
     add(&mut r.s, &["shoot/a.jpg"]);
@@ -721,28 +721,138 @@ fn a_thumbnail_downloads_a_small_original_whole_within_the_limit() {
     let id = r.s.active().unwrap();
     let thumb = |r: &mut Rig| r.s.execute("photo.gridThumbnail", &json!({"id": id.0, "fresh": true}));
 
-    // over the limit: refused, no download
+    // larger than the limit: refused, no download
     r.s.execute("bucket.evict", &json!({})).unwrap();
-    r.store.set_thumbnail_download_limit(1000);
+    r.store.set_max_unprompted_download(r.fake.meta_size("shoot/a.jpg") - 1);
     r.fake.clear_calls();
     assert!(thumb(&mut r).unwrap_err().to_string().contains(BUCKET_REMOTE));
     assert_eq!(r.fake.whole_downloads(), 0, "{:?}", r.fake.calls());
 
-    // the default limit: downloaded whole, once, into the cache, and counted as a thumbnail's
-    let report = r.s.execute("bucket.cache", &json!({"thumbnailDownloadMb": null})).unwrap();
-    assert_eq!(report["thumbnailDownloadFrom"], "default", "{report}");
+    // exactly the limit: downloaded whole, once, into the cache, and counted as a thumbnail's
+    r.store.set_max_unprompted_download(r.fake.meta_size("shoot/a.jpg"));
     assert_eq!(thumb(&mut r).unwrap()["ok"], true);
     assert_eq!(r.fake.whole_downloads(), 1, "{:?}", r.fake.calls());
     assert!(r.store.is_local(&path("shoot/a.jpg")), "kept in the cache of originals");
     assert_eq!(*r.fake.whole_labels.lock().unwrap(), ["thumbnail:whole"], "counted as a thumbnail's");
 
-    // 0 = never, saved for this computer
+    // the setting is this computer's: saved, reported, and back to the default with null
     r.s.execute("bucket.evict", &json!({})).unwrap();
-    let report = r.s.execute("bucket.cache", &json!({"thumbnailDownloadMb": 0})).unwrap();
-    assert_eq!(report["thumbnailDownloadMb"], 0, "{report}");
+    let report = r.s.execute("bucket.cache", &json!({"maxUnpromptedDownloadMb": 0})).unwrap();
+    assert_eq!((report["maxUnpromptedDownloadMb"].as_u64(), report["maxUnpromptedDownloadFrom"].as_str()), (Some(0), Some("settings")), "{report}");
     r.fake.clear_calls();
     assert!(thumb(&mut r).is_err());
     assert_eq!(r.fake.whole_downloads(), 0);
+    let report = r.s.execute("bucket.cache", &json!({"maxUnpromptedDownloadMb": null})).unwrap();
+    assert_eq!(report["maxUnpromptedDownloadFrom"], "default", "{report}");
+    assert!(report["maxUnpromptedDownloadMb"].as_u64().unwrap() > 0, "{report}");
+    assert!(report.get("thumbnailBudgetMb").is_none() && report.get("thumbnailDownloadMb").is_none(), "{report}");
+    assert_eq!(thumb(&mut r).unwrap()["ok"], true, "the default limit downloads a small original");
+}
+
+/// A settings file an older version wrote (with the thumbnail limit and budget it had) still reads: its cache limit
+/// is kept, the keys that are gone are passed over, and the new limit is the default.
+#[test]
+fn an_older_settings_file_still_reads() {
+    let dir = crate::tests_xmp::temp_dir("bucket-old-settings");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(super::machine::SETTINGS), br#"{"cacheMb": 5000, "thumbnailDownloadMb": 64, "thumbnailBudgetMb": 2048}"#).unwrap();
+    let settings = super::machine::read_settings(&dir);
+    assert_eq!(settings.cache_mb, Some(5000));
+    assert_eq!(settings.max_unprompted_download_mb, None);
+    assert_eq!(super::machine::max_unprompted_download_mb(Some(&dir)).1, super::machine::LimitFrom::Default);
+    // written again, the old keys are gone and the rest is kept
+    super::machine::write_settings(&dir, &super::machine::Settings { max_unprompted_download_mb: Some(100), ..settings }).unwrap();
+    let text = std::fs::read_to_string(dir.join(super::machine::SETTINGS)).unwrap();
+    assert!(!text.contains("thumbnail") && text.contains("cacheMb") && text.contains("maxUnpromptedDownloadMb"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `bucket.add` describes every object by ranged reads first; the ones that need a whole download are downloaded only
+/// when they add up to no more than this computer downloads without asking. Over it, they are neither downloaded nor
+/// added: they come back in `needsDownload` and the rest is added. With `allowDownloads` they are added.
+#[test]
+fn an_add_asks_before_downloading_more_than_the_limit() {
+    let mut r = rig("add-confirm");
+    r.fake.put("s/a.jpg", jpeg(96, 64, 1));
+    r.fake.put("s/b.jpg", jpeg(96, 64, 2));
+    r.fake.put("s/c.dng", raw_with_preview(3_000_000));
+    let (a, b) = (r.fake.meta_size("s/a.jpg"), r.fake.meta_size("s/b.jpg"));
+    // each JPEG fits the limit, the two together don't
+    r.store.set_max_unprompted_download(a.max(b) + 1);
+    let added = add(&mut r.s, &["s/a.jpg", "s/b.jpg", "s/c.dng"]);
+    assert_eq!(added["imported"].as_array().unwrap().len(), 1, "only the raw, described by ranges: {added}");
+    assert_eq!(added["files"].as_array().unwrap().len(), 1, "{added}");
+    assert_eq!(added["files"][0]["route"], "planned", "{added}");
+    assert_eq!(added["needsDownload"]["bytes"], a + b, "{added}");
+    let held: Vec<(&str, u64)> =
+        added["needsDownload"]["files"].as_array().unwrap().iter().map(|f| (f["key"].as_str().unwrap(), f["size"].as_u64().unwrap())).collect();
+    assert_eq!(held, [("s/a.jpg", a), ("s/b.jpg", b)]);
+    assert_eq!(r.fake.whole_downloads(), 0, "nothing was downloaded whole: {:?}", r.fake.calls());
+    assert!(r.s.catalog.photos().all(|p| !matches!(&p.source, lightcraft_catalog::Source::File { path } if path.ends_with(".jpg"))));
+
+    // agreed: the ones left out are added, each downloaded once
+    let keys: Vec<&str> = held.iter().map(|(k, _)| *k).collect();
+    let added = r.s.execute("bucket.add", &json!({"ref": "main", "keys": keys, "allowDownloads": true})).unwrap();
+    assert_eq!(added["imported"].as_array().unwrap().len(), 2, "{added}");
+    assert_eq!(added["needsDownload"], json!({"files": [], "bytes": 0}), "{added}");
+    assert_eq!(r.fake.whole_downloads(), 2, "{:?}", r.fake.calls());
+
+    // under the limit nothing is asked: as before
+    r.fake.put("s/d.jpg", jpeg(96, 64, 4));
+    r.store.set_max_unprompted_download(r.fake.meta_size("s/d.jpg"));
+    let added = add(&mut r.s, &["s/d.jpg"]);
+    assert_eq!((added["imported"].as_array().unwrap().len(), added["files"][0]["route"].as_str()), (1, Some("whole")), "{added}");
+}
+
+/// An action that would download more whole originals than this computer does without asking is refused with
+/// `BUCKET_CONFIRM` and what it would download; nothing is downloaded until the same action says `allowDownloads`.
+/// `bucket.fetch`, building Smart Previews and opening one large photo all keep the rule.
+#[test]
+fn downloads_over_the_limit_need_agreement() {
+    let mut r = rig("confirm");
+    r.fake.put("s/a.jpg", jpeg(96, 64, 1));
+    r.fake.put("s/b.jpg", jpeg(96, 64, 2));
+    let added = add(&mut r.s, &["s/a.jpg", "s/b.jpg"]);
+    let ids = added["imported"].clone();
+    r.s.execute("bucket.evict", &json!({})).unwrap();
+    let (a, b) = (r.fake.meta_size("s/a.jpg"), r.fake.meta_size("s/b.jpg"));
+    r.store.set_max_unprompted_download(a.max(b));
+    r.fake.clear_calls();
+
+    for (cmd, params) in [("bucket.fetch", json!({"ids": ids})), ("library.smartPreviews", json!({"ids": ids}))] {
+        let e = r.s.execute(cmd, &params).unwrap_err();
+        assert_eq!(super::confirm_of(&e.to_string()), Some((2, a + b)), "{cmd}: {e}");
+        assert!(e.to_string().contains(super::BUCKET_CONFIRM), "{e}");
+        assert_ne!(e.kind(), crate::ErrorKind::BadParams, "{cmd}");
+    }
+    assert_eq!(r.fake.whole_downloads(), 0, "refused: nothing downloaded: {:?}", r.fake.calls());
+
+    // one at a time each fits: no question
+    let one = r.s.execute("bucket.fetch", &json!({"ids": [ids[0]]})).unwrap();
+    assert_eq!(one["fetched"].as_array().unwrap().len(), 1, "{one}");
+    // what is here already doesn't count: the other one alone fits too
+    let rest = r.s.execute("bucket.fetch", &json!({"ids": ids})).unwrap();
+    assert_eq!((rest["fetched"].as_array().unwrap().len(), rest["alreadyLocal"].as_array().unwrap().len()), (1, 1), "{rest}");
+
+    // agreed: both download
+    r.s.execute("bucket.evict", &json!({})).unwrap();
+    let all = r.s.execute("bucket.fetch", &json!({"ids": ids, "allowDownloads": true})).unwrap();
+    assert_eq!(all["fetched"].as_array().unwrap().len(), 2, "{all}");
+
+    // one original larger than the limit: opening it is refused too, with its size, until it is agreed to
+    r.s.execute("bucket.evict", &json!({})).unwrap();
+    r.store.set_max_unprompted_download(a - 1);
+    let full = r.s.media.file_loader.clone().unwrap();
+    let before = r.fake.whole_downloads();
+    let e = full(&path("s/a.jpg"), 64, RawDecode::default()).map(|_| ()).unwrap_err();
+    assert_eq!(e, super::confirm_text(1, a), "the sentinel and what it would download, alone");
+    assert_eq!(r.fake.whole_downloads(), before, "{:?}", r.fake.calls());
+    let agreed = r.store.allow_downloads(&[path("s/a.jpg")]);
+    full(&path("s/a.jpg"), 64, RawDecode::default()).expect("agreed: downloaded and loaded");
+    drop(agreed);
+    // (the agreement was for that action only)
+    r.s.execute("bucket.evict", &json!({})).unwrap();
+    assert!(full(&path("s/a.jpg"), 64, RawDecode::default()).is_err());
 }
 
 /// Whole downloads for grid thumbnails run at most THUMBNAIL_DOWNLOADS at once: a grid scrolled through a folder of
@@ -777,9 +887,8 @@ fn thumbnail_downloads_wait_their_turn() {
 }
 
 /// A grid thumbnail's whole download is bounded: only the object version that was sized (one replaced since by a
-/// larger one isn't downloaded), only in a grid thumbnail's job (Find Similar, look-ahead and other background work
-/// never download), and only within the session's budget (spent, nothing more is downloaded). A turn not given soon
-/// is given up rather than waited for.
+/// larger one isn't downloaded), and only in a grid thumbnail's job (Find Similar, look-ahead and other background
+/// work never download). A turn not given soon is given up rather than waited for.
 #[test]
 fn a_thumbnails_whole_download_stays_within_its_bounds() {
     let mut r = rig("thumb-bounds");
@@ -802,20 +911,9 @@ fn a_thumbnails_whole_download_stays_within_its_bounds() {
     r.fake.put("s/a.jpg", vec![7u8; 40 << 20]);
     assert!(grid(&r.store, "s/a.jpg").is_err());
     assert!(!r.store.is_local(&path("s/a.jpg")));
-    let report = r.s.execute("bucket.cache", &json!({})).unwrap();
-    assert_eq!(report["thumbnailSpentBytes"], 0, "a failed download spends nothing: {report}");
-
-    // a budget for one: the first is downloaded, the next isn't
-    let one = r.fake.meta_size("s/b.jpg");
-    r.store.set_thumbnail_budget(one + one / 2);
-    assert!(grid(&r.store, "s/b.jpg").is_ok());
-    assert_eq!(grid(&r.store, "s/c.jpg").unwrap_err(), BUCKET_REMOTE);
-    assert!(!r.store.is_local(&path("s/c.jpg")));
-    let report = r.s.execute("bucket.cache", &json!({})).unwrap();
-    assert_eq!(report["thumbnailSpentBytes"], one, "{report}");
+    assert_eq!(r.fake.whole_downloads(), 1, "asked for once, refused by its version: {:?}", r.fake.calls());
 
     // every turn taken by downloads that don't end: a third gives up while they still run
-    r.store.set_thumbnail_budget(u64::MAX);
     r.s.execute("bucket.evict", &json!({})).unwrap();
     r.fake.hold_downloads.store(true, Ordering::Relaxed);
     let held: Vec<_> = ["s/b.jpg", "s/c.jpg"]
@@ -853,7 +951,7 @@ fn an_added_photo_keeps_its_grid_thumbnail() {
         assert!(f["thumbnail"]["bytesDown"].is_u64(), "{f}");
     }
     r.s.execute("bucket.evict", &json!({})).unwrap();
-    r.s.execute("bucket.cache", &json!({"thumbnailDownloadMb": 0})).unwrap();
+    r.s.execute("bucket.cache", &json!({"maxUnpromptedDownloadMb": 0})).unwrap();
     r.fake.clear_calls();
     for id in added["imported"].as_array().unwrap() {
         for edge in [128, 256] {

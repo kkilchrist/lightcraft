@@ -36,33 +36,23 @@ pub struct Settings {
     /// The cache of originals' limit, in MB (`None`: the default).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_mb: Option<u64>,
-    /// The largest original a grid thumbnail may download whole, in MB (`None`: the default; 0: never).
+    /// The most bytes of whole originals one action may start downloading without the person agreeing first, in MB
+    /// (`None`: the default; 0: always ask).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub thumbnail_download_mb: Option<u64>,
-    /// What grid thumbnails may download whole in one session, in MB (`None`: the default; 0: nothing).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub thumbnail_budget_mb: Option<u64>,
+    pub max_unprompted_download_mb: Option<u64>,
 }
 
-/// What grid thumbnails may download whole in one session on this machine, in MB: the settings file's, else
-/// [`super::store::DEFAULT_THUMBNAIL_BUDGET_MB`].
-pub fn thumbnail_budget_mb(dir: Option<&Path>) -> (u64, LimitFrom) {
-    match dir.map(read_settings).and_then(|s| s.thumbnail_budget_mb) {
+/// The most whole-original bytes one action may start downloading without asking on this machine, in MB: the settings
+/// file's, else [`super::store::MAX_UNPROMPTED_DOWNLOAD`].
+pub fn max_unprompted_download_mb(dir: Option<&Path>) -> (u64, LimitFrom) {
+    match dir.map(read_settings).and_then(|s| s.max_unprompted_download_mb) {
         Some(mb) => (mb, LimitFrom::Settings),
-        None => (super::store::DEFAULT_THUMBNAIL_BUDGET_MB, LimitFrom::Default),
+        None => (super::store::MAX_UNPROMPTED_DOWNLOAD >> 20, LimitFrom::Default),
     }
 }
 
-/// The largest original a grid thumbnail may download whole on this machine, in MB: the settings file's, else
-/// [`super::store::DEFAULT_THUMBNAIL_DOWNLOAD_MB`].
-pub fn thumbnail_download_mb(dir: Option<&Path>) -> (u64, LimitFrom) {
-    match dir.map(read_settings).and_then(|s| s.thumbnail_download_mb) {
-        Some(mb) => (mb, LimitFrom::Settings),
-        None => (super::store::DEFAULT_THUMBNAIL_DOWNLOAD_MB, LimitFrom::Default),
-    }
-}
-
-/// The settings in `dir` (a missing or unreadable file reads as none, logged).
+/// The settings in `dir` (a missing or unreadable file reads as none, logged). Keys this version doesn't have (an
+/// older one's `thumbnailDownloadMb` and `thumbnailBudgetMb`) are passed over, and gone at the next write.
 pub fn read_settings(dir: &Path) -> Settings {
     let file = dir.join(SETTINGS);
     match std::fs::read(&file) {

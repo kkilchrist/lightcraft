@@ -36,12 +36,17 @@ const BACKGROUND_SHARE_PCT: u64 = 75;
 /// Why a key no request may name is refused ([`lightcraft_bucket::valid_key`]).
 const UNSAFE_KEY: &str = "the object key has a `.` or `..` segment or a control character: no request can name it";
 
+/// Objects [`BucketStore::probe_ahead`] describes at once.
+const PROBES_AHEAD: usize = 8;
+
 /// The most pages [`BucketStore::list_all`] follows (a page holds up to 1000 entries).
 pub const MAX_LIST_PAGES: usize = 200;
 
-/// The largest original a grid thumbnail may download whole by default, in MB ([`BucketStore::thumbnail_original`]);
-/// `bucket.cache {thumbnailDownloadMb}` sets it per machine, 0 = never.
-pub const DEFAULT_THUMBNAIL_DOWNLOAD_MB: u64 = 64;
+/// The most bytes of whole originals one action may start downloading without the person agreeing first, by default
+/// (`bucket.cache {maxUnpromptedDownloadMb}` sets it per machine, in MB; 0: always ask). An action is one command or
+/// one thing asked for in the window: adding a folder, an export, a download, one grid cell's thumbnail. Ranged reads
+/// never count.
+pub const MAX_UNPROMPTED_DOWNLOAD: u64 = 500 << 20;
 
 /// Whole downloads for grid thumbnails at once, at most: a grid scrolled through a folder doesn't fill the link.
 pub const THUMBNAIL_DOWNLOADS: usize = 2;
@@ -49,10 +54,6 @@ pub const THUMBNAIL_DOWNLOADS: usize = 2;
 /// How long a grid thumbnail waits for one of the [`THUMBNAIL_DOWNLOADS`] turns before it gives up (not downloaded):
 /// a render worker never waits long behind other thumbnails' downloads.
 pub const THUMBNAIL_TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// What grid thumbnails may download whole in one session by default, in MB ([`BucketStore::thumbnail_original`]);
-/// `bucket.cache {thumbnailBudgetMb}` sets it per machine. Spent, a thumbnail that needs a download is not downloaded.
-pub const DEFAULT_THUMBNAIL_BUDGET_MB: u64 = 2048;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -286,17 +287,46 @@ pub struct BucketStore {
     pending: RwLock<PendingState>,
     /// References checked lately ([`Self::take_recent_check`]).
     checked: Mutex<HashMap<String, (Instant, usize, usize)>>,
-    /// The largest original a grid thumbnail may download whole, in bytes (0: never).
-    thumbnail_limit: AtomicU64,
+    /// The most whole-original bytes one action may start downloading without asking ([`MAX_UNPROMPTED_DOWNLOAD`]).
+    unprompted_limit: AtomicU64,
     /// Whole downloads for grid thumbnails running now, and their turn ([`THUMBNAIL_DOWNLOADS`]).
     thumbnail_slots: (Mutex<usize>, std::sync::Condvar),
-    /// What grid thumbnails may download whole in this session, in bytes, and what they have (taken before each
-    /// download, given back when it fails).
-    thumbnail_budget: AtomicU64,
-    thumbnail_spent: AtomicU64,
+    /// The originals whose whole download was agreed to ([`DownloadsAllowed`]), by catalog path: how many hold each.
+    allowed: Mutex<HashMap<String, usize>>,
+    /// Descriptions read ahead of an import ([`BucketStore::probe_ahead`]), by catalog path, until it takes them.
+    probed: Mutex<HashMap<String, ProbeInfo>>,
 }
 
-/// The limits of a bounded whole download ([`BucketStore::thumbnail_original`]).
+/// The whole originals an action would download: those not on this computer, with their sizes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DownloadNeed {
+    /// Catalog path and object size (0 when the size isn't known without a request that can't be made now).
+    pub files: Vec<(String, u64)>,
+    pub bytes: u64,
+}
+
+/// The whole downloads a person agreed to ([`BucketStore::allow_downloads`]): while this lives, these originals
+/// download whatever their size.
+pub struct DownloadsAllowed {
+    store: Arc<BucketStore>,
+    paths: Vec<String>,
+}
+
+impl Drop for DownloadsAllowed {
+    fn drop(&mut self) {
+        let mut allowed = lock(&self.store.allowed);
+        for p in &self.paths {
+            if let Some(n) = allowed.get_mut(p) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    allowed.remove(p);
+                }
+            }
+        }
+    }
+}
+
+/// The limits of a bounded whole download ([`BucketStore::thumbnail_original`], a download nobody agreed to).
 struct Bound {
     /// At most this many bytes.
     max_bytes: u64,
@@ -371,10 +401,10 @@ impl BucketStore {
             unapproved: RwLock::new(Vec::new()),
             pending: RwLock::new(PendingState::default()),
             checked: Mutex::new(HashMap::new()),
-            thumbnail_limit: AtomicU64::new(DEFAULT_THUMBNAIL_DOWNLOAD_MB << 20),
+            unprompted_limit: AtomicU64::new(MAX_UNPROMPTED_DOWNLOAD),
             thumbnail_slots: (Mutex::new(0), std::sync::Condvar::new()),
-            thumbnail_budget: AtomicU64::new(DEFAULT_THUMBNAIL_BUDGET_MB << 20),
-            thumbnail_spent: AtomicU64::new(0),
+            allowed: Mutex::new(HashMap::new()),
+            probed: Mutex::new(HashMap::new()),
         }
     }
 
@@ -640,7 +670,7 @@ impl BucketStore {
     }
 
     /// `path`'s original as a local file: the cached one, else downloaded now when this thread may
-    /// ([`super::downloads_allowed`]), else [`BUCKET_REMOTE`].
+    /// ([`super::downloads_allowed`]) and it needs no agreement ([`Self::fetch`]), else [`BUCKET_REMOTE`].
     pub fn original(self: &Arc<Self>, path: &str) -> Result<(PathBuf, Lease), String> {
         if let Some(local) = self.local_file(path) {
             return Ok(local);
@@ -651,31 +681,93 @@ impl BucketStore {
         self.fetch(path)
     }
 
-    /// The largest original a grid thumbnail may download whole, in bytes (0: never).
-    pub fn set_thumbnail_download_limit(&self, bytes: u64) {
-        self.thumbnail_limit.store(bytes, Ordering::Relaxed);
+    /// The most whole-original bytes one action may start downloading without the person agreeing first (0: always
+    /// ask).
+    pub fn set_max_unprompted_download(&self, bytes: u64) {
+        self.unprompted_limit.store(bytes, Ordering::Relaxed);
     }
 
-    pub fn thumbnail_download_limit(&self) -> u64 {
-        self.thumbnail_limit.load(Ordering::Relaxed)
+    pub fn max_unprompted_download(&self) -> u64 {
+        self.unprompted_limit.load(Ordering::Relaxed)
     }
 
-    /// What grid thumbnails may download whole in this session, in bytes.
-    pub fn set_thumbnail_budget(&self, bytes: u64) {
-        self.thumbnail_budget.store(bytes, Ordering::Relaxed);
+    /// A person agreed to download the originals at `paths` whole: until the answer is dropped they download whatever
+    /// their size.
+    pub fn allow_downloads(self: &Arc<Self>, paths: &[String]) -> DownloadsAllowed {
+        let mut allowed = lock(&self.allowed);
+        for p in paths {
+            *allowed.entry(p.clone()).or_default() += 1;
+        }
+        DownloadsAllowed { store: self.clone(), paths: paths.to_vec() }
     }
 
-    /// What grid thumbnails may download whole in this session, and what they have downloaded, in bytes.
-    pub fn thumbnail_budget(&self) -> (u64, u64) {
-        (self.thumbnail_budget.load(Ordering::Relaxed), self.thumbnail_spent.load(Ordering::Relaxed))
+    fn download_allowed(&self, path: &str) -> bool {
+        lock(&self.allowed).contains_key(path)
+    }
+
+    /// What an action on the originals at `paths` would download whole: those not on this computer and not agreed to
+    /// already, with their sizes (known from a listing or an earlier read, else asked for now; on the window's thread,
+    /// where nothing is asked, an unknown size counts as 0). One that can't be sized counts as 0: its download says why.
+    pub fn download_need(&self, paths: &[String]) -> DownloadNeed {
+        let mut need = DownloadNeed::default();
+        let mut seen = std::collections::HashSet::new();
+        for path in paths {
+            if !seen.insert(path.as_str()) || self.is_local(path) || self.download_allowed(path) {
+                continue;
+            }
+            let Some(l) = Location::parse(path) else { continue };
+            let Ok(remote) = self.remote(&l.reference) else { continue };
+            let size = if super::on_window_thread() {
+                remote.known(&l.key).map_or(0, |o| o.size)
+            } else {
+                self.labelled(&format!("original:{}", l.extension()), || self.object(&remote, &l)).map_or(0, |o| o.size)
+            };
+            need.bytes = need.bytes.saturating_add(size);
+            need.files.push((path.clone(), size));
+        }
+        need
+    }
+
+    /// The rule for an action that downloads the originals at `paths` whole: more than this computer's limit
+    /// ([`Self::max_unprompted_download`]) in all needs the person's agreement first. `agreed` (the action's
+    /// `allowDownloads`): they download whatever their size while the answer lives. Otherwise, over the limit, the
+    /// refusal ([`super::confirm_text`]: how many and how many bytes), and nothing is downloaded.
+    pub fn confirm_downloads(self: &Arc<Self>, paths: &[String], agreed: bool) -> Result<Option<DownloadsAllowed>, String> {
+        let need = self.download_need(paths);
+        if agreed {
+            let paths: Vec<String> = need.files.into_iter().map(|(p, _)| p).collect();
+            return Ok(Some(self.allow_downloads(&paths)));
+        }
+        if need.bytes > self.max_unprompted_download() {
+            return Err(super::confirm_text(need.files.len(), need.bytes));
+        }
+        Ok(None)
+    }
+
+    /// The bound of a whole download of `path` nobody agreed to: at most this computer's limit; the refusal
+    /// ([`super::confirm_text`]) when the object is larger. `None`: agreed to ([`Self::allow_downloads`]), no bound.
+    fn unprompted_bound(&self, path: &str) -> Result<Option<Bound>, String> {
+        if self.download_allowed(path) {
+            return Ok(None);
+        }
+        let limit = self.max_unprompted_download();
+        let l = Location::parse(path).ok_or_else(|| format!("{path}: not a bucket location"))?;
+        let remote = self.remote(&l.reference)?;
+        let info = self
+            .labelled(&format!("original:{}", l.extension()), || self.object(&remote, &l))
+            .map_err(|f| f.text(&remote.reference.display(&l.key)))?;
+        if info.size > limit {
+            return Err(super::confirm_text(1, info.size));
+        }
+        Ok(Some(Bound { max_bytes: limit, etag: None }))
     }
 
     /// `path`'s original for a thumbnail that has no stored thumbnail and no ranged route. Outside a grid thumbnail's
     /// job: as [`Self::original`] (never on the window's thread). In a grid thumbnail's job
-    /// ([`super::for_grid_thumbnail`]), only when the object is at most the thumbnail download limit ([`Self::set_thumbnail_download_limit`]) and fits what is left
-    /// of the session's budget ([`Self::set_thumbnail_budget`]): downloaded whole into the cache of originals
-    /// (counted as `thumbnail:whole`), [`THUMBNAIL_DOWNLOADS`] at a time, only the object version that was sized
-    /// (`If-Match`) and never more bytes than that limit. Otherwise [`BUCKET_REMOTE`] (not downloaded).
+    /// ([`super::for_grid_thumbnail`]) each cell is an action of its own: the original is downloaded whole into the
+    /// cache of originals (counted as `thumbnail:whole`) only when it is no larger than this computer allows without
+    /// asking ([`Self::max_unprompted_download`]), [`THUMBNAIL_DOWNLOADS`] at a time, only the object version that was
+    /// sized (`If-Match`) and never more bytes than that. Otherwise [`BUCKET_REMOTE`] (not downloaded).
     pub fn thumbnail_original(self: &Arc<Self>, path: &str) -> Result<(PathBuf, Lease), String> {
         if let Some(local) = self.local_file(path) {
             return Ok(local);
@@ -687,10 +779,7 @@ impl BucketStore {
             }
             return Err(BUCKET_REMOTE.to_string());
         }
-        let limit = self.thumbnail_download_limit();
-        if limit == 0 {
-            return Err(BUCKET_REMOTE.to_string());
-        }
+        let limit = self.max_unprompted_download();
         let l = Location::parse(path).ok_or_else(|| format!("{path}: not a bucket location"))?;
         let remote = self.remote(&l.reference)?;
         // (the size and version: listed when the photo was added, else one HEAD)
@@ -698,25 +787,12 @@ impl BucketStore {
         if info.size > limit {
             return Err(BUCKET_REMOTE.to_string());
         }
-        // the session's budget, taken before the download (two at once can't both fit in what is left for one)
-        let budget = self.thumbnail_budget.load(Ordering::Relaxed);
-        let took = self
-            .thumbnail_spent
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |spent| spent.checked_add(info.size).filter(|&after| after <= budget));
-        if took.is_err() {
-            return Err(BUCKET_REMOTE.to_string());
-        }
-        let give_back = || {
-            let _ = self.thumbnail_spent.try_update(Ordering::SeqCst, Ordering::SeqCst, |spent| Some(spent.saturating_sub(info.size)));
-        };
         let (count, turn) = &self.thumbnail_slots;
         let mut n = lock(count);
         let deadline = Instant::now() + THUMBNAIL_TURN_WAIT;
         while *n >= THUMBNAIL_DOWNLOADS {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                drop(n);
-                give_back();
                 return Err(BUCKET_REMOTE.to_string());
             }
             n = turn.wait_timeout(n, left).map(|(g, _)| g).unwrap_or_else(|e| e.into_inner().0);
@@ -727,17 +803,21 @@ impl BucketStore {
         let got = self.fetch_as(path, Some("thumbnail:whole"), Some(&bound));
         *lock(count) -= 1;
         turn.notify_one();
-        if got.is_err() {
-            give_back();
-        }
         got
     }
 
     /// Download `path`'s original into the cache now (whatever the thread), with a cancellable row on the activity
     /// stack (`bucketDownload`, in bytes); the cached file when it is there already. A cancelled or failed download
-    /// leaves no file and no cache entry.
+    /// leaves no file and no cache entry. One larger than this computer allows without asking
+    /// ([`Self::max_unprompted_download`]) is refused ([`super::confirm_text`]) unless it was agreed to
+    /// ([`Self::allow_downloads`], [`Self::confirm_downloads`]); one nobody agreed to never takes more bytes than that.
     pub fn fetch(self: &Arc<Self>, path: &str) -> Result<(PathBuf, Lease), String> {
-        self.fetch_as(path, None, None)
+        if let Some(local) = self.local_file(path) {
+            return Ok(local);
+        }
+        super::off_window_thread("a download")?;
+        let bound = self.unprompted_bound(path)?;
+        self.fetch_as(path, None, bound.as_ref())
     }
 
     /// [`Self::fetch`], counted under `label` (else `original:<extension>`), within `bound` when given.
@@ -857,6 +937,60 @@ impl BucketStore {
     /// whole-file probe: another format, a raw the planner can't describe, a description that lacks the format, the
     /// size or both the capture time and the camera, or an original already cached (reading it whole is free).
     pub fn ranged_probe(self: &Arc<Self>, path: &str) -> Option<Result<ProbeInfo, String>> {
+        // (read ahead of this import: not read again)
+        if let Some(info) = lock(&self.probed).remove(path) {
+            return Some(Ok(info));
+        }
+        self.ranged_probe_now(path)
+    }
+
+    /// Describe each of `paths` from part of it now ([`Self::ranged_probe`]), a few at once, and keep the descriptions
+    /// for the import that follows (it takes each once; [`Self::forget_probed`] drops what it left). The paths that
+    /// could not be described so and aren't on this computer: their import needs the whole original. Nothing is
+    /// downloaded whole here (a small file, which a reader would otherwise fetch in one piece, is one of those).
+    /// `progress` is told how many are done.
+    pub fn probe_ahead(self: &Arc<Self>, paths: &[String], cancel: &AtomicBool, progress: &(dyn Fn(usize) + Sync)) -> Vec<String> {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let done = std::sync::atomic::AtomicUsize::new(0);
+        let whole: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
+        std::thread::scope(|sc| {
+            for _ in 0..PROBES_AHEAD.min(paths.len()) {
+                sc.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(path) = paths.get(i) else { break };
+                        if cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        // (ranged reads only: a file its reader would rather download whole is one for the list)
+                        match super::without_downloads(|| self.ranged_probe_now(path)) {
+                            Some(Ok(info)) => {
+                                lock(&self.probed).insert(path.clone(), info);
+                            }
+                            // (a failure is the import's to report: it asks again)
+                            Some(Err(_)) => {}
+                            None if self.is_local(path) => {}
+                            None => lock(&whole).push((i, path.clone())),
+                        }
+                        progress(done.fetch_add(1, Ordering::Relaxed) + 1);
+                    }
+                });
+            }
+        });
+        let mut whole = whole.into_inner().unwrap_or_else(PoisonError::into_inner);
+        whole.sort();
+        whole.into_iter().map(|(_, p)| p).collect()
+    }
+
+    /// Drop the descriptions [`Self::probe_ahead`] kept for `paths` that no import took.
+    pub fn forget_probed(&self, paths: &[String]) {
+        let mut probed = lock(&self.probed);
+        for p in paths {
+            probed.remove(p);
+        }
+    }
+
+    fn ranged_probe_now(self: &Arc<Self>, path: &str) -> Option<Result<ProbeInfo, String>> {
         let l = Location::parse(path)?;
         if self.is_local(path) {
             return None;

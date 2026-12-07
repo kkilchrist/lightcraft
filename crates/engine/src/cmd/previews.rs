@@ -227,10 +227,14 @@ fn task_for(s: &Session, state: &PreviewBuild) -> TaskGuard {
 struct Running {
     state: Arc<PreviewBuild>,
     task: Option<TaskGuard>,
+    /// The whole downloads of originals in a bucket the person agreed to for this build, until it ends.
+    agreed: Option<Arc<crate::bucket::DownloadsAllowed>>,
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
+        // (the agreement to download ends with the build)
+        drop(self.agreed.take());
         if !self.state.finished.load(Ordering::Relaxed) {
             self.state
                 .error
@@ -619,6 +623,14 @@ fn build(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         s.visible_cloned()
     };
+    // a build that was asked for renders from the original where there is no Smart Preview: those in a bucket are
+    // downloaded, which is asked about first when they add up to more than this computer downloads without asking
+    let agreed = if background {
+        None
+    } else {
+        let needing: Vec<lightcraft_catalog::PhotoId> = ids.iter().copied().filter(|id| !has_smart_preview(s, *id)).collect();
+        crate::bucket::confirm_photos(s, &needing, crate::bucket::downloads_agreed(p)).map_err(|e| crate::EngineError::Other(format!("{C}: {e}")))?
+    };
     if queue && let Some(queued) = wait_in_line(s, C, p, "", busy, &request_for(C, p, &ids)) {
         return queued;
     }
@@ -638,7 +650,7 @@ fn build(s: &mut Session, p: &Value) -> Result<Value> {
         state.focus_on(lightcraft_catalog::PhotoId(at), p.get("backward").and_then(Value::as_bool).unwrap_or(false));
     }
     set_current(s, state.clone());
-    let run = Running { task: row.then(|| task_for(s, &state)), state: state.clone() };
+    let run = Running { task: row.then(|| task_for(s, &state)), state: state.clone(), agreed };
     // the background preparation leaves most of the machine to the photo on screen and the user
     let lanes = if background { crate::prep::background_lanes() } else { lanes(jobs.len(), edge.is_none()) };
     let wait = p.get("wait").and_then(Value::as_bool).unwrap_or(false) || cfg!(target_arch = "wasm32");
@@ -901,6 +913,13 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, REFUSED));
     }
     let what = if discard { "discarding smart previews" } else { "smart previews" };
+    // a Smart Preview is built from the original: those in a bucket are downloaded, which is asked about first when
+    // they add up to more than this computer downloads without asking
+    let agreed = if discard {
+        None
+    } else {
+        crate::bucket::confirm_photos(s, &ids, crate::bucket::downloads_agreed(p)).map_err(|e| crate::EngineError::Other(format!("{C}: {e}")))?
+    };
     if queue && let Some(queued) = wait_in_line(s, C, p, what, busy, &request_for(C, p, &ids)) {
         return queued;
     }
@@ -922,7 +941,7 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
         let previous = s.preview_build.clone();
         set_current(s, state.clone());
         // (this build always has its row)
-        let run = Running { task: Some(task_for(s, &state)), state: state.clone() };
+        let run = Running { task: Some(task_for(s, &state)), state: state.clone(), agreed };
         let work = move || {
             if let Err(e) = smart_run(&dir, custom, discard, jobs, run.task.as_ref().map(|task| (&*run.state, task))) {
                 log::warn!("{C}: {e}");
@@ -1302,7 +1321,7 @@ mod tests {
 
         let s = Session::with_demo();
         let state = Arc::new(super::PreviewBuild::default());
-        let run = super::Running { task: Some(super::task_for(&s, &state)), state: state.clone() };
+        let run = super::Running { task: Some(super::task_for(&s, &state)), state: state.clone(), agreed: None };
         assert!(s.activity.lane_busy(crate::activity::Lane::Previews));
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             let _run = run;
@@ -1322,7 +1341,7 @@ mod tests {
 
         let s = Session::with_demo();
         let state = Arc::new(super::PreviewBuild::default());
-        let run = super::Running { task: Some(super::task_for(&s, &state)), state: state.clone() };
+        let run = super::Running { task: Some(super::task_for(&s, &state)), state: state.clone(), agreed: None };
         state.finished.store(true, Ordering::Relaxed);
         drop(run);
         assert!(state.error().is_none());

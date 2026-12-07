@@ -290,7 +290,23 @@ impl LightcraftApp {
         // (seen before and after each command, so a selection changed and changed back between two
         // UI passes still counts as changed)
         self.selection_changes();
+        #[cfg(not(target_arch = "wasm32"))]
+        let asked = params.clone();
         let r = self.run_command(id, params);
+        // a command the window ran that would download more originals than this computer does without asking: the
+        // person is asked, and Download runs it again with their agreement
+        #[cfg(not(target_arch = "wasm32"))]
+        let r = match r {
+            Err(e) if !self.ui.bucket.from_control => match lightcraft_engine::bucket::confirm_of(&e.message) {
+                Some((files, bytes)) => {
+                    let then = crate::state::DownloadsThen::Command { id: id.to_string(), params: asked };
+                    self.ui.dialog = Some(crate::state::Dialog::ConfirmDownloads { files, bytes, then });
+                    Err(CommandError { message: crate::bucket::downloads_question(files, bytes), ..e })
+                }
+                None => Err(e),
+            },
+            r => r,
+        };
         // the panel a command left on show is noted now, not at the next frame, success or not: the next command
         // of the same frame (a script, queued shortcuts) sees it (Close Panel, B, Done = the column stays hidden)
         self.ui.note_right();

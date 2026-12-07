@@ -72,9 +72,6 @@ fn rig(tag: &str, keys: &[&str], added: &[&str], offline: bool) -> Rig {
     }];
     s.bucket_cache_dir = Some(dir.join("cache"));
     s.reload_buckets();
-    // (the grid's thumbnails never download an original here, so a photo stays only in the bucket: see
-    // `a_grid_thumbnail_downloads_a_small_original_within_the_limit` for what they do by default)
-    s.execute("bucket.cache", &json!({"thumbnailDownloadMb": 0})).unwrap();
     if !added.is_empty() {
         s.execute("bucket.add", &json!({"ref": "main", "keys": added})).unwrap();
     }
@@ -240,22 +237,40 @@ fn a_photo_in_a_bucket_has_its_badge_its_info_and_no_file_features() {
 fn the_loupe_shows_the_download_and_offers_it_again_once_cancelled() {
     let mut r = rig("loupe", &["a.png"], &["a.png"], false);
     let id = photos(&r.h)[0];
-    // (no picture of it kept either: the previews made while it was here go)
+    // (no picture of it kept either: the previews made while it was here go; its grid cell downloads nothing
+    // meanwhile, so the original is still only in the bucket when the loupe opens)
+    r.store.set_max_unprompted_download(0);
     run(&mut r.h, "library.clearPreviews", json!({}));
     assert!(r.h.settle(T));
+    // (and none later: only the loupe's loads download it here, as agreed to)
+    let _agreed = r.store.allow_downloads(&[lightcraft_engine::bucket::Location::new("main", "a.png").to_path()]);
     r.fake.hold_downloads.store(true, Ordering::Relaxed);
     run(&mut r.h, "library.select", json!({"ids": [id.0]}));
     r.h.app.ui.view = crate::state::ViewMode::Detail;
     // opening the photo downloads its original, with its row on the activity stack and the pill over the photo
     let downloading = r.h.step_until(T, |h| has(h, "loupe:bucket") && h.app.session.activity.list().iter().any(|t| t.kind == "bucketDownload"));
-    assert!(downloading, "the download shows in the loupe and on the activity stack");
+    assert!(
+        downloading,
+        "the download shows in the loupe and on the activity stack: {:?} {:?} {:?} {:?}",
+        has(&r.h, "loupe:bucket"),
+        r.h.app.session.activity.list().iter().map(|t| t.kind).collect::<Vec<_>>(),
+        r.h.app.renderer.failure_of(Slot::Main, id),
+        r.fake.calls()
+    );
     assert!(matches!(state(&r, id), BucketState::Downloading { .. }));
     // (each load that waits for the original has its row: all of them are stopped, as ✕ on each would)
     for row in r.h.app.session.activity.list().into_iter().filter(|t| t.kind == "bucketDownload") {
         run(&mut r.h, "activity.cancel", json!({"id": row.id}));
     }
     let cancelled = r.h.step_until(T, |h| h.app.renderer.failure_of(Slot::Main, id) == Some(BUCKET_CANCELLED) && has(h, "loupe:bucket"));
-    assert!(cancelled, "the cancel is said, with the way on: {:?}", r.h.app.renderer.failure_of(Slot::Main, id));
+    assert!(
+        cancelled,
+        "the cancel is said, with the way on: {:?} rows {:?} pill {} calls {:?}",
+        r.h.app.renderer.failure_of(Slot::Main, id),
+        r.h.app.session.activity.list().iter().map(|t| t.kind).collect::<Vec<_>>(),
+        has(&r.h, "loupe:bucket"),
+        r.fake.calls()
+    );
     r.fake.hold_downloads.store(false, Ordering::Relaxed);
 
     // the pill's Download Original: downloaded this time, and the photo renders
@@ -340,25 +355,140 @@ fn requests_to_a_bucket_never_hold_the_window() {
     // (Connect's single listing is the engine's: `bucket.connect` after a check takes it, see the engine's tests)
 }
 
-/// By default the grid's thumbnail of a photo only in its bucket, with nothing kept and no ranged route (a PNG's
-/// pixels), downloads its small original once, in the background, and shows; with the limit 0 the cell keeps the
-/// in-the-bucket failure and nothing is downloaded.
+/// The grid's thumbnail of a photo only in its bucket, with nothing kept and no ranged route (a PNG's pixels),
+/// downloads its original once, in the background, when it is no larger than this computer downloads without asking,
+/// and shows; a larger one keeps the in-the-bucket failure and nothing is downloaded.
 #[test]
-fn a_grid_thumbnail_downloads_a_small_original_within_the_limit() {
+fn a_grid_thumbnail_downloads_an_original_within_the_limit() {
     let mut r = rig("thumb-whole", &["a.png"], &["a.png"], false);
     let id = photos(&r.h)[0];
+    let size = r.fake.meta_size("a.png");
+    r.store.set_max_unprompted_download(size - 1);
     run(&mut r.h, "library.clearPreviews", json!({}));
     assert!(r.h.settle(T));
     r.h.app.renderer.retry_bucket(None);
     assert!(r.h.settle(T));
-    assert_eq!(r.h.app.renderer.thumb_failure(id), Some(lightcraft_engine::bucket::BUCKET_REMOTE), "limit 0: none");
+    assert_eq!(r.h.app.renderer.thumb_failure(id), Some(lightcraft_engine::bucket::BUCKET_REMOTE), "larger than the limit: none");
     assert_eq!(r.fake.whole_downloads(), 1, "only the add's: {:?}", r.fake.calls());
+    assert!(r.h.app.ui.dialog.is_none(), "a cell never asks");
 
-    run(&mut r.h, "bucket.cache", json!({"thumbnailDownloadMb": null}));
+    r.store.set_max_unprompted_download(size);
     r.h.app.renderer.retry_bucket(None);
     assert!(r.h.step_until(T, |h| h.app.renderer.thumb(id).is_some() && h.app.renderer.thumb_failure(id).is_none() && !h.busy()), "shown");
     assert_eq!(r.fake.whole_downloads(), 2, "downloaded once for it: {:?}", r.fake.calls());
     assert_eq!(state(&r, id), BucketState::Local, "into the cache of originals");
+}
+
+fn asks(h: &Headless) -> Option<(usize, u64, crate::state::DownloadsThen)> {
+    match &h.app.ui.dialog {
+        Some(crate::state::Dialog::ConfirmDownloads { files, bytes, then }) => Some((*files, *bytes, then.clone())),
+        _ => None,
+    }
+}
+
+fn confirm(h: &mut Headless) {
+    let ok = h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(ok["ok"], true, "{ok}");
+}
+
+/// Add N Photos in the Buckets section asks before it downloads more whole originals than this computer does without
+/// asking: nothing is downloaded or added until Download, which adds them.
+#[test]
+fn adding_a_folder_asks_before_downloading_past_the_limit() {
+    let mut r = rig("add-asks", &["shoots/a.png", "shoots/b.png"], &[], false);
+    let (a, b) = (r.fake.meta_size("shoots/a.png"), r.fake.meta_size("shoots/b.png"));
+    r.store.set_max_unprompted_download(a.max(b));
+    click(&mut r.h, "bucketToggle:main:shoots/");
+    assert!(r.h.settle(T));
+    click(&mut r.h, "source:bucketAdd:main:shoots/");
+    assert!(r.h.step_until(T, |h| asks(h).is_some()), "the question opens");
+    let (files, bytes, then) = asks(&r.h).unwrap();
+    assert_eq!((files, bytes), (2, a + b));
+    assert!(matches!(then, crate::state::DownloadsThen::Add { .. }), "{then:?}");
+    assert_eq!((photos(&r.h).len(), r.fake.whole_downloads()), (0, 0), "nothing added or downloaded: {:?}", r.fake.calls());
+    r.h.step();
+    let painted = r.h.painted_text();
+    assert!(painted.iter().any(|t| t.contains("2 originals need to be downloaded in full")), "{painted:?}");
+    assert!(has(&r.h, "button:dialogOk") && has(&r.h, "button:dialogCancel"));
+
+    confirm(&mut r.h);
+    assert!(r.h.step_until(T, |h| photos(h).len() == 2 && !h.busy()), "Download adds them");
+    assert!(r.h.app.ui.dialog.is_none());
+    assert_eq!(r.fake.whole_downloads(), 2, "{:?}", r.fake.calls());
+}
+
+/// A command the window runs that would download past the limit opens the question and runs again with the
+/// agreement on Download; the same command from the control channel is answered with the refusal and no dialog.
+/// Download Original for several photos asks the same way.
+#[test]
+fn the_window_asks_before_downloads_past_the_limit() {
+    let mut r = rig("asks", &["a.png", "b.png"], &["a.png", "b.png"], false);
+    let ids: Vec<u64> = photos(&r.h).iter().map(|p| p.0).collect();
+    let (a, b) = (r.fake.meta_size("a.png"), r.fake.meta_size("b.png"));
+    r.store.set_max_unprompted_download(a.max(b));
+    let before = r.fake.whole_downloads();
+
+    // from the control channel: the refusal, with the sentinel, and nothing opened
+    let refused = r.h.request("engine.execute", json!({"command": "library.smartPreviews", "params": {"ids": ids}}), T);
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(lightcraft_engine::bucket::confirm_of(&refused.to_string()), Some((2, a + b)), "{refused}");
+    assert!(r.h.app.ui.dialog.is_none());
+
+    // from the window: the question; Cancel leaves everything as it was
+    assert!(r.h.app.run("library.smartPreviews", json!({"ids": ids, "background": true})).is_err());
+    let (files, bytes, _) = asks(&r.h).expect("the question");
+    assert_eq!((files, bytes), (2, a + b));
+    let cancelled = r.h.request("ui.dialog.cancel", json!({}), T);
+    assert_eq!(cancelled["ok"], true, "{cancelled}");
+    assert!(r.h.settle(T));
+    assert_eq!(r.fake.whole_downloads(), before, "{:?}", r.fake.calls());
+
+    // Download Original for both: asked, then downloaded
+    let photos_ = photos(&r.h);
+    let ctx = r.h.view.ctx.clone();
+    crate::bucket::download(&mut r.h.app, &ctx, &photos_, false);
+    assert!(matches!(asks(&r.h), Some((2, _, crate::state::DownloadsThen::Download { .. }))), "{:?}", r.h.app.ui.dialog);
+    assert_eq!(r.fake.whole_downloads(), before);
+    confirm(&mut r.h);
+    assert!(r.h.step_until(T, |h| !h.busy() && h.app.ui.bucket.fetching.is_empty()), "downloaded");
+    assert!(photos_.iter().all(|id| state(&r, *id) == BucketState::Local));
+
+    // the build, agreed to in the question, runs
+    run(&mut r.h, "bucket.evict", json!({}));
+    crate::bucket::originals_changed(&mut r.h.app);
+    assert!(r.h.app.run("library.smartPreviews", json!({"ids": ids, "background": true})).is_err());
+    assert!(asks(&r.h).is_some());
+    confirm(&mut r.h);
+    assert!(r.h.step_until(T, |h| !h.busy() && h.app.session.preview_build.as_ref().is_none_or(|b| !b.running())), "the build ends");
+    let have = run(&mut r.h, "photo.smartPreview", json!({"id": ids[0]}));
+    assert_eq!(have["smartPreview"], true, "{have}");
+}
+
+/// A photo opened in the loupe whose original is larger than this computer downloads without asking isn't
+/// downloaded: the pill says its size, and its Download Original asks first.
+#[test]
+fn the_loupe_asks_before_downloading_a_large_original() {
+    let mut r = rig("loupe-asks", &["a.png"], &["a.png"], false);
+    let id = photos(&r.h)[0];
+    r.store.set_max_unprompted_download(r.fake.meta_size("a.png") - 1);
+    run(&mut r.h, "library.clearPreviews", json!({}));
+    assert!(r.h.settle(T));
+    let before = r.fake.whole_downloads();
+    run(&mut r.h, "library.select", json!({"ids": [id.0]}));
+    r.h.app.ui.view = crate::state::ViewMode::Detail;
+    let refused = r.h.step_until(T, |h| {
+        has(h, "loupe:bucket") && h.app.renderer.failure_of(Slot::Main, id).is_some_and(|e| lightcraft_engine::bucket::confirm_of(e).is_some())
+    });
+    assert!(refused, "{:?}", r.h.app.renderer.failure_of(Slot::Main, id));
+    assert!(r.h.settle(T));
+    assert_eq!(r.fake.whole_downloads(), before, "not downloaded: {:?}", r.fake.calls());
+    assert!(r.h.app.ui.dialog.is_none(), "opening a photo doesn't open a dialog by itself");
+
+    click(&mut r.h, "loupe:bucket");
+    assert!(matches!(asks(&r.h), Some((1, _, _))), "{:?}", r.h.app.ui.dialog);
+    confirm(&mut r.h);
+    assert!(r.h.step_until(T, |h| h.app.renderer.failure_of(Slot::Main, id).is_none() && !h.busy()), "rendered");
+    assert_eq!(state(&r, id), BucketState::Local);
 }
 
 /// A reference the library brought that this computer hasn't approved: Buckets says so with Connect on This
@@ -384,14 +514,15 @@ fn a_reference_this_computer_hasnt_approved_asks_before_any_request() {
     assert!(!r.fake.calls().is_empty(), "listed once approved");
 }
 
-/// Settings ▸ Performance sets this computer's thumbnail download limit (`bucket.cache {thumbnailDownloadMb}`).
+/// Settings ▸ Performance sets what this computer downloads without asking (`bucket.cache {maxUnpromptedDownloadMb}`).
 #[test]
-fn settings_set_the_thumbnail_download_limit() {
-    let mut r = rig("settings-thumbs", &["a.png"], &[], false);
+fn settings_set_what_is_downloaded_without_asking() {
+    let mut r = rig("settings-unprompted", &["a.png"], &[], false);
     r.h.app.ui.dialog = Some(crate::state::Dialog::Settings { tab: "performance".into() });
     r.h.step();
     r.h.step();
-    assert!(has(&r.h, "button:settingsBucketThumbs-0"), "the choice is there");
+    assert!(has(&r.h, "button:settingsBucketUnprompted-0"), "the choice is there");
+    assert!(!has(&r.h, "button:settingsBucketThumbs-0") && !has(&r.h, "button:settingsBucketThumbBudget-0"), "the old limits are gone");
     // (scrolled to it: the bucket section is far down the page)
     let window = r.h.app.widgets.iter().find(|(w, _)| w == "dialog:window").map(|(_, r)| *r).unwrap();
     r.h.request("ui.move", json!({"x": window.center().x, "y": window.center().y}), T);
@@ -400,16 +531,15 @@ fn settings_set_the_thumbnail_download_limit() {
         r.h.step();
     }
     assert!(r.h.settle(T));
-    click(&mut r.h, "button:settingsBucketThumbs-2");
+    let default = run(&mut r.h, "bucket.cache", json!({}));
+    assert_eq!(default["maxUnpromptedDownloadFrom"], "default", "{default}");
+    click(&mut r.h, "button:settingsBucketUnprompted-1");
     let report = run(&mut r.h, "bucket.cache", json!({}));
-    assert_eq!(report["thumbnailDownloadMb"], 64, "{report}");
-    click(&mut r.h, "button:settingsBucketThumbs-0");
+    let chosen = report["maxUnpromptedDownloadMb"].as_u64().unwrap();
+    assert_eq!(report["maxUnpromptedDownloadFrom"], "settings", "{report}");
+    assert!(chosen > 0 && chosen < default["maxUnpromptedDownloadMb"].as_u64().unwrap(), "{report}");
+    assert_eq!(r.store.max_unprompted_download(), chosen << 20, "the store keeps the rule");
+    click(&mut r.h, "button:settingsBucketUnprompted-0");
     let report = run(&mut r.h, "bucket.cache", json!({}));
-    assert_eq!(report["thumbnailDownloadMb"], 0, "Never: {report}");
-    // and what those downloads may add up to in a session (saved for this computer), beside what they have
-    assert!(has(&r.h, "button:settingsBucketThumbBudget-0"), "the budget's choice is there");
-    click(&mut r.h, "button:settingsBucketThumbBudget-1");
-    let report = run(&mut r.h, "bucket.cache", json!({}));
-    assert_eq!((report["thumbnailBudgetMb"].as_u64(), report["thumbnailBudgetFrom"].as_str()), (Some(500), Some("settings")), "{report}");
-    assert!(report["thumbnailSpentBytes"].is_u64(), "{report}");
+    assert_eq!(report["maxUnpromptedDownloadMb"], 0, "Always ask: {report}");
 }

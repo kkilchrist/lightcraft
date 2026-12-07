@@ -407,7 +407,7 @@ fn no_bucket_request_runs_on_the_window_thread() {
         r.h.step();
     }
     run(&mut r.h, "bucket.cache", json!({"limitMb": 5000}));
-    run(&mut r.h, "bucket.cache", json!({"thumbnailBudgetMb": 500}));
+    run(&mut r.h, "bucket.cache", json!({"maxUnpromptedDownloadMb": 250}));
     r.h.app.ui.dialog = None;
     // develop tools on a photo whose original is only in the bucket: refused as not downloaded, nothing requested
     run(&mut r.h, "bucket.evict", json!({}));

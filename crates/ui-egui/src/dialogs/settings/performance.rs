@@ -94,18 +94,21 @@ pub(super) fn performance_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &To
 #[cfg(not(target_arch = "wasm32"))]
 const BUCKET_CACHE_MB: [u64; 6] = [5_000, 10_000, 20_000, 50_000, 100_000, 200_000];
 
-/// The largest originals a grid thumbnail may download whole, in MB (`bucket.cache {thumbnailDownloadMb}`; 0: never).
+/// What one action may download of whole originals without asking, in MB (`bucket.cache {maxUnpromptedDownloadMb}`;
+/// 0: always ask).
 #[cfg(not(target_arch = "wasm32"))]
-const THUMBNAIL_DOWNLOAD_MB: [u64; 5] = [0, 32, 64, 128, 256];
+const UNPROMPTED_MB: [u64; 6] = [0, 100, 250, 500, 1000, 5000];
 
-/// What grid thumbnails may download whole in one session, in MB (`bucket.cache {thumbnailBudgetMb}`; 0: nothing).
+/// "Always ask" for 0, else "500 MB" or "1 GB".
 #[cfg(not(target_arch = "wasm32"))]
-const THUMBNAIL_BUDGET_MB: [u64; 5] = [0, 500, 1000, 2000, 5000];
-
-/// "Never" for 0, else "64 MB".
-#[cfg(not(target_arch = "wasm32"))]
-fn thumb_label(mb: u64) -> String {
-    if mb == 0 { crate::i18n::tr("Never").to_string() } else { format!("{mb} MB") }
+fn unprompted_label(mb: u64) -> String {
+    if mb == 0 {
+        crate::i18n::tr("Always ask").to_string()
+    } else if mb < 1000 {
+        format!("{mb} MB")
+    } else {
+        gb_label(mb)
+    }
 }
 
 /// "20 GB" for 20 000 MB (the engine's limits are decimal: 20 000 MB is the default).
@@ -159,18 +162,18 @@ fn bucket_originals(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             "Originals opened or exported are kept on this computer up to this size; the ones used least recently go first. They stay in the bucket. A size the list doesn't offer is set with bucket.cache.",
         ),
     );
-    // the grid's thumbnails: the largest original one may download whole, in the background (bucket.cache)
-    let thumb_cur = cache["thumbnailDownloadMb"].as_u64().unwrap_or(64);
-    row(ui, t, crate::i18n::tr("Thumbnail downloads"), |ui| {
-        let labels: Vec<String> = THUMBNAIL_DOWNLOAD_MB.iter().map(|mb| thumb_label(*mb)).collect();
-        let mut opts: Vec<(u64, &str)> = THUMBNAIL_DOWNLOAD_MB.iter().zip(&labels).map(|(mb, l)| (*mb, l.as_str())).collect();
-        let custom = thumb_label(thumb_cur);
-        if !THUMBNAIL_DOWNLOAD_MB.contains(&thumb_cur) {
-            opts.push((thumb_cur, custom.as_str()));
+    // what one action may download of whole originals before the person is asked (bucket.cache)
+    let unprompted_cur = cache["maxUnpromptedDownloadMb"].as_u64().unwrap_or(500);
+    row(ui, t, crate::i18n::tr("Download without asking"), |ui| {
+        let labels: Vec<String> = UNPROMPTED_MB.iter().map(|mb| unprompted_label(*mb)).collect();
+        let mut opts: Vec<(u64, &str)> = UNPROMPTED_MB.iter().zip(&labels).map(|(mb, l)| (*mb, l.as_str())).collect();
+        let custom = unprompted_label(unprompted_cur);
+        if !UNPROMPTED_MB.contains(&unprompted_cur) {
+            opts.push((unprompted_cur, custom.as_str()));
         }
-        let mut v = thumb_cur;
-        if choices(ui, "settingsBucketThumbs", &opts, &mut v) && super::controls::live(ui) {
-            if let Err(e) = app.run("bucket.cache", json!({"thumbnailDownloadMb": v})) {
+        let mut v = unprompted_cur;
+        if choices(ui, "settingsBucketUnprompted", &opts, &mut v) && super::controls::live(ui) {
+            if let Err(e) = app.run("bucket.cache", json!({"maxUnpromptedDownloadMb": v})) {
                 app.toast(ui.ctx(), e);
             }
             forget(ui);
@@ -181,35 +184,7 @@ fn bucket_originals(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         ui,
         t,
         crate::i18n::tr(
-            "A thumbnail that can't be read from part of the original (many raw formats) downloads the whole original, up to this size, into the downloads above. Never: those photos have no thumbnail until opened.",
-        ),
-    );
-    // what those downloads may add up to in one session, and what they have
-    let budget_cur = cache["thumbnailBudgetMb"].as_u64().unwrap_or(2048);
-    row(ui, t, crate::i18n::tr("Thumbnail download budget"), |ui| {
-        let budget_label = |mb: u64| if mb == 0 { crate::i18n::tr("None").to_string() } else { gb_label(mb) };
-        let labels: Vec<String> = THUMBNAIL_BUDGET_MB.iter().map(|mb| budget_label(*mb)).collect();
-        let mut opts: Vec<(u64, &str)> = THUMBNAIL_BUDGET_MB.iter().zip(&labels).map(|(mb, l)| (*mb, l.as_str())).collect();
-        let custom = budget_label(budget_cur);
-        if !THUMBNAIL_BUDGET_MB.contains(&budget_cur) {
-            opts.push((budget_cur, custom.as_str()));
-        }
-        let mut v = budget_cur;
-        if choices(ui, "settingsBucketThumbBudget", &opts, &mut v) && super::controls::live(ui) {
-            if let Err(e) = app.run("bucket.cache", json!({"thumbnailBudgetMb": v})) {
-                app.toast(ui.ctx(), e);
-            }
-            forget(ui);
-            app.renderer.retry_bucket(None);
-        }
-    });
-    let spent = cache["thumbnailSpentBytes"].as_u64().unwrap_or(0);
-    hint(
-        ui,
-        t,
-        &crate::i18n::tr_format!(
-            "Downloaded for thumbnails this session: {mb} MB. Once the budget is spent, a thumbnail that needs its whole original isn't downloaded until LightCraft starts again.",
-            mb = crate::bucket::mb(spent)
+            "Adding, opening, exporting or building previews downloads whole originals up to this much at a time; past it LightCraft asks first. A grid thumbnail that can't be read from part of its original (many raw formats) downloads it only up to this size.",
         ),
     );
     let used = cache["usedBytes"].as_u64().unwrap_or(0);

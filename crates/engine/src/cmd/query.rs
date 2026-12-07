@@ -137,6 +137,9 @@ pub fn specs() -> Vec<CommandSpec> {
             let lightcraft_catalog::Source::File { path } = &ph.source else {
                 return Ok(json!({"exif": [], "xmp": [], "note": "a generated demo photo has no file"}));
             };
+            // (an original in a bucket is downloaded for it: asked about first past this computer's limit)
+            let _agreed = crate::bucket::confirm_photos(s, &[id], crate::bucket::downloads_agreed(p))
+                .map_err(|e| crate::EngineError::Other(format!("photo.allMetadata: {e}")))?;
             let bytes = match &s.media.file_bytes {
                 Some(r) => r(path),
                 None => std::fs::read(path).map_err(|e| format!("{path}: {e}")),

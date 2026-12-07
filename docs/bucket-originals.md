@@ -38,7 +38,7 @@ A library keeps its bucket references in its `prefs.json` (`buckets`):
 ```
 
 What belongs to this computer is never in a library (a library is copied and shared): the cache of originals' size
-limit and the thumbnail download limit (`bucket-settings.json`), the references this computer approved
+limit and how much is downloaded without asking (`bucket-settings.json`), the references this computer approved
 (`bucket-approvals.json`), and the originals waiting for their upload (the folder `bucket-pending`), all in this
 computer's LightCraft settings folder. A `bucketCacheMb` an older library has in its `prefs.json` is ignored.
 
@@ -117,10 +117,10 @@ A cache folder (or upload folder) on a drive that isn't connected (`/Volumes/<na
 | Grid thumbnail of a raw with a smart preview | the cache file | the smart preview: no request |
 | Grid thumbnail of a raw (its embedded preview) | the cache file | ranged reads of the header and the preview |
 | Grid thumbnail of a HEIF | the cache file | ranged reads of its own thumbnail |
-| Other grid thumbnails (no ranged route) | the cache file | the whole original when it is at most the thumbnail download limit (default 64 MB) and fits the session's thumbnail budget (default 2 GB); else `BUCKET_REMOTE` |
+| Other grid thumbnails (no ranged route) | the cache file | the whole original when it is no larger than this computer downloads without asking (default 500 MB); else `BUCKET_REMOTE` |
 | Full decodes in the background | the cache file | `BUCKET_REMOTE`: no download |
-| Opening, editing at 1:1, export, Convert to DNG, Photo Merge, AI Denoise, All Metadata (asked for) | the cache file | the original is downloaded first, with a `bucketDownload` row (bytes, cancellable) |
-| `bucket.add` (import in place) | the cache file | HEIF: ranged (`header`); raw: ranged headers (`planned`); else downloaded (`whole`) |
+| Opening, editing at 1:1, export, Convert to DNG, Photo Merge, AI Denoise, All Metadata (asked for) | the cache file | the original is downloaded first, with a `bucketDownload` row (bytes, cancellable); past what this computer downloads without asking, only once agreed to (`BUCKET_CONFIRM`, below) |
+| `bucket.add` (import in place) | the cache file | HEIF: ranged (`header`); raw: ranged headers (`planned`); else downloaded (`whole`), past the limit only once agreed to (`needsDownload`) |
 
 Background work never downloads a whole original (the background preparation's builds, the smart-preview look
 refresh, the face scan, Find Similar, the loupe's look-ahead and prefetch), with one bounded exception, the grid's
@@ -133,31 +133,54 @@ A ranged read sends `If-Match` with the ETag first seen: an object replaced in b
 two versions. Small reads are gathered into 256 KiB blocks. In the background a file is not read past 75 % of its
 size in ranges; an interactive reader that asks for half of it or more gets the whole original downloaded instead.
 
+### Downloads that are asked about first
+
+One rule covers every download of a whole original: `MAX_UNPROMPTED_DOWNLOAD`, the most bytes of whole originals one
+action may start without the person agreeing first. It is this computer's setting,
+`bucket.cache {"maxUnpromptedDownloadMb": N}` (default 500; `0` always asks; `null` goes back to the default), saved
+in `bucket-settings.json` in this computer's settings folder, never in a library. Ranged reads never count, and
+neither does an original already on this computer.
+
+- `bucket.add` describes every object by ranged reads first, then adds up the ones that can only be described from
+  the whole file. Over the limit, and without `"allowDownloads": true`, those are neither downloaded nor added: the
+  answer lists them in `needsDownload` (`{"files": [{"key", "size"}], "bytes"}`) and the rest is added as usual.
+- `bucket.fetch`, `app.export`, `library.smartPreviews`, `library.previews` (for photos with no Smart Preview),
+  `photo.convertToDng`, the Photo Merge commands and `photo.allMetadata` add up the originals of their photos that
+  are not on this computer. Over the limit they are refused before anything is downloaded, with `BUCKET_CONFIRM` and
+  the count and bytes (`…: the originals need to be downloaded in full first: confirm the download (3 originals,
+  1288490188 bytes)`); the same call with `"allowDownloads": true` runs. `lightcraft_engine::bucket::confirm_of`
+  reads the count and bytes back out of the error.
+- Any other load that downloads an original for the asking (opening a photo, AI Denoise, a develop tool at 1:1)
+  is one photo: it downloads when that original is no larger than the limit, and is refused with `BUCKET_CONFIRM`
+  (1 original, its bytes) when it is larger. `bucket.fetch {"ids", "allowDownloads": true}` first is the way on for
+  a script. A download that wasn't agreed to also stops once it has taken as many bytes as the limit.
+- On the window's thread, where no request is sent, an object whose size isn't known yet counts as 0 in the sum
+  (after a restart, before its first read); the per-original rule above still holds when it is downloaded.
+- In the window each of these opens a question, "N originals need to be downloaded in full (X GB)." with Download
+  and Cancel; Download runs the same action with the agreement. A command from the control channel gets the
+  refusal as its answer instead, and no dialog.
+
 ### Grid thumbnails
 
 A grid thumbnail is looked for in this order: the library's thumbnail cache; the smart preview, when the photo has
 one (no request); the original's own small picture by ranged reads (a raw's embedded preview, a HEIF's thumbnail);
-else the whole original, downloaded in the background only when its object is at most this computer's thumbnail
-download limit, and then rendered from the cache of originals like any cached original.
+else the whole original, downloaded in the background only when its object is no larger than this computer
+downloads without asking (each cell is an action of its own), and then rendered from the cache of originals like
+any cached original. A larger one is not downloaded, and the cell shows the photo as in the bucket.
 
-- The limit is `bucket.cache {"thumbnailDownloadMb": N}` (default 64; `0` never downloads; `null` goes back to the
-  default), saved in `bucket-settings.json` in this computer's settings folder, never in a library.
 - Only a grid thumbnail's job downloads so (the grid's thumbnail and its stand-in, `photo.gridThumbnail`); any
   other work gets `BUCKET_REMOTE`.
 - The download asks for the version that was sized (`If-Match` on the ETag listed or looked up) and takes at most that
   many bytes and the limit: an object replaced since, or one that says or turns out to be larger, is not downloaded
   (nothing is kept) and is looked up afresh next time.
-- A session's budget bounds them over time: `bucket.cache {"thumbnailBudgetMb": N}` (default 2048; `0` downloads
-  none; `null` the default; per computer, in `bucket-settings.json`). Each download takes its size from it first
-  and gives it back if it fails; once it is spent, such a thumbnail is not downloaded until LightCraft starts again.
-  `bucket.cache` reports `thumbnailSpentBytes`; Settings shows it.
 - At most 2 such downloads run at once; another waits at most 2 seconds for its turn, then is not downloaded (so
   render workers don't queue behind downloads). They are counted under the label `thumbnail:whole` in `bucket.stats`,
   go into the cache of originals (and its limit), and show a `bucketDownload` row.
 - The trade-off: a folder of formats the ranged readers can't serve (NEF, ORF, PEF, CRW, ERF, MRW, MEF, SRW, NRW,
   and raws with no embedded preview, such as some DNGs) gets thumbnails by downloading each original once, about
-  10 to 50 MB each, where without it those cells stay empty until each original is opened. Above the limit (a
-  100 MB medium-format raw) the cell stays empty: open the photo, build its smart preview, or raise the limit.
+  10 to 50 MB each, where without it those cells stay empty until each original is opened. Nothing bounds what a
+  long scroll adds up to but the cache of originals' own limit. Above the limit the cell stays empty: open the
+  photo, build its smart preview, or raise the limit.
 - A DNG with no preview at all (one uncompressed CFA image, as in some converted files) has no small picture to
   read: its thumbnail needs the sensor data, so the whole original, within the limit.
 
@@ -166,8 +189,8 @@ bytes are in hand and kept at every grid size: from the original when it is on t
 that downloaded it whole), else from ranged reads only (a raw's embedded preview, a HEIF's thumbnail; never a whole
 download). Each file of the answer says so: `"thumbnail": {"stored": true, "source": "embedded", "bytesDown": 0}`
 (`source`: `cached`, `embedded`, `rendered`; `stored: false` with `error` when it couldn't be made). The window does
-the same off its UI thread for those commands and for Import into Bucket; its sidebar's Add to My Photos is the
-ordinary import, whose grid and background preparation keep thumbnails while the originals are cached. The thumbnail cache is the library's (`thumbs/` in its cache folder): kept across restarts, at
+the same off its UI thread for those commands, for Import into Bucket and for its sidebar's Add to My Photos (which
+is `bucket.add` in its steps). The thumbnail cache is the library's (`thumbs/` in its cache folder): kept across restarts, at
 most the library's preview cache size (Settings, default the larger of 2 GB and 1.5 MB a photo), least recently
 used removed first when it is over, and emptied by clearing the preview cache.
 
@@ -355,6 +378,11 @@ The whole error string is one of these when it is about the bucket (`crates/engi
 | `BUCKET_REMOTE` | `the original is in the bucket; it isn't downloaded in the background` |
 | `BUCKET_OFFLINE` | `the bucket can't be reached` |
 | `BUCKET_CANCELLED` | `the download of the original was cancelled` |
+| `BUCKET_CONFIRM` | `the originals need to be downloaded in full first: confirm the download` |
+
+`BUCKET_CONFIRM` is followed by what would be downloaded, ` (N originals, B bytes)` (` (1 original, B bytes)` for
+one): match it as a prefix, or with `lightcraft_engine::bucket::confirm_of`. The same call with
+`"allowDownloads": true` is the agreement ([Downloads that are asked about first](#downloads-that-are-asked-about-first)).
 
 A failure of the bucket itself (unreachable, refused, no such object) is never `invalid parameters`: `bucket.list`,
 `bucket.add`'s listing and `bucket.connect`'s check fail as `<command>: <the bucket's words>` (kind `other`, or
@@ -470,8 +498,13 @@ undo step). `keys` names objects; without it, the photo objects under `prefix` (
               "location": "s3://my-photos/adopt/test-shots/01-arw-compressed-hq-a/DSC00001.ARW",
               "id": 41, "route": "planned", "bytes": 262144, "size": 41323520}],
    "routes": {"planned": {"files": 2, "bytes": 524288, "objectBytes": 82647040}},
-   "cancelled": false}
+   "needsDownload": {"files": [], "bytes": 0}, "cancelled": false}
 ```
+
+Every object is described by ranged reads first. The ones that need their whole original are downloaded when they
+add up to no more than this computer downloads without asking; otherwise they are left out, listed in
+`needsDownload` (`files`: `{key, size}` each, and `bytes` in all), and added by the same call with those keys and
+`"allowDownloads": true`.
 
 `route` is how the file was described: `header` (a HEIF's boxes, ranged), `planned` (a raw's headers, ranged),
 `whole` (downloaded into the cache), `null` when it was not read (a duplicate). `bytes` is what was read for it.
@@ -551,7 +584,9 @@ Downloads the originals now, one after another, and returns when done. Each has 
 ← {"fetched": [{"id": 41, "bytes": 41323520, "ms": 3120}], "alreadyLocal": [42], "failed": [], "notInBucket": []}
 ```
 
-`failed` entries carry `error`, often one of the sentinels.
+`failed` entries carry `error`, often one of the sentinels. When the originals not on this computer add up to more
+than it downloads without asking, the command is refused with `BUCKET_CONFIRM` and nothing is downloaded;
+`"allowDownloads": true` is the agreement.
 
 ### `cmd:bucket.evict`
 
@@ -567,15 +602,14 @@ Removes cached originals (of `ids`, else all). The originals stay in the bucket.
 ### `cmd:bucket.cache`
 
 Reports the cache and the folder of originals waiting to upload; with `limitMb` or `reset` (the default limit),
-`thumbnailDownloadMb` or `thumbnailBudgetMb` (or `null` for their defaults), saves this computer's setting in `bucket-settings.json` and
+or `maxUnpromptedDownloadMb` (or `null` for its default), saves this computer's setting in `bucket-settings.json` and
 applies it. The folder is not a library setting (`dir` is refused): set `LIGHTCRAFT_BUCKET_CACHE_DIR`.
 
 ```json
 → {"limitMb": 5000}
 ← {"dir": "/Volumes/Big/LightCraft originals", "limitBytes": 5242880000, "usedBytes": 41323520, "files": 1,
    "pinned": 2, "limitMb": 5000, "usedMb": 39.4, "limitFrom": "settings",
-   "thumbnailDownloadMb": 64, "thumbnailDownloadFrom": "default", "thumbnailBudgetMb": 2048,
-   "thumbnailBudgetFrom": "default", "thumbnailSpentBytes": 0, "thumbnailSpentMb": 0.0,
+   "maxUnpromptedDownloadMb": 500, "maxUnpromptedDownloadFrom": "default",
    "pendingDir": "/Users/me/Library/Application Support/LightCraft/bucket-pending", "pendingFiles": 2,
    "pendingBytes": 47114240, "pendingMissing": 0, "pendingOrphans": 0}
 ```
@@ -645,8 +679,8 @@ has none, so none of this shows there.
 - **Sidebar ▸ Buckets**: one row per reference (its name and bucket; the `s3://` address on hover), its folders
   listed with `bucket.list`'s store call on a worker thread (`Headless::busy` waits for them), each with the number
   of library photos under it. A folder with photos not in the library offers **Add N Photos**: they are added
-  where they are by the background import (activity row `import`, which counts and stops it), as `bucket.add`
-  reads them. Choosing a folder that holds library photos shows them (`library.source {kind: "libraryFolder",
+  where they are by `bucket.add` in its steps, off the UI thread (activity row `bucketAdd`, which counts and stops
+  it), and the ones that need their whole original are asked about first when they are past the limit. Choosing a folder that holds library photos shows them (`library.source {kind: "libraryFolder",
   path: "bucket://<ref>/<prefix>"}`). While a reference can't be reached its rows say so and offer **Try Again**.
   The context menu has Add to My Photos, Refresh, Import Photos to This Bucket… (off, with the reason as its
   tooltip, without an upload profile on this computer) and Disconnect… (a confirmation that says nothing in the
@@ -682,9 +716,15 @@ has none, so none of this shows there.
   (the engine's full reason on hover) with Try Again and Bucket Uploads…; Remove Download shows off, saying why.
 - **Loupe**: a pill while the original downloads ("Downloading original… 3.1 of 20.0 MB"), or, with no picture to
   show, why and what to do: "Bucket can't be reached · Try Again", "Download cancelled · Download Original",
-  "Original in the bucket · Download Original". A photo with a Smart Preview renders from it meanwhile.
-- **Settings ▸ Performance ▸ Bucket originals**: the cache's size limit (`bucket.cache {limitMb}`), the thumbnail
-  download limit and budget with what this session spent, what is in it,
+  "Original in the bucket · Download Original", and for an original larger than this computer downloads without
+  asking "Original in the bucket (1.2 GB) · Download Original", which asks first. A photo with a Smart Preview
+  renders from it meanwhile.
+- **Download Originals question**: "N originals need to be downloaded in full (X GB)." with Download and Cancel,
+  wherever the window would download more than this computer does without asking: Add N Photos in Buckets (the
+  photos that could be described by ranged reads are added first), Download Original, export, building Smart
+  Previews and previews, Convert to DNG, Photo Merge and All Metadata.
+- **Settings ▸ Performance ▸ Bucket originals**: the cache's size limit (`bucket.cache {limitMb}`), Download
+  without asking (`bucket.cache {maxUnpromptedDownloadMb}`: Always ask, 100 MB to 5 GB), what is in it,
   Clear Downloads (`bucket.evict`, which never removes an original waiting to upload: the section says how many it
   keeps and why), the folder (read-only: it is this computer's), `bucket.cache`'s `error`, and this
   session's request counts (`bucket.stats`) with Reset Counts.

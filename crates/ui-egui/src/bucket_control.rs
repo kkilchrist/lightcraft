@@ -68,9 +68,9 @@ pub fn ask(app: &mut LightcraftApp, id: &str, p: &Value, reply: Sender<Value>) -
                 job
             };
             let done = move |app: &mut LightcraftApp, _: &egui::Context, job: BucketFetch| {
-                let v = job.finish(&mut app.session);
+                let r = job.finish(&mut app.session).map_err(|e| e.to_string());
                 crate::bucket::originals_changed(app);
-                answer(Ok(v));
+                answer(r);
             };
             crate::tasks::spawn(app, crate::i18n::tr("Downloading originals"), None, work, done)
         }),

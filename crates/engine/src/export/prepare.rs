@@ -50,6 +50,9 @@ pub struct PreparedExport {
     work: Work,
     /// The library's originals, which [`run_batch`] never writes over (shared by a batch).
     pub(super) guard: std::sync::Arc<crate::originals::OriginalGuard>,
+    /// The whole downloads of originals in a bucket the person agreed to for this batch ([`prepare_batch_agreed`]):
+    /// kept until the batch has run.
+    pub(super) downloads: Option<std::sync::Arc<crate::bucket::DownloadsAllowed>>,
     /// Estimated working memory of [`Self::run`] (bytes), held from [`crate::memory::export_gate`]
     /// while it runs beside other photos of a batch.
     pub(super) weight: usize,
@@ -98,8 +101,22 @@ pub fn prepare_export(
     prepare_guarded(session, id, o, seq, guard, None, album_name.as_deref())
 }
 
-/// [`prepare_export`] for each of `ids` in order (`{seq}` = position, from 1).
+/// [`prepare_export`] for each of `ids` in order (`{seq}` = position, from 1). Refused
+/// ([`crate::bucket::BUCKET_CONFIRM`]) when it would download more originals from a bucket than this computer does
+/// without asking: [`prepare_batch_agreed`] is for a person who agreed.
 pub fn prepare_batch(session: &mut crate::Session, ids: &[lightcraft_catalog::PhotoId], o: &ExportOptions) -> Result<Vec<PreparedExport>, String> {
+    prepare_batch_agreed(session, ids, o, false)
+}
+
+/// [`prepare_batch`]; with `agreed` (the command's `allowDownloads: true`), the originals in a bucket that aren't on
+/// this computer are downloaded for it whatever they add up to.
+pub fn prepare_batch_agreed(
+    session: &mut crate::Session,
+    ids: &[lightcraft_catalog::PhotoId],
+    o: &ExportOptions,
+    agreed: bool,
+) -> Result<Vec<PreparedExport>, String> {
+    let downloads = crate::bucket::confirm_photos(session, ids, agreed)?;
     let guard = std::sync::Arc::new(session.original_guard());
     // the whole batch goes to one dated folder: the time is read once
     let now = super::place::local_now();
@@ -107,7 +124,15 @@ pub fn prepare_batch(session: &mut crate::Session, ids: &[lightcraft_catalog::Ph
         crate::LibrarySource::Album(aid) => session.catalog.album(aid).map(|a| a.name.clone()),
         _ => None,
     };
-    ids.iter().enumerate().map(|(i, id)| prepare_guarded(session, *id, o, i + 1, guard.clone(), now, album_name.as_deref())).collect()
+    let mut items: Vec<PreparedExport> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| prepare_guarded(session, *id, o, i + 1, guard.clone(), now, album_name.as_deref()))
+        .collect::<Result<_, _>>()?;
+    for item in &mut items {
+        item.downloads.clone_from(&downloads);
+    }
+    Ok(items)
 }
 
 fn prepare_guarded(
@@ -187,7 +212,7 @@ fn prepare_guarded(
         };
         (work, weight)
     };
-    Ok(PreparedExport { photo: id, file_name, source_dir, subfolder, work, guard, weight })
+    Ok(PreparedExport { photo: id, file_name, source_dir, subfolder, work, guard, downloads: None, weight })
 }
 
 /// The folder a photo's original is in, for [`DestinationMode::SameAsOriginal`]. None for a demo
@@ -446,6 +471,19 @@ pub fn export_batch(
     write: &mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
     exists: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let items = prepare_batch(session, ids, o)?;
+    export_batch_agreed(session, ids, o, to, write, exists, false)
+}
+
+/// [`export_batch`]; with `agreed`, as [`prepare_batch_agreed`].
+pub fn export_batch_agreed(
+    session: &mut crate::Session,
+    ids: &[lightcraft_catalog::PhotoId],
+    o: &ExportOptions,
+    to: &Destination,
+    write: &mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
+    exists: &dyn Fn(&str) -> bool,
+    agreed: bool,
+) -> Result<Vec<serde_json::Value>, String> {
+    let items = prepare_batch_agreed(session, ids, o, agreed)?;
     run_batch(items, o, to, write, exists, true, &mut |_, _| true)
 }

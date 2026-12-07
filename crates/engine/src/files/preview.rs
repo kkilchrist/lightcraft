@@ -156,8 +156,7 @@ pub fn preview_loader_over(opener: RangeOpener) -> PreviewLoader {
     })
 }
 
-/// The largest file in a bucket a preview reads whole by ranges (the last resort, after its header): as much as a grid
-/// thumbnail may download whole by default.
+/// The largest file in a bucket a preview reads whole by ranges into memory (the last resort, after its header).
 pub const BUCKET_WHOLE_READ_MAX: u64 = 64 << 20;
 
 /// What [`preview_window_of`] read from a file, so a caller can see what a preview cost.

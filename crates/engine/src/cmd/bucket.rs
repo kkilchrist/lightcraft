@@ -53,6 +53,27 @@ fn mb(bytes: u64) -> f64 {
     (bytes as f64 / 1_048_576.0 * 10.0).round() / 10.0
 }
 
+use crate::bucket::downloads_agreed;
+
+/// The catalog paths of the photos `ids` whose original is in a bucket.
+fn bucket_paths(s: &Session, ids: &[PhotoId]) -> Vec<String> {
+    ids.iter()
+        .filter_map(|id| match s.catalog.photo(*id).map(|ph| &ph.source) {
+            Some(Source::File { path }) if crate::bucket::is_bucket_path(path) => Some(path.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// What reading the originals of photos `ids` would download whole now (those in a bucket and not on this computer):
+/// how many and how many bytes, and whether that is more than this computer downloads without asking. For a window,
+/// which asks before it starts such an action; on its thread a size not known yet counts as 0 (no request there).
+pub fn download_need_of(s: &Session, ids: &[PhotoId]) -> (usize, u64, bool) {
+    let Some(store) = s.bucket.as_ref() else { return (0, 0, false) };
+    let need = store.download_need(&bucket_paths(s, ids));
+    (need.files.len(), need.bytes, need.bytes > store.max_unprompted_download())
+}
+
 /// The photos of the library whose original is under reference `id`.
 fn photos_of(s: &Session, id: &str) -> usize {
     s.catalog.photos().filter(|p| matches!(&p.source, Source::File { path } if Location::parse(path).is_some_and(|l| l.reference == id))).count()
@@ -346,6 +367,12 @@ pub struct BucketAdd {
     /// The keys to add, once known, and the paths they are at.
     listed: std::result::Result<Vec<String>, EngineError>,
     import: Option<crate::import::Prepared>,
+    /// `allowDownloads`: the person agreed to the whole downloads the add needs.
+    agreed: bool,
+    /// The library's photos in buckets when the add was set up (they are passed over, or restored, without a read).
+    known: std::collections::HashSet<String>,
+    /// The objects left out because they need a whole download nobody agreed to: key and size.
+    needs_download: Vec<(String, u64)>,
 }
 
 impl BucketAdd {
@@ -381,11 +408,35 @@ impl BucketAdd {
         let task = s.activity.start("bucketAdd", "Adding photos from a bucket", crate::activity::Cancel::Yes);
         task.detail(&r.display(&r.prefix));
         let cancel = task.cancel_flag().unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-        Ok(BucketAdd { store, r, keys, prefix, recursive, job, task: Some(task), cancel, listed: Ok(Vec::new()), import: None })
+        let known = s
+            .catalog
+            .photos()
+            .filter_map(|ph| match &ph.source {
+                Source::File { path } if crate::bucket::is_bucket_path(path) => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        Ok(BucketAdd {
+            store,
+            r,
+            keys,
+            prefix,
+            recursive,
+            job,
+            task: Some(task),
+            cancel,
+            listed: Ok(Vec::new()),
+            import: None,
+            agreed: downloads_agreed(p),
+            known,
+            needs_download: Vec::new(),
+        })
     }
 
     /// The requests, on any thread: list the prefix (when no keys were given), then read what the import needs of
-    /// each object.
+    /// each object. Every object is described from part of it first (ranged reads); those that can only be described
+    /// whole are downloaded after, when they add up to no more than this computer downloads without asking or the
+    /// call agreed (`allowDownloads`), and are left out otherwise (`needsDownload`).
     pub fn prepare(&mut self) {
         const C: &str = "bucket.add";
         let Some(task) = self.task.as_ref() else { return };
@@ -403,12 +454,40 @@ impl BucketAdd {
                 )
             }
         };
-        if let Ok(keys) = &keys
-            && !keys.is_empty()
-        {
+        let keys = keys.map(|keys| {
             let paths: Vec<String> = keys.iter().map(|k| Location::new(&self.r.id, k).to_path()).collect();
-            self.import = Some(crate::import::prepare_watched(&mut self.job, &paths, &self.cancel, &task.handle()));
-        }
+            // (a photo the library has is not read)
+            let fresh: Vec<String> = paths.iter().filter(|p| !self.known.contains(*p)).cloned().collect();
+            let handle = task.handle();
+            let total = fresh.len() as u64;
+            let whole = self.store.probe_ahead(&fresh, &self.cancel, &|done| handle.progress(done as u64, total));
+            let need = self.store.download_need(&whole);
+            let mut held: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            let _agreed = if self.agreed {
+                Some(self.store.allow_downloads(&whole))
+            } else {
+                if need.bytes > self.store.max_unprompted_download() {
+                    held = need.files.iter().map(|(p, _)| p.as_str()).collect();
+                }
+                None
+            };
+            let (mut kept_keys, mut kept_paths) = (Vec::new(), Vec::new());
+            for (key, path) in keys.into_iter().zip(&paths) {
+                if held.contains(path.as_str()) {
+                    let size = need.files.iter().find(|(p, _)| p == path).map_or(0, |(_, n)| *n);
+                    self.needs_download.push((key, size));
+                } else {
+                    kept_keys.push(key);
+                    kept_paths.push(path.clone());
+                }
+            }
+            if !kept_paths.is_empty() {
+                self.import = Some(crate::import::prepare_watched(&mut self.job, &kept_paths, &self.cancel, &handle));
+            }
+            // (what the import didn't take: a cancelled add's)
+            self.store.forget_probed(&paths);
+            kept_keys
+        });
         self.listed = keys;
     }
 
@@ -421,9 +500,13 @@ impl BucketAdd {
     pub fn finish(mut self, s: &mut Session) -> Result<Value> {
         let store = self.store.clone();
         let keys = std::mem::replace(&mut self.listed, Ok(Vec::new()))?;
+        let needs_download = json!({
+            "files": self.needs_download.iter().map(|(key, size)| json!({"key": key, "size": size})).collect::<Vec<_>>(),
+            "bytes": self.needs_download.iter().map(|(_, size)| *size).sum::<u64>(),
+        });
         let Some(prepared) = self.import.take() else {
             self.task = None;
-            return Ok(json!({"imported": [], "duplicates": [], "failed": [], "files": [], "routes": {}}));
+            return Ok(json!({"imported": [], "duplicates": [], "failed": [], "files": [], "routes": {}, "needsDownload": needs_download}));
         };
         let paths: Vec<String> = keys.iter().map(|k| Location::new(&self.r.id, k).to_path()).collect();
         let undo0 = s.undo.len();
@@ -475,6 +558,7 @@ impl BucketAdd {
             "failed": failed,
             "files": files,
             "routes": routes,
+            "needsDownload": needs_download,
             "cancelled": cancelled,
         }))
     }
@@ -492,6 +576,10 @@ pub struct BucketFetch {
     fetched: Vec<Value>,
     local: Vec<u64>,
     failed: Vec<Value>,
+    /// `allowDownloads`: the person agreed to the downloads.
+    agreed: bool,
+    /// Why nothing was downloaded: more than this computer downloads without asking, and nobody agreed.
+    refused: Option<String>,
 }
 
 impl BucketFetch {
@@ -501,12 +589,31 @@ impl BucketFetch {
         let (inside, outside) = bucket_targets(s, p)?;
         let task = s.activity.start("bucketFetch", "Downloading originals", crate::activity::Cancel::Yes);
         let cancel = task.cancel_flag().unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-        Ok(BucketFetch { store, inside, outside, task: Some(task), cancel, fetched: Vec::new(), local: Vec::new(), failed: Vec::new() })
+        Ok(BucketFetch {
+            store,
+            inside,
+            outside,
+            task: Some(task),
+            cancel,
+            fetched: Vec::new(),
+            local: Vec::new(),
+            failed: Vec::new(),
+            agreed: downloads_agreed(p),
+            refused: None,
+        })
     }
 
     /// The downloads, on any thread.
     pub fn run(&mut self) {
         let Some(task) = self.task.as_ref() else { return };
+        let paths: Vec<String> = self.inside.iter().map(|(_, path)| path.clone()).collect();
+        let _agreed = match self.store.confirm_downloads(&paths, self.agreed) {
+            Ok(a) => a,
+            Err(e) => {
+                self.refused = Some(e);
+                return;
+            }
+        };
         let n = self.inside.len() as u64;
         for (i, (id, path)) in self.inside.iter().enumerate() {
             if self.cancel.load(Ordering::Relaxed) {
@@ -529,13 +636,16 @@ impl BucketFetch {
         }
     }
 
-    /// `bucket.fetch`'s answer, on the session's thread.
-    pub fn finish(mut self, s: &mut Session) -> Value {
+    /// `bucket.fetch`'s answer, on the session's thread; its refusal when the downloads need the person's agreement.
+    pub fn finish(mut self, s: &mut Session) -> Result<Value> {
         self.task = None;
+        if let Some(e) = self.refused.take() {
+            return Err(bucket_error("bucket.fetch", e));
+        }
         // (what the availability probe answered for them is stale now)
         let probe = s.media.availability.probe();
         s.media.availability.set_probe(probe);
-        json!({"fetched": self.fetched, "alreadyLocal": self.local, "failed": self.failed, "notInBucket": self.outside})
+        Ok(json!({"fetched": self.fetched, "alreadyLocal": self.local, "failed": self.failed, "notInBucket": self.outside}))
     }
 }
 
@@ -1103,7 +1213,7 @@ fn status(s: &mut Session, p: &Value) -> Result<Value> {
 fn fetch(s: &mut Session, p: &Value) -> Result<Value> {
     let mut job = BucketFetch::new(s, p)?;
     job.run();
-    Ok(job.finish(s))
+    job.finish(s)
 }
 
 fn evict(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1152,34 +1262,23 @@ fn cache(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("reset").and_then(Value::as_bool) == Some(true) {
         changed = Some(None);
     }
-    let mut thumbs: Option<Option<u64>> = None;
-    if let Some(v) = p.get("thumbnailDownloadMb") {
-        thumbs = Some(if v.is_null() {
+    let mut unprompted: Option<Option<u64>> = None;
+    if let Some(v) = p.get("maxUnpromptedDownloadMb") {
+        unprompted = Some(if v.is_null() {
             None
         } else {
-            Some(v.as_u64().ok_or_else(|| bad(C, "`thumbnailDownloadMb` must be a whole number of MB, or null"))?)
+            Some(v.as_u64().ok_or_else(|| bad(C, "`maxUnpromptedDownloadMb` must be a whole number of MB, or null"))?)
         });
     }
-    let mut budget: Option<Option<u64>> = None;
-    if let Some(v) = p.get("thumbnailBudgetMb") {
-        budget = Some(if v.is_null() {
-            None
-        } else {
-            Some(v.as_u64().ok_or_else(|| bad(C, "`thumbnailBudgetMb` must be a whole number of MB, or null"))?)
-        });
-    }
-    if changed.is_some() || thumbs.is_some() || budget.is_some() {
+    if changed.is_some() || unprompted.is_some() {
         // this computer's setting, never the library's (a shared library must not empty other libraries' downloads)
         let dir = machine.as_deref().ok_or_else(|| bad(C, "no settings folder on this computer to keep the limit in"))?;
         let mut settings = crate::bucket::machine::read_settings(dir);
         if let Some(mb) = changed {
             settings.cache_mb = mb;
         }
-        if let Some(mb) = thumbs {
-            settings.thumbnail_download_mb = mb;
-        }
-        if let Some(mb) = budget {
-            settings.thumbnail_budget_mb = mb;
+        if let Some(mb) = unprompted {
+            settings.max_unprompted_download_mb = mb;
         }
         crate::bucket::machine::write_settings(dir, &settings).map_err(|e| EngineError::Other(format!("{C}: {e}")))?;
         s.reload_buckets();
@@ -1189,14 +1288,9 @@ fn cache(s: &mut Session, p: &Value) -> Result<Value> {
     v["limitMb"] = json!(r.limit_bytes / (1 << 20));
     v["limitFrom"] = json!(crate::bucket::machine::cache_limit_mb(machine.as_deref(), host).1);
     v["usedMb"] = json!(mb(r.used_bytes));
-    let (thumb_mb, thumb_from) = crate::bucket::machine::thumbnail_download_mb(machine.as_deref());
-    v["thumbnailDownloadMb"] = json!(thumb_mb);
-    v["thumbnailDownloadFrom"] = json!(thumb_from);
-    let (budget_mb, budget_from) = crate::bucket::machine::thumbnail_budget_mb(machine.as_deref());
-    v["thumbnailBudgetMb"] = json!(budget_mb);
-    v["thumbnailBudgetFrom"] = json!(budget_from);
-    v["thumbnailSpentBytes"] = json!(store.thumbnail_budget().1);
-    v["thumbnailSpentMb"] = json!(mb(store.thumbnail_budget().1));
+    let (unprompted_mb, unprompted_from) = crate::bucket::machine::max_unprompted_download_mb(machine.as_deref());
+    v["maxUnpromptedDownloadMb"] = json!(unprompted_mb);
+    v["maxUnpromptedDownloadFrom"] = json!(unprompted_from);
     Ok(v)
 }
 
@@ -1295,7 +1389,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Photos from a Bucket",
             [],
             None,
-            "{ref, keys?: [object key], prefix?: default the reference's prefix, recursive?: false, preset?: presetId, keywords?: [..]} — adds the named objects (else the photo objects under prefix, one level unless recursive, at most 10000) as photos at bucket://<ref>/<key>, in place (import mode add: duplicates by path skipped, presets and keywords applied, one undo step), each described from part of it where possible: `header` (HEIF boxes) or `planned` (a raw's headers), else `whole` (the original downloaded into the cache); activity row bucketAdd (count, cancellable) → {imported: [id], duplicates: [{path, existing, reason}], restored: [id], failed: [{path, location, error}], files: [{key, path, location, id | null, route: header|planned|whole|null, bytes: fetched | null, size | null}], routes: {header|planned|whole: {files, bytes, objectBytes}}, cancelled: bool}",
+            "{ref, keys?: [object key], prefix?: default the reference's prefix, recursive?: false, preset?: presetId, keywords?: [..], allowDownloads?: bool} — adds the named objects (else the photo objects under prefix, one level unless recursive, at most 10000) as photos at bucket://<ref>/<key>, in place (import mode add: duplicates by path skipped, presets and keywords applied, one undo step), each described from part of it where possible (ranged reads, done first for every object): `header` (HEIF boxes) or `planned` (a raw's headers), else `whole` (the original downloaded into the cache). When the objects that need a whole download add up to more than this computer downloads without asking (bucket.cache maxUnpromptedDownloadMb, default 500 MB) and allowDownloads isn't true, they are neither downloaded nor added: they come back in needsDownload and the rest is added; activity row bucketAdd (count, cancellable) → {imported: [id], duplicates: [{path, existing, reason}], restored: [id], failed: [{path, location, error}], files: [{key, path, location, id | null, route: header|planned|whole|null, bytes: fetched | null, size | null}], routes: {header|planned|whole: {files, bytes, objectBytes}}, needsDownload: {files: [{key, size}], bytes} (left out: call again with these keys and allowDownloads: true), cancelled: bool}",
             has_bucket,
             add
         ),
@@ -1331,7 +1425,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Download Originals",
             [],
             None,
-            "{ids?: default the selection} — downloads the originals of the photos in a bucket into the local cache now, one after another (each with an activity row bucketDownload in bytes, cancellable; an outer row bucketFetch counts photos); waits until done → {fetched: [{id, bytes, ms}], alreadyLocal: [id], failed: [{id, error}], notInBucket: [id]}",
+            "{ids?: default the selection, allowDownloads?: bool} — downloads the originals of the photos in a bucket into the local cache now, one after another (each with an activity row bucketDownload in bytes, cancellable; an outer row bucketFetch counts photos); waits until done. When those not on this computer add up to more than this computer downloads without asking (bucket.cache maxUnpromptedDownloadMb, default 500 MB) and allowDownloads isn't true, nothing is downloaded and the error is `bucket.fetch: the originals need to be downloaded in full first: confirm the download (N originals, B bytes)` → {fetched: [{id, bytes, ms}], alreadyLocal: [id], failed: [{id, error}], notInBucket: [id]}",
             has_bucket,
             fetch
         ),
@@ -1349,7 +1443,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Originals Cache",
             [],
             None,
-            "{limitMb?: whole MB (default 20000), reset?: bool (the default limit), thumbnailDownloadMb?: whole MB | null (the largest original a grid thumbnail with no stored thumbnail and no ranged route may download whole, in the background; default 64, 0 = never, null = the default), thumbnailBudgetMb?: whole MB | null (what grid thumbnails may download whole in one session; default 2048, 0 = nothing, null = the default; spent, a thumbnail that needs a download is not downloaded)} — with any, saved as this computer's setting (bucket-settings.json in its settings folder; never in a library: $LIGHTCRAFT_BUCKET_CACHE_MB overrides it) and applied (downloaded originals over the limit are evicted, least recently used first). The folder is this machine's ($LIGHTCRAFT_BUCKET_CACHE_DIR, else bucket-originals in its cache folder), never a library's; one with other files in it is refused (error) → {dir: path | null, limitBytes, usedBytes, files, pinned, limitMb, usedMb, limitFrom: env|settings|default, thumbnailDownloadMb, thumbnailDownloadFrom: settings|default, thumbnailBudgetMb, thumbnailBudgetFrom: settings|default, thumbnailSpentBytes, thumbnailSpentMb (downloaded for grid thumbnails this session), error?: why the folder is not in use}",
+            "{limitMb?: whole MB (default 20000), reset?: bool (the default limit), maxUnpromptedDownloadMb?: whole MB | null (the most bytes of whole originals one action may start downloading without the person agreeing first: bucket.add, bucket.fetch, an export, a build, opening a photo; a grid thumbnail with no stored thumbnail and no ranged route downloads its original in the background only when it is no larger; ranged reads never count; default 500, 0 = always ask, null = the default)} — with any, saved as this computer's setting (bucket-settings.json in its settings folder; never in a library: $LIGHTCRAFT_BUCKET_CACHE_MB overrides limitMb) and applied (downloaded originals over the limit are evicted, least recently used first). The folder is this machine's ($LIGHTCRAFT_BUCKET_CACHE_DIR, else bucket-originals in its cache folder), never a library's; one with other files in it is refused (error) → {dir: path | null, limitBytes, usedBytes, files, pinned, limitMb, usedMb, limitFrom: env|settings|default, maxUnpromptedDownloadMb, maxUnpromptedDownloadFrom: settings|default, error?: why the folder is not in use}",
             has_bucket,
             cache
         ),

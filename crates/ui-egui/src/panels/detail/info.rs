@@ -393,6 +393,11 @@ pub(crate) fn bucket_pill(
         (_, Some(Sentinel::Remote)) => {
             (crate::i18n::tr("Original in the bucket · Download Original").to_string(), Some(crate::i18n::tr("Download Original")))
         }
+        // (larger than this computer downloads without asking: Download Original asks)
+        (_, Some(Sentinel::Confirm { bytes, .. })) => (
+            crate::i18n::tr_format!("Original in the bucket ({size}) · Download Original", size = crate::bucket::size_text(bytes)),
+            Some(crate::i18n::tr("Download Original")),
+        ),
         _ => return false,
     };
     let caution = action.is_some();
@@ -402,7 +407,11 @@ pub(crate) fn bucket_pill(
     let out = super::host::target(ui, ("loupe-bucket", photo.id.0), r, if action.is_some() { spec } else { spec.hover_only() });
     crate::widgets::announce_live(&out.response);
     if action.is_some() && out.clicked() {
-        crate::bucket::try_again(app, photo);
+        if matches!(why, Some(Sentinel::Confirm { .. })) {
+            crate::bucket::download(app, ui.ctx(), &[photo.id], false);
+        } else {
+            crate::bucket::try_again(app, photo);
+        }
     }
     true
 }

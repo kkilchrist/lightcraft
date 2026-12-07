@@ -34,9 +34,31 @@ pub struct NameEdit {
     pub fresh: bool,
 }
 
+/// What a confirmed [`Dialog::ConfirmDownloads`] goes on with.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "then", rename_all = "camelCase")]
+pub enum DownloadsThen {
+    /// Run command `id` again with `params` and `allowDownloads: true` (an export, a build, a command that reads
+    /// originals).
+    Command { id: String, params: serde_json::Value },
+    /// Download the originals of photos `ids` (Download Original, the loupe), building their Smart Previews after
+    /// with `smart`.
+    Download { ids: Vec<u64>, smart: bool },
+    /// Add objects `keys` of bucket reference `reference` to the library (`bucket.add`): the ones that can only be
+    /// described from the whole file.
+    Add { reference: String, keys: Vec<String> },
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Dialog {
+    /// An action would download `files` originals from a bucket in full, `bytes` in all, more than this computer
+    /// downloads without asking (`bucket.cache {maxUnpromptedDownloadMb}`): Download goes on with `then`.
+    ConfirmDownloads {
+        files: usize,
+        bytes: u64,
+        then: DownloadsThen,
+    },
     /// File ▸ Connect Bucket… (`dialog.connectBucket`, [`crate::dialogs::connect_bucket`]): a name for the connection
     /// (the reference's id), the credentials profiles it reads and uploads with (empty: none) and the folder in the
     /// bucket (empty: all of it).

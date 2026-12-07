@@ -3,8 +3,8 @@
 //! section itself (loading, empty, the reason it failed with Try Again), and a Connect Bucket… row.
 //!
 //! A folder's photos join the library in place with Add to My Photos (the photos that folder holds directly, as
-//! `bucket.add` takes them): the import runs in the background, as an import of local files does, with its row on
-//! the activity stack. A folder that holds library photos shows them when it is chosen (the `libraryFolder` source
+//! `bucket.add` takes them): the add runs in the background in `bucket.add`'s steps, with its row on the activity
+//! stack, and asks before it downloads more whole originals than this computer does without asking. A folder that holds library photos shows them when it is chosen (the `libraryFolder` source
 //! at its `bucket://` location); one that holds none opens instead, so its Add row is in reach.
 
 use std::collections::HashMap;
@@ -463,8 +463,9 @@ fn retry(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, prefix: Option<
     ctx.request_repaint();
 }
 
-/// Add the photos folder `prefix` holds directly (as listed) to the library where they are, in the background: the
-/// import's row on the activity stack counts them and stops it. Photos already in the library are left out.
+/// Add the photos folder `prefix` holds directly (as listed) to the library where they are, in the background
+/// ([`crate::bucket::add_keys`]): its row on the activity stack counts them and stops it. Photos already in the
+/// library are left out.
 pub(crate) fn add_folder(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, prefix: &str) {
     let Listed::Ready(l) = listing(ctx, app, id, prefix) else {
         app.toast(ctx, crate::i18n::tr("The folder is still being listed"));
@@ -472,13 +473,14 @@ pub(crate) fn add_folder(app: &mut LightcraftApp, ctx: &egui::Context, id: &str,
     };
     let have: std::collections::HashSet<String> =
         app.session.catalog.photos().filter(|p| p.in_library()).filter_map(|p| crate::bucket::path_of(p).map(str::to_string)).collect();
-    let paths: Vec<String> =
-        l.photos.iter().map(|k| lightcraft_engine::bucket::Location::new(id, k).to_path()).filter(|p| !have.contains(p)).collect();
-    if paths.is_empty() {
+    let keys: Vec<String> = l.photos.iter().filter(|k| !have.contains(&lightcraft_engine::bucket::Location::new(id, k).to_path())).cloned().collect();
+    if keys.is_empty() {
         app.toast(ctx, crate::i18n::tr("Every photo in this folder is in My Photos already"));
         return;
     }
-    if let Err(e) = crate::import::start_paths(app, paths) {
+    // (as `bucket.add`: every photo is described by ranged reads first, and the ones that need their whole original
+    // are asked about when they add up to more than this computer downloads without asking)
+    if let Err(e) = crate::bucket::add_keys(app, id, keys, false) {
         app.toast(ctx, e);
     }
 }

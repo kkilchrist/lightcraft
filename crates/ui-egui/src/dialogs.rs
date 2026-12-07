@@ -881,6 +881,7 @@ fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
         Dialog::LightroomDestination { .. } => "Import Lightroom Catalog",
         Dialog::ConnectBucket { .. } => "Connect Bucket",
         Dialog::DisconnectBucket { .. } => "Disconnect Bucket",
+        Dialog::ConfirmDownloads { .. } => "Download Originals",
         Dialog::ImportToBucket { .. } => "Import to Bucket",
         Dialog::BucketUploads => "Bucket Uploads",
         Dialog::LensDatabase { .. } => "Lens Profiles",
@@ -1012,6 +1013,7 @@ fn fixed_ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> &'s
         d @ Dialog::LightroomDestination { .. } => crate::lightroom_destination::ok_label(d),
         Dialog::ConnectBucket { .. } => "Connect",
         Dialog::DisconnectBucket { .. } => "Disconnect",
+        Dialog::ConfirmDownloads { .. } => "Download",
         Dialog::ImportToBucket { .. } => "Import",
         Dialog::Welcome { .. } => "",
         Dialog::LensDatabase { .. } => "Download",
@@ -2178,6 +2180,20 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
         d @ Dialog::ConnectBucket { .. } => connect_bucket::body(app, ui, t, confirm, d),
         d @ Dialog::ImportToBucket { .. } => import_to_bucket::body(app, ui, t, confirm, d),
         Dialog::BucketUploads => bucket_uploads::body(app, ui, t),
+        Dialog::ConfirmDownloads { files, bytes, then } => {
+            ui.label(crate::bucket::downloads_question(*files, *bytes));
+            let why = match then {
+                crate::state::DownloadsThen::Add { .. } => crate::i18n::tr(
+                    "These photos can't be described from part of the file, so adding them downloads each one whole. The others were added.",
+                ),
+                _ => crate::i18n::tr("They are kept on this computer in the downloaded originals, which Settings ▸ Performance limits."),
+            };
+            ui.label(egui::RichText::new(why).color(t.text_dim));
+            ui.label(
+                egui::RichText::new(crate::i18n::tr("How much is downloaded without asking is set in Settings ▸ Performance ▸ Bucket originals."))
+                    .color(t.text_dim),
+            );
+        }
         Dialog::DisconnectBucket { id, display, photos, uploads } => {
             ui.label(crate::i18n::tr_format!("Disconnect {display} from this library?", display = display));
             let kept = if *photos == 1 {

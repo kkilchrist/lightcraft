@@ -93,6 +93,11 @@ pub const BUCKET_OFFLINE: &str = "the bucket can't be reached";
 /// The error of a load whose download of the original from its bucket was cancelled (the activity stack's cancel).
 pub const BUCKET_CANCELLED: &str = "the download of the original was cancelled";
 
+/// The start of the refusal of an action that would download more whole originals than this computer allows without
+/// the person agreeing first ([`crate::bucket::confirm_text`] adds how many and how many bytes; the same action with
+/// `allowDownloads: true` goes ahead). Frontends match on it with [`crate::bucket::confirm_of`].
+pub const BUCKET_CONFIRM: &str = "the originals need to be downloaded in full first: confirm the download";
+
 /// `img` shrunk to fit `max_w × max_h` with a Lanczos filter (see [`RenderJob::display_fit`]).
 pub fn fit_for_display(img: &Rgba8, max_w: usize, max_h: usize) -> Rgba8 {
     use lightcraft_raster::resample::{Filter, fit};

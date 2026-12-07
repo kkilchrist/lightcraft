@@ -259,6 +259,7 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
         d @ Dialog::LightroomDestination { .. } => crate::lightroom_destination::confirm(app, d),
         d @ Dialog::ConnectBucket { .. } => super::connect_bucket::confirm(app, d),
         d @ Dialog::ImportToBucket { .. } => super::import_to_bucket::confirm(app, d),
+        Dialog::ConfirmDownloads { then, .. } => crate::bucket::downloads_confirmed(app, then),
         Dialog::DisconnectBucket { id, .. } => {
             let r = app.run("bucket.disconnect", json!({"ref": id}))?;
             // (what was listed of it is no longer shown)

@@ -378,7 +378,10 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                 ctx.request_repaint();
                 return started;
             }
+            // (a caller on the control channel gets a refusal as its answer: no dialog is opened for it)
+            app.ui.bucket.from_control = true;
             let r = app.run(id, params);
+            app.ui.bucket.from_control = false;
             ctx.request_repaint();
             wrap(r)
         }
@@ -599,7 +602,7 @@ pub fn default_export_dir() -> String {
 /// [`lightcraft_engine::export::ExportOptions::from_json`], plus `dir` (output folder) or `path`
 /// (exact output file, single photo), `ids` (default: the selection, else the active photo).
 pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
-    use lightcraft_engine::export::{Destination, ExportOptions, export_batch};
+    use lightcraft_engine::export::{Destination, ExportOptions};
     let p = &app.session.export_params(p)?;
     // the format follows `path` (JPEG when it names none), and `bitDepth` is checked against it
     let opts = ExportOptions::from_params(p).map_err(|e| e.to_string())?;
@@ -647,11 +650,20 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
     let after = app.session.after_export(&opts)?;
     let background = p.get("background").and_then(Value::as_bool).unwrap_or(false) && app.services.write_shared.is_some();
     let out = if background {
-        let items = lightcraft_engine::export::prepare_batch(&mut app.session, &ids, &opts)?;
+        let items = lightcraft_engine::export::prepare_batch_agreed(&mut app.session, &ids, &opts, lightcraft_engine::bucket::downloads_agreed(p))?;
         crate::export_task::start(app, items, opts, to, after)?
     } else {
         let w = app.services.write.as_mut().ok_or("no writer")?;
-        let files = export_batch(&mut app.session, &ids, &opts, &to, &mut |path, bytes| w(path, bytes), &|path| std::path::Path::new(path).exists())?;
+        let agreed = lightcraft_engine::bucket::downloads_agreed(p);
+        let files = lightcraft_engine::export::export_batch_agreed(
+            &mut app.session,
+            &ids,
+            &opts,
+            &to,
+            &mut |path, bytes| w(path, bytes),
+            &|path| std::path::Path::new(path).exists(),
+            agreed,
+        )?;
         let mut out = json!({"files": files});
         // Photos may take minutes (and waits for the permission prompt): in the desktop app on a
         // worker, never on this (UI) thread; the app announces the outcome and

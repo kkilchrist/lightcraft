@@ -69,7 +69,7 @@ impl Headless {
     /// (see `lightcraft_engine::export::ExportOptions::from_json`, plus `ids`, `dir`, `path`).
     /// With `path` and no `format`, the format follows the path's extension.
     fn export(&mut self, p: &Value) -> Result<Value, String> {
-        use lightcraft_engine::export::{Destination, ExportFormat, ExportOptions, Resize, prepare_batch, run_batch};
+        use lightcraft_engine::export::{Destination, ExportFormat, ExportOptions, Resize, run_batch};
         let p = &self.session.export_params_or(p, ExportFormat::Png)?;
         // PNG for a `path` that names no format; `bitDepth` is checked against the format written
         let mut opts = ExportOptions::from_params_or(p, ExportFormat::Png).map_err(|e| e.to_string())?;
@@ -90,7 +90,7 @@ impl Headless {
         let write = &mut lightcraft_engine::export::write_file;
         // Add to Apple Photos: refused before anything is written when it can't be done
         let after = self.session.after_export(&opts)?;
-        let items = prepare_batch(&mut self.session, &ids, &opts)?;
+        let items = lightcraft_engine::export::prepare_batch_agreed(&mut self.session, &ids, &opts, lightcraft_engine::bucket::downloads_agreed(p))?;
         let total = items.len();
         let mut hook = self.progress.take();
         let mut cancelled = false;

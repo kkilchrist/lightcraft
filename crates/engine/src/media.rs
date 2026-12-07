@@ -41,8 +41,8 @@ pub(crate) use cache::rendered_budget;
 pub(crate) use quick::embedded_thumb_key;
 pub use quick::{QuickJob, QuickSource, content_key, lens_key, source_info};
 pub use render::{
-    BUCKET_CANCELLED, BUCKET_OFFLINE, BUCKET_REMOTE, ONLINE_ONLY, RenderJob, RenderResult, ScreenFrame, develop, develop_reporting, fit_cached,
-    fit_for_display,
+    BUCKET_CANCELLED, BUCKET_CONFIRM, BUCKET_OFFLINE, BUCKET_REMOTE, ONLINE_ONLY, RenderJob, RenderResult, ScreenFrame, develop, develop_reporting,
+    fit_cached, fit_for_display,
 };
 #[cfg(test)]
 use settings_hash::SETTINGS_HASH_ENTRIES;
