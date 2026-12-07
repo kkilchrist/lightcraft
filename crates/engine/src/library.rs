@@ -392,10 +392,8 @@ struct PrefsFile {
     /// leniently: an entry that isn't a reference is skipped with a log line, never taking the rest with it.
     #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient_buckets")]
     buckets: Vec<crate::bucket::BucketRef>,
-    /// The limit of the local cache of bucket originals, in MB (missing: the default).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    bucket_cache_mb: Option<u64>,
-    // (the cache's folder is the machine's, never a library's: `bucket::cache_root`)
+    // (the cache's folder and its limit are the machine's, never a library's: `bucket::cache_root`,
+    // `bucket::machine`; a `bucketCacheMb` an older version wrote here is ignored, and dropped on the next write)
 }
 
 /// [`PrefsFile`]'s `buckets`: the entries that are bucket references with a valid id, each id once.
@@ -929,7 +927,6 @@ impl Session {
         }
         self.refresh_view();
         self.bucket_refs = prefs.buckets;
-        self.bucket_cache_mb = prefs.bucket_cache_mb;
         #[cfg(not(target_arch = "wasm32"))]
         self.reload_buckets();
         self.smart_previews_dir = prefs.smart_previews_dir.filter(|_| on_disk).map(PathBuf::from);
@@ -1474,7 +1471,6 @@ impl Session {
                 ids.into_iter().map(serde_json::Value::from).collect()
             },
             buckets: self.bucket_refs.clone(),
-            bucket_cache_mb: self.bucket_cache_mb,
         })
         .unwrap_or_default();
         let Some(lib) = self.library.as_mut() else { return Ok(()) };

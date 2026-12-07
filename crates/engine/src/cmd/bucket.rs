@@ -847,23 +847,26 @@ fn cache(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("dir").is_some() {
         return Err(bad(C, "the cache's folder is set per machine (LIGHTCRAFT_BUCKET_CACHE_DIR), not by a library"));
     }
-    let before = s.bucket_cache_mb;
-    let mut changed = false;
+    let (machine, host) = s.bucket_machine();
+    let mut changed: Option<Option<u64>> = None;
     if let Some(v) = p.get("limitMb") {
-        s.bucket_cache_mb = Some(v.as_u64().ok_or_else(|| bad(C, "`limitMb` must be a whole number of MB"))?);
-        changed = true;
+        changed = Some(Some(v.as_u64().ok_or_else(|| bad(C, "`limitMb` must be a whole number of MB"))?));
     }
     if p.get("reset").and_then(Value::as_bool) == Some(true) {
-        s.bucket_cache_mb = None;
-        changed = true;
+        changed = Some(None);
     }
-    if changed {
-        save_or_restore(s, |s| s.bucket_cache_mb = before)?;
+    if let Some(mb) = changed {
+        // this computer's setting, never the library's (a shared library must not empty other libraries' downloads)
+        let dir = machine.as_deref().ok_or_else(|| bad(C, "no settings folder on this computer to keep the limit in"))?;
+        let mut settings = crate::bucket::machine::read_settings(dir);
+        settings.cache_mb = mb;
+        crate::bucket::machine::write_settings(dir, &settings).map_err(|e| bad(C, e))?;
         s.reload_buckets();
     }
     let r = store.cache_report();
     let mut v = serde_json::to_value(&r).unwrap_or_default();
     v["limitMb"] = json!(r.limit_bytes / (1 << 20));
+    v["limitFrom"] = json!(crate::bucket::machine::cache_limit_mb(machine.as_deref(), host).1);
     v["usedMb"] = json!(mb(r.used_bytes));
     Ok(v)
 }
@@ -1008,7 +1011,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Originals Cache",
             [],
             None,
-            "{limitMb?: whole MB (default 20000), reset?: bool (the default limit)} — with either, saved in the library's prefs.json (bucketCacheMb) and applied (files over the limit are evicted, least recently used first). The folder is this machine's ($LIGHTCRAFT_BUCKET_CACHE_DIR, else bucket-originals in its cache folder), never a library's; one with other files in it is refused (error) → {dir: path | null, limitBytes, usedBytes, files, pinned, limitMb, usedMb, error?: why the folder is not in use}",
+            "{limitMb?: whole MB (default 20000), reset?: bool (the default limit)} — with either, saved as this computer's setting (bucket-settings.json in its settings folder; never in a library: $LIGHTCRAFT_BUCKET_CACHE_MB overrides it) and applied (downloaded originals over the limit are evicted, least recently used first). The folder is this machine's ($LIGHTCRAFT_BUCKET_CACHE_DIR, else bucket-originals in its cache folder), never a library's; one with other files in it is refused (error) → {dir: path | null, limitBytes, usedBytes, files, pinned, limitMb, usedMb, limitFrom: env|settings|default, error?: why the folder is not in use}",
             has_bucket,
             cache
         ),

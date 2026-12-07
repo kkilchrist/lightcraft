@@ -173,13 +173,19 @@ impl crate::Session {
         self.reload_buckets();
     }
 
+    /// This computer's folder for its own bucket files, and whether the host chose it ([`super::machine::machine_dir`]).
+    pub fn bucket_machine(&self) -> (Option<std::path::PathBuf>, bool) {
+        super::machine::machine_dir(self.bucket_machine_dir.as_deref(), self.bucket_cache_dir.as_deref())
+    }
+
     /// Hand the library's bucket references and cache settings to the session's store (after a library opened, or a
     /// reference or setting changed). No effect without [`crate::Session::with_bucket`].
     pub fn reload_buckets(&mut self) {
         let Some(store) = &self.bucket else { return };
         store.set_references(&self.bucket_refs);
         let dir = self.bucket_cache_dir.clone().or_else(super::cache_root);
-        store.configure_cache(dir, self.bucket_cache_mb.unwrap_or(super::cache::DEFAULT_LIMIT_MB));
+        let (machine, host) = self.bucket_machine();
+        store.configure_cache(dir, super::machine::cache_limit_mb(machine.as_deref(), host).0);
         // originals pinned for their upload resume (or wait, saying why) with this library's references
         if let Some(u) = &self.bucket_uploads {
             u.reload();

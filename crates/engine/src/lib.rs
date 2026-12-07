@@ -555,12 +555,14 @@ pub struct Session {
     /// The buckets this library reads originals from (`prefs.json` `buckets`; [`bucket`]). Kept on the web too, so
     /// a library saved there doesn't lose them.
     pub bucket_refs: Vec<bucket::BucketRef>,
-    /// The limit of the local cache of bucket originals, in MB (`prefs.json` `bucketCacheMb`; `None`: the default).
-    pub bucket_cache_mb: Option<u64>,
     /// The folder of that cache, as the host sets it (tests, an embedding app); `None`: [`bucket::cache_root`]
     /// (`$LIGHTCRAFT_BUCKET_CACHE_DIR`, else `bucket-originals` in the machine's cache folder). Never read from a
     /// library: a library is shared, and the cache folder is cleaned.
     pub bucket_cache_dir: Option<std::path::PathBuf>,
+    /// The folder of this computer's own bucket files (settings, approved references, originals waiting for their
+    /// upload), as the host sets it; `None`: [`bucket::machine::machine_dir`] decides (the settings folder, or
+    /// `bucket-machine` beside a cache folder the host chose).
+    pub bucket_machine_dir: Option<std::path::PathBuf>,
     /// Reads originals from buckets: installed by [`Session::with_bucket`], shared with the file hooks it wraps.
     #[cfg(not(target_arch = "wasm32"))]
     pub bucket: Option<Arc<bucket::BucketStore>>,
@@ -700,8 +702,8 @@ impl Session {
             #[cfg(not(target_arch = "wasm32"))]
             apple_photos_background: false,
             bucket_refs: Vec::new(),
-            bucket_cache_mb: None,
             bucket_cache_dir: None,
+            bucket_machine_dir: None,
             #[cfg(not(target_arch = "wasm32"))]
             bucket: None,
             #[cfg(not(target_arch = "wasm32"))]

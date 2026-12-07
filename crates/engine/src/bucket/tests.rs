@@ -330,15 +330,15 @@ fn bucket_prefs_round_trip() {
         write_profile: Some("b2-upload".into()),
     };
     r.s.bucket_refs.push(other);
-    r.s.bucket_cache_mb = Some(1234);
     r.s.save_prefs().unwrap();
-    let (refs, mb) = (r.s.bucket_refs.clone(), r.s.bucket_cache_mb);
+    let refs = r.s.bucket_refs.clone();
     // (the library is open in one session at a time)
     drop(std::mem::take(&mut r.s));
     // a library can't choose the folder that is cleaned as the cache, nor carry a prefix that climbs out
     let prefs_path = r.lib.join("Library").join("prefs.json");
     let mut prefs: Value = serde_json::from_slice(&std::fs::read(&prefs_path).unwrap()).unwrap();
     prefs["bucketCacheDir"] = json!(r.lib.join("victim").to_string_lossy());
+    prefs["bucketCacheMb"] = json!(0);
     prefs["buckets"]
         .as_array_mut()
         .unwrap()
@@ -346,7 +346,10 @@ fn bucket_prefs_round_trip() {
     std::fs::write(&prefs_path, serde_json::to_vec(&prefs).unwrap()).unwrap();
     let mut t = Session::new().with_fs();
     t.open_library(r.lib.join("Library"), false).unwrap();
-    assert_eq!((t.bucket_refs, t.bucket_cache_mb, t.bucket_cache_dir), (refs, mb, None));
+    assert_eq!((&t.bucket_refs, &t.bucket_cache_dir), (&refs, &None));
+    t.save_prefs().unwrap();
+    let saved: Value = serde_json::from_slice(&std::fs::read(&prefs_path).unwrap()).unwrap();
+    assert!(saved.get("bucketCacheMb").is_none(), "a library carries no cache limit: {saved}");
 }
 
 /// Where a reference's requests go is the credentials profile's to say: a library recording another bucket or
@@ -520,4 +523,30 @@ fn a_finished_download_is_held_before_another_can_evict_it() {
         }
     });
     assert_eq!(r.store.inflight_len(), 0);
+}
+
+/// The cache limit is this computer's: `bucket.cache {limitMb}` keeps it outside the library, and a library whose
+/// prefs.json says `bucketCacheMb: 0` (a shared or crafted one) evicts nothing when it opens.
+#[test]
+fn the_cache_limit_is_the_machines_and_a_library_cant_set_it() {
+    let mut r = rig("machine-limit");
+    r.fake.put("lib/kept.jpg", jpeg(48, 32, 1));
+    r.store.fetch(&path("lib/kept.jpg")).unwrap();
+    let c = r.s.execute("bucket.cache", &json!({"limitMb": 777})).unwrap();
+    assert_eq!((c["limitMb"].as_u64(), c["limitFrom"].as_str()), (Some(777), Some("settings")), "{c}");
+    let prefs_path = r.lib.join("Library").join("prefs.json");
+    let prefs = std::fs::read_to_string(&prefs_path).unwrap_or_default();
+    assert!(!prefs.contains("777"), "not in the library: {prefs}");
+    // a library that says 0
+    let mut prefs: Value = serde_json::from_str(&prefs).unwrap_or(json!({}));
+    prefs["bucketCacheMb"] = json!(0);
+    std::fs::write(&prefs_path, serde_json::to_vec(&prefs).unwrap()).unwrap();
+    let (store, cache) = (r.store.clone(), r.lib.join("cache"));
+    drop(std::mem::take(&mut r.s));
+    let mut t = Session::new().with_fs();
+    t.bucket_cache_dir = Some(cache);
+    t.install_bucket(store.clone());
+    t.open_library(r.lib.join("Library"), false).unwrap();
+    assert!(store.is_local(&path("lib/kept.jpg")), "nothing was evicted by the library's setting");
+    assert_eq!(t.execute("bucket.cache", &json!({})).unwrap()["limitMb"], 777);
 }

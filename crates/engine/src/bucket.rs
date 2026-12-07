@@ -24,6 +24,8 @@ mod cache;
 #[cfg(not(target_arch = "wasm32"))]
 mod hooks;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod machine;
+#[cfg(not(target_arch = "wasm32"))]
 mod object_store;
 #[cfg(not(target_arch = "wasm32"))]
 mod store;
