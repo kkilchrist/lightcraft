@@ -86,6 +86,12 @@ pub fn content_sha256(meta: &ObjectMeta, name: Option<&str>) -> Sha256Claim {
     }
 }
 
+/// The SHA-256 of `bytes` as `x-amz-checksum-sha256` carries it (base64).
+pub fn sha256_base64(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    base64_encode(&sha2::Sha256::digest(bytes))
+}
+
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// Standard base64 with padding.

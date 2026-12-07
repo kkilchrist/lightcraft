@@ -603,6 +603,35 @@ impl Client {
         }
     }
 
+    /// For the live smoke tests, which find out what a provider accepts: one signed `HEAD` of `key`, or `PUT` of the
+    /// file `body` as `key`, with the headers `extra` added as they are, whatever the provider's
+    /// [`crate::Capabilities`] say. Never retried. The answer's status and headers for a 2xx; any other status is the
+    /// error it would be anywhere else (with the service's code when the body gives one).
+    #[doc(hidden)]
+    pub fn probe(&self, key: &str, extra: &[(String, String)], body: Option<&Path>) -> Result<(u16, Vec<(String, String)>), Error> {
+        let (method, op) = if body.is_some() { ("PUT", OpKind::Put) } else { ("HEAD", OpKind::Head) };
+        let hashed = body.map(hash_file).transpose()?;
+        let payload = match (body, &hashed) {
+            (Some(path), Some((len, _))) => Body::File { path, len: *len, progress: None },
+            _ => Body::Empty,
+        };
+        let payload_hash = hashed.as_ref().map_or(EMPTY_SHA256, |(_, h)| h.as_str());
+        self.run(op, false, &self.never, |tally| {
+            let call = Call { headers: extra.to_vec(), body: &payload, payload_hash, ..Call::new(method, Some(key)) };
+            let mut r = self.send(tally, call, &self.never)?;
+            if !(200..300).contains(&r.status) {
+                return Err(self.fail(r, Some(key), tally));
+            }
+            let answer = (r.status, r.headers().to_vec());
+            if body.is_some() {
+                let _ = r.read_to_end(MAX_ERROR_BODY, &self.limits(&self.never));
+                tally.down += r.body_read;
+            }
+            self.pool.release(r);
+            Ok(answer)
+        })
+    }
+
     /// Upload `src` as `key`. The body is streamed from the file; its SHA-256 is computed first
     /// and signed (`x-amz-content-sha256`), so the service rejects the upload if the file changed
     /// in between. `metadata` becomes `x-amz-meta-<name>` (names: letters, digits, `-`, `_`;

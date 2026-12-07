@@ -5,6 +5,11 @@
 //!
 //! `cargo test -p lightcraft-bucket --test it live_ -- --ignored --nocapture --test-threads=1`
 //!
+//! The three `live_checksum…`, `live_wrong_checksum…` and `live_plain_head…` tests find out what each provider does
+//! with the additional-checksum headers (sent whatever `Capabilities` say). They write small new objects, never over
+//! one and never deleting, under `LIGHTCRAFT_LIVE_PREFIX` (default `_rig/checksum-test/`), and take the providers
+//! named in `LIGHTCRAFT_LIVE_PROVIDERS` (default `s3,b2,r2`).
+//!
 //! Only profile names, providers, statuses and error codes are printed: never a secret, key id or
 //! bucket name.
 
@@ -137,6 +142,139 @@ fn live_write_profiles() {
     }
     let _ = std::fs::remove_dir_all(&dir);
     report(&counters);
+}
+
+/// (write profile, read profile) of each provider asked for (`LIGHTCRAFT_LIVE_PROVIDERS`, default all three).
+fn providers() -> Vec<(&'static str, &'static str, &'static str)> {
+    let asked = std::env::var("LIGHTCRAFT_LIVE_PROVIDERS").unwrap_or_else(|_| "s3,b2,r2".into());
+    [("s3", "s3-upload", "s3-read"), ("b2", "b2-upload", "b2-read"), ("r2", "r2-write", "r2-read")]
+        .into_iter()
+        .filter(|(p, _, _)| asked.split(',').any(|a| a.trim() == *p))
+        .collect()
+}
+
+/// A key of this run's own under the test prefix (`LIGHTCRAFT_LIVE_PREFIX`): never one that exists.
+fn fresh_key(provider: &str, what: &str) -> String {
+    let prefix = std::env::var("LIGHTCRAFT_LIVE_PREFIX").unwrap_or_else(|_| "_rig/checksum-test/".into());
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    format!("{prefix}{provider}-{what}-{stamp}.bin")
+}
+
+/// About 1 KB of this run's own content, in a file.
+fn small_file(name: &str) -> (PathBuf, Vec<u8>) {
+    let dir = std::env::temp_dir().join(format!("lc-bucket-live-checksum-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let mut data = format!("lightcraft checksum probe {name} {stamp}\n").into_bytes();
+    data.extend((0..1000u32).map(|i| (i % 251) as u8));
+    let path = dir.join(name);
+    std::fs::write(&path, &data).unwrap();
+    (path, data)
+}
+
+fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+}
+
+/// A probe's status, or the error it was answered with (no secrets in any `Error`).
+fn status(r: &Result<(u16, Vec<(String, String)>), Error>) -> String {
+    match r {
+        Ok((status, _)) => format!("HTTP {status}"),
+        Err(Error::NotFound { .. }) => "404 NotFound".into(),
+        Err(_) => outcome(r),
+    }
+}
+
+/// `HEAD` of `key` with `x-amz-checksum-mode: ENABLED`, reported: the status, and which checksum headers came back.
+fn head_with_mode(c: &Client, who: &str, key: &str, ours: Option<&str>) -> Result<(u16, Vec<(String, String)>), Error> {
+    use lightcraft_bucket::{CHECKSUM_MODE, CHECKSUM_MODE_ENABLED, CHECKSUM_SHA256, CHECKSUM_TYPE};
+    let r = c.probe(key, &[(CHECKSUM_MODE.to_string(), CHECKSUM_MODE_ENABLED.to_string())], None);
+    let theirs = r.as_ref().ok().and_then(|(_, h)| header(h, CHECKSUM_SHA256).map(str::to_string));
+    let kind = r.as_ref().ok().and_then(|(_, h)| header(h, CHECKSUM_TYPE).map(str::to_string));
+    println!(
+        "{who}: HEAD with {CHECKSUM_MODE}: {CHECKSUM_MODE_ENABLED} -> {}; {CHECKSUM_SHA256} returned: {}; {CHECKSUM_TYPE}: {kind:?}; equals ours: {}",
+        status(&r),
+        theirs.is_some(),
+        match (&theirs, ours) {
+            (Some(t), Some(o)) => (t == o).to_string(),
+            _ => "n/a".into(),
+        }
+    );
+    r
+}
+
+/// What each provider does with an upload that carries its SHA-256 and a `HEAD` that asks for checksums. Nothing is
+/// asserted of the provider: the lines printed are the result. One provider's failure doesn't hide the others'.
+#[test]
+#[ignore = "live: needs the credentials file and network; writes one new ~1 KB object per provider under LIGHTCRAFT_LIVE_PREFIX"]
+fn live_checksum_roundtrip() {
+    use lightcraft_bucket::CHECKSUM_SHA256;
+    let counters = Arc::new(Counters::new());
+    for (provider, write, read) in providers() {
+        let ran = std::panic::catch_unwind(|| {
+            let (w, r) = (client(write, &counters), client(read, &counters));
+            let (src, data) = small_file(&format!("{provider}-roundtrip"));
+            let ours = lightcraft_bucket::sha256_base64(&data);
+            let key = fresh_key(provider, "roundtrip");
+            let put = w.probe(&key, &[(CHECKSUM_SHA256.to_string(), ours.clone())], Some(&src));
+            let echoed = put.as_ref().ok().and_then(|(_, h)| header(h, CHECKSUM_SHA256)).map(|v| v == ours);
+            println!("{write}: PUT with {CHECKSUM_SHA256} -> {}; the answer repeats it: {echoed:?}", status(&put));
+            head_with_mode(&r, read, &key, Some(&ours)).ok();
+        });
+        if ran.is_err() {
+            println!("{provider}: not run to its end (see the panic above)");
+        }
+    }
+}
+
+/// What each provider does with an upload whose `x-amz-checksum-sha256` is not its body's: a conforming one answers
+/// 400 `BadDigest` and keeps no object. Printed, not asserted.
+#[test]
+#[ignore = "live: needs the credentials file and network; may write one new ~1 KB object per provider under LIGHTCRAFT_LIVE_PREFIX"]
+fn live_wrong_checksum_is_refused() {
+    use lightcraft_bucket::CHECKSUM_SHA256;
+    let counters = Arc::new(Counters::new());
+    for (provider, write, read) in providers() {
+        let ran = std::panic::catch_unwind(|| {
+            let (w, r) = (client(write, &counters), client(read, &counters));
+            let (src, _) = small_file(&format!("{provider}-wrong"));
+            let wrong = lightcraft_bucket::sha256_base64(b"not the body");
+            let key = fresh_key(provider, "wrong");
+            let put = w.probe(&key, &[(CHECKSUM_SHA256.to_string(), wrong)], Some(&src));
+            println!("{write}: PUT with a wrong {CHECKSUM_SHA256} -> {}", status(&put));
+            let there = r.probe(&key, &[], None);
+            let verdict = match (&put, &there) {
+                (Err(_), Err(Error::NotFound { .. })) => "REFUSED, no object",
+                (Err(_), Ok(_)) => "REFUSED BUT AN OBJECT EXISTS",
+                (Ok(_), Ok(_)) => "ACCEPTED: the header is not checked",
+                (Ok(_), Err(Error::NotFound { .. })) => "ANSWERED 2xx BUT NO OBJECT",
+                _ => "the lookup after it failed",
+            };
+            println!("{read}: HEAD of that key -> {} => {verdict}", status(&there));
+        });
+        if ran.is_err() {
+            println!("{provider}: not run to its end (see the panic above)");
+        }
+    }
+}
+
+/// What each provider answers a `HEAD` of an existing object (`_rig/test.txt`) that asks for checksums: an error
+/// status here means the header must never be sent there. Printed, not asserted.
+#[test]
+#[ignore = "live: needs the credentials file and network"]
+fn live_plain_head_has_no_checksum_error() {
+    let counters = Arc::new(Counters::new());
+    for (provider, _, read) in providers() {
+        let ran = std::panic::catch_unwind(|| {
+            let r = client(read, &counters);
+            let plain = r.probe("_rig/test.txt", &[], None);
+            println!("{read}: HEAD without the header -> {}", status(&plain));
+            head_with_mode(&r, read, "_rig/test.txt", None).ok();
+        });
+        if ran.is_err() {
+            println!("{provider}: not run to its end (see the panic above)");
+        }
+    }
 }
 
 fn report(counters: &Counters) {
