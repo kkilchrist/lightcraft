@@ -172,9 +172,10 @@ fn a_bucket_that_reports_another_size_or_md5_fails_verification() {
     let r = up.upload_file(&sources[0], &|_, _| {}, &AtomicBool::new(false));
     assert!(matches!(&r, Err(UploadError::Verify { what, .. }) if what.contains("bytes")), "{r:?}");
     s.state.truncate_puts.store(false, Ordering::SeqCst);
+    // an ETag of an MD5's shape that isn't the file's (an encrypted bucket's) isn't a failure: verified another way
     *s.state.lie_etag.lock().unwrap() = Some("0123456789abcdef0123456789abcdef".into());
-    let r = up.upload_file(&sources[1], &|_, _| {}, &AtomicBool::new(false));
-    assert!(matches!(&r, Err(UploadError::Verify { what, .. }) if what.contains("MD5")), "{r:?}");
+    let r = up.upload_file(&sources[1], &|_, _| {}, &AtomicBool::new(false)).unwrap();
+    assert!(r.verified && r.check != Check::Md5, "{r:?}");
     // a run with failed files still lists what is in the bucket, and reports the failures
     *s.state.lie_etag.lock().unwrap() = None;
     let r = up.run(&sources, &none, &AtomicBool::new(false));
@@ -317,4 +318,33 @@ fn an_object_without_an_md5_etag_is_verified_by_its_hash_or_read_back() {
     other[10] ^= 0xff;
     s.put(&key, &other);
     assert!(matches!(up.upload_file(&sources[2], &|_, _| {}, &AtomicBool::new(false)), Err(UploadError::Conflict { .. })));
+}
+
+/// An object already at a file's key is the file only when its ETag is the file's MD5 or its bytes read back as the
+/// file: metadata on it is whatever its writer put, so a same-size object claiming the file's SHA-256 is a conflict.
+/// One whose ETag is an MD5's shape but not an MD5 (an encrypted bucket's) is read back, never a conflict by itself.
+#[test]
+fn an_object_found_at_the_key_is_trusted_only_by_its_md5_or_its_bytes() {
+    let s = Server::start();
+    *s.state.etag_of.lock().unwrap() = Some(|b: &[u8]| format!("opaque-{}", b.len()));
+    let c = client(&s);
+    let dir = tmp("planted");
+    let sources = files(&dir);
+    let up = Uploader::new(&c, Some(&c), opts(false)).unwrap();
+    // planted: other bytes of the same size, carrying the file's content-sha256
+    let h = hash_file(&sources[0].path, &AtomicBool::new(false)).unwrap();
+    let key = up.key_for(&h.sha256, &sources[0].name);
+    let mut other = std::fs::read(&sources[0].path).unwrap();
+    other[7] ^= 0xff;
+    s.put(&key, &other);
+    s.state.objects.lock().unwrap().get_mut(&key).unwrap().meta.push(("content-sha256".into(), h.sha256.clone()));
+    let r = up.upload_file(&sources[0], &|_, _| {}, &AtomicBool::new(false));
+    assert!(matches!(r, Err(UploadError::Conflict { .. })), "{r:?}");
+    // the file itself, with an ETag of MD5's shape that isn't its MD5
+    let h = hash_file(&sources[1].path, &AtomicBool::new(false)).unwrap();
+    let key = up.key_for(&h.sha256, &sources[1].name);
+    s.put(&key, &std::fs::read(&sources[1].path).unwrap());
+    s.state.objects.lock().unwrap().get_mut(&key).unwrap().etag = "fedcba9876543210fedcba9876543210".into();
+    let found = up.upload_file(&sources[1], &|_, _| {}, &AtomicBool::new(false)).unwrap();
+    assert_eq!((found.outcome, found.check, found.verified), (Outcome::Skipped, Check::ReadBack, true));
 }

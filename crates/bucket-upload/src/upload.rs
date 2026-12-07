@@ -59,7 +59,8 @@ const READ_BACK_CHUNK: u64 = 8 << 20;
 pub enum Check {
     /// Its ETag is an MD5, and the file's.
     Md5,
-    /// Its `content-sha256` metadata is the file's SHA-256.
+    /// Its `content-sha256` metadata is the file's SHA-256 (only for an object this upload just sent: metadata on an
+    /// object found there is whatever its writer put).
     Sha256Metadata,
     /// It was read back and hashed: the file's SHA-256.
     ReadBack,
@@ -262,7 +263,7 @@ impl<'a> Uploader<'a> {
             check,
         };
         if let Some(meta) = self.look_up(key)? {
-            let check = self.same_object(key, &meta, hashed, conflict)?;
+            let check = self.same_object(key, &meta, hashed, false, conflict)?;
             return Ok(done(Outcome::Skipped, Some(meta.etag), check));
         }
         let metadata = object_metadata(&src.name, src.captured.as_deref(), &hashed.sha256);
@@ -285,7 +286,7 @@ impl<'a> Uploader<'a> {
             Err(Error::PreconditionFailed { .. }) => {
                 return match self.look_up(key)? {
                     Some(meta) => {
-                        let check = self.same_object(key, &meta, hashed, conflict)?;
+                        let check = self.same_object(key, &meta, hashed, false, conflict)?;
                         Ok(done(Outcome::Skipped, Some(meta.etag), check))
                     }
                     None if self.reader.is_none() => Ok(done(Outcome::Skipped, None, Check::SizeOnly)),
@@ -294,15 +295,14 @@ impl<'a> Uploader<'a> {
             }
             Err(e) => return Err(UploadError::bucket(key, e)),
         };
-        let put_md5 = put.etag.as_deref().is_some_and(is_md5_etag);
-        if put_md5 && put.etag.as_deref().is_some_and(|e| !e.eq_ignore_ascii_case(&hashed.md5)) {
-            return Err(UploadError::Verify { key: key.to_string(), what: "the ETag of the upload isn't the file's MD5".into() });
-        }
+        // (an ETag of an MD5's shape that isn't the file's MD5 isn't a mismatch by itself: an encrypted bucket's ETags
+        // look so; the object is then read back)
+        let put_md5 = put.etag.as_deref().is_some_and(|e| is_md5_etag(e) && e.trim_matches('"').eq_ignore_ascii_case(&hashed.md5));
         if self.reader.is_none() {
             return Ok(done(Outcome::Uploaded, put.etag, if put_md5 { Check::Md5 } else { Check::SizeOnly }));
         }
         let meta = self.look_up(key)?.ok_or_else(|| UploadError::Verify { key: key.to_string(), what: "not found after the upload".into() })?;
-        let check = self.same_object(key, &meta, hashed, verify)?;
+        let check = self.same_object(key, &meta, hashed, true, verify)?;
         let check = if check == Check::SizeOnly
             && put_md5
             && put.etag.as_deref().is_some_and(|e| e.trim_matches('"').eq_ignore_ascii_case(meta.etag.trim_matches('"')))
@@ -314,26 +314,26 @@ impl<'a> Uploader<'a> {
         Ok(done(Outcome::Uploaded, Some(meta.etag), check))
     }
 
-    /// Whether the object `meta` describes holds the file `hashed` describes: its size, then its MD5 ETag, else its
-    /// `content-sha256` metadata, else (up to [`Options::read_back_limit`]) its bytes read back and hashed. A
-    /// mismatch is an error made by `make`; [`Check::SizeOnly`] when nothing but the size could be compared.
+    /// Whether the object `meta` describes holds the file `hashed` describes: its size, then its ETag when that is
+    /// the file's MD5, else (only for the object this upload sent: `own`) its `content-sha256` metadata, else (up to
+    /// [`Options::read_back_limit`]) its bytes read back and hashed. An ETag of MD5's shape that differs is read back
+    /// too (an encrypted bucket's ETags aren't MD5s). A mismatch is an error made by `make`; [`Check::SizeOnly`] when
+    /// nothing but the size could be compared.
     fn same_object(
         &self,
         key: &str,
         meta: &ObjectMeta,
         hashed: &Hashed,
+        own: bool,
         make: fn(key: String, what: String) -> UploadError,
     ) -> Result<Check, UploadError> {
         if meta.size != hashed.size {
             return Err(make(key.to_string(), format!("{} bytes, not {}", meta.size, hashed.size)));
         }
-        if is_md5_etag(&meta.etag) {
-            if !meta.etag.trim_matches('"').eq_ignore_ascii_case(&hashed.md5) {
-                return Err(make(key.to_string(), "an ETag that isn't the file's MD5".into()));
-            }
+        if is_md5_etag(&meta.etag) && meta.etag.trim_matches('"').eq_ignore_ascii_case(&hashed.md5) {
             return Ok(Check::Md5);
         }
-        if let Some((_, sha)) = meta.metadata.iter().find(|(n, _)| n.eq_ignore_ascii_case("content-sha256")) {
+        if own && let Some((_, sha)) = meta.metadata.iter().find(|(n, _)| n.eq_ignore_ascii_case("content-sha256")) {
             if !sha.trim().eq_ignore_ascii_case(&hashed.sha256) {
                 return Err(make(key.to_string(), "its content-sha256 isn't the file's".into()));
             }
