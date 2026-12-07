@@ -148,6 +148,10 @@ pub struct PutOptions<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PutResult {
     pub etag: Option<String>,
+    /// The SHA-256 (lower-case hex) the service says it checked the body against and keeps with the object: the
+    /// answer's `x-amz-checksum-sha256`, when the upload carried one ([`PutOptions::checksum_sha256`]) and the service
+    /// repeats it.
+    pub checksum_sha256: Option<String>,
 }
 
 /// Largest XML body read (a list page of 1000 long keys is well under 1 MiB).
@@ -686,11 +690,15 @@ impl Client {
                 return Err(self.fail(r, Some(key), tally));
             }
             let etag = r.header("etag").map(xml::unquote_etag);
+            let checksum_sha256 = r
+                .header(crate::CHECKSUM_SHA256)
+                .filter(|_| opts.checksum_sha256)
+                .and_then(|v| crate::checksum::provider_sha256(v, r.header(crate::CHECKSUM_TYPE)));
             let mut r = r;
             let _ = r.read_to_end(MAX_ERROR_BODY, &self.limits(cancel));
             tally.down += r.body_read;
             self.pool.release(r);
-            Ok(PutResult { etag })
+            Ok(PutResult { etag, checksum_sha256 })
         })
     }
 }

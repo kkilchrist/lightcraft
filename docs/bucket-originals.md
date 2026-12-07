@@ -163,11 +163,11 @@ bucket already holds, never from a download made to hash it. Three sources, most
 | `metadata` | The object's `x-amz-meta-content-sha256`, when it is 64 hex digits (our uploader sets it) | Its writer's word: provisional |
 | `name` | The key, when it is in our uploader's layout `…originals/<2 hex>/<64 hex>[.<ext>]` and the folder is the hash's first two digits | Its writer's word: provisional |
 
-- A provider checksum counts only when it is of the whole object: `x-amz-checksum-type: FULL_OBJECT`, or no type
-  header and a value that is the base64 of 32 bytes. A multipart upload's composite checksum (`COMPOSITE`, or a
+- A provider checksum counts only when it is of the whole object: `x-amz-checksum-type: FULL_OBJECT` (S3, B2), or no type
+  header and a value that is the plain 44-character base64 of 32 bytes (R2 sends no type). A multipart upload's composite checksum (`COMPOSITE`, or a
   value ending `-<parts>`) is not the file's hash and is ignored.
 - The request header is sent, and the answer's checksum taken, only where the provider is known to take it
-  (`Capabilities::checksum_mode`: S3 and R2 yes; B2 and any other provider no).
+  (`Capabilities::checksum_mode`: S3, R2 and B2 yes, each measured live on 2026-12-07; any other provider no).
 - The first source there is wins. When two are there and differ, none is used, and the result carries
   `sha256Warning` naming the two sources (never a value).
 - A provisional value is checked the first time the whole original is downloaded for any reason (opening,
@@ -291,7 +291,7 @@ again. Smart previews and cached originals keep working meanwhile.
 `bucket.import` imports local files (files and folders, folders walked as `library.import` walks them) as photos
 whose original is an object the import puts in the bucket:
 
-1. Each file is read once for its size, SHA-256 and MD5.
+1. Each file is read once for its size and SHA-256.
 2. Its catalog path is the object it will be: `bucket://<reference>/<prefix>originals/<first 2 hex of the
    SHA-256>/<SHA-256>.<extension in lower case>` (no `.<extension>` when the name has none of plain letters and
    digits). The photo keeps its file name (`IMG_0001.JPG`); the key never holds any of it.
@@ -299,7 +299,7 @@ whose original is an object the import puts in the bucket:
    record of where it goes: the bucket (provider, endpoint, bucket, as this computer's credentials resolve the
    reference's read profile; its write profile must resolve on this computer to the same one, or the import is
    refused before anything is read: an import that could never upload would only keep its originals here), the
-   reference, key, profiles, name, size, SHA-256, MD5, capture time, import and library. Nothing there
+   reference, key, profiles, name, size, SHA-256, capture time, import and library. Nothing there
    is ever evicted or removed before its upload is verified.
 4. The normal import runs on those paths (mode add: presets, keywords, duplicates, one undo step). Everything it
    reads (the header, the thumbnail, the metadata, and with `smartPreviews: true` the smart preview) comes from the
@@ -337,11 +337,11 @@ detail, cancellable) while any runs. For each original:
 - The upload is signed with the reference's write profile. On S3 and R2 it also carries `If-None-Match: *`, so the
   service itself refuses to replace an object; B2 answers that header with 501, so it is never sent there (the lookup
   before is what keeps an object on B2).
-- On S3 and R2 (`Capabilities::checksum_sha256_put`) it also carries the file's SHA-256 as `x-amz-checksum-sha256`
-  (base64): the service refuses a body that differs and keeps the checksum with the object.
+- On S3, R2 and B2 (`Capabilities::checksum_sha256_put`) it also carries the file's SHA-256 as `x-amz-checksum-sha256`
+  (base64): the service refuses a body that differs (400 `BadDigest`, no object) and keeps the checksum with the object.
 - After it, the object is checked by content, never by size alone: its size must be the file's, and then, in this
   order, the service's own SHA-256 of it (`x-amz-checksum-sha256` of the lookup) when there is one, which is proof
-  by itself and a failure when it differs; else its ETag when it is the file's MD5 (a simple upload on S3, R2 and B2), else its
+  by itself and a failure when it differs; else its ETag when it is the file's MD5, else its
   `x-amz-meta-content-sha256` the file's SHA-256 (only when the object looked up is the one this upload sent: its
   ETag is the one the upload was answered with), else it is read back (up to 512 MiB, in 8 MiB ranges with
   `If-Match`) and hashed. An object that can only be checked by size is `failed` ("unverified … the original is
@@ -391,7 +391,7 @@ A record (`format` `lightcraft-bucket-pending`, version 1):
 {"format": "lightcraft-bucket-pending", "version": 1, "reference": "main", "key": "photos/originals/52/52a3…9645.arw",
  "destination": {"provider": "s3", "endpoint": "https://s3.us-west-2.amazonaws.com", "bucket": "my-photos"},
  "readProfile": "s3-read", "writeProfile": "s3-upload", "name": "DSC00001.ARW", "size": 41323520,
- "sha256": "52a3…9645", "md5": "9b1c…", "captured": "2026-12-02T21:34:10", "batch": "18a2f…",
+ "sha256": "52a3…9645", "captured": "2026-12-02T21:34:10", "batch": "18a2f…",
  "library": "/Users/me/Pictures/LightCraft Library", "created": "2026-12-07T11:35:24Z"}
 ```
 
@@ -443,11 +443,19 @@ a later one).
   keep versions on the bucket.
 - **R2** has no write-only token: its read-and-write token can read too. The read profile still does the lookups.
 - **S3**: an upload key can be write-only (`s3:PutObject` on the prefix); the lookups use the read profile.
-- **Checksums**: S3 and R2 are sent `x-amz-checksum-mode: ENABLED` on reads and `x-amz-checksum-sha256` on uploads
-  (`Capabilities::checksum_mode`, `checksum_sha256_put`); B2 and other providers never are. For R2 this is from its
-  documentation, not yet from a live test. The MD5 is still computed everywhere: it is never sent (no
-  `Content-MD5`), only compared with an ETag, which is what verifies an upload on B2 and what recognises an object
-  uploaded before checksums were sent.
+- **Checksums** (live probe, 2026-12-07): S3, R2 and B2 all take `x-amz-checksum-sha256` on an upload, repeat it
+  in the answer, refuse a wrong one with 400 `BadDigest` leaving no object, and give it back to a `HEAD` sent
+  `x-amz-checksum-mode: ENABLED` (S3 and B2 with `x-amz-checksum-type: FULL_OBJECT`, R2 with no type header).
+  Backblaze's documentation says otherwise for B2. So all three are sent both headers (`Capabilities::checksum_mode`,
+  `checksum_sha256_put`); any other provider is sent neither. A `HEAD` with the mode header of an object that has
+  no checksum is a plain 200 on S3 and R2 (not measured on B2).
+- **MD5** is never sent (no `Content-MD5`) and no longer computed with every upload. A new upload is proven by the
+  provider's SHA-256. The local file is read once more for its MD5 only where an ETag is all there is to compare
+  with: an object already at the key with no provider SHA-256 and an ETag of an MD5's shape (uploaded before
+  checksums were sent), or a provider that is sent no checksum. That read also re-hashes the SHA-256, so the MD5
+  is never of other bytes than the ones named. Per upload on S3, R2 and B2 the file's bytes go through SHA-256
+  three times as before (the staging copy, the check before the upload, the request's signature) and through MD5
+  not at all, where it was twice.
 
 ## Errors a frontend matches
 

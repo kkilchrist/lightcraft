@@ -592,7 +592,9 @@ fn an_import_that_could_never_upload_is_refused_up_front() {
 /// already known to be the content. Either way nothing is read back and nothing is hashed again.
 #[test]
 fn an_upload_carries_its_sha256_only_where_the_provider_keeps_one() {
-    for (provider, endpoint, carried) in [("s3", None, true), ("b2", Some("https://s3.us-west-004.backblazeb2.com"), false)] {
+    for (provider, endpoint, carried) in
+        [("s3", None, true), ("b2", Some("https://s3.us-west-004.backblazeb2.com"), true), ("other", Some("https://objects.example.com"), false)]
+    {
         let dir = crate::tests_xmp::temp_dir(&format!("bucket-upload-sha-{provider}"));
         let (fake, ok) = (FakeBucket::new(), Arc::new(AtomicBool::new(true)));
         fake.keeps_checksums.store(true, Ordering::Relaxed);

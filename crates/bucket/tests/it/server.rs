@@ -251,6 +251,10 @@ fn handle(c: &mut TcpStream, s: &State, rec: &Recorded, body: Vec<u8>) -> std::i
                 .iter()
                 .filter_map(|(k, v)| k.to_ascii_lowercase().strip_prefix("x-amz-meta-").map(|n| (n.to_string(), v.clone())))
                 .collect();
+            // (as S3, R2 and B2 answered the live probe: a wrong checksum is refused and nothing is kept)
+            if rec.header("x-amz-checksum-sha256").is_some_and(|c| c != lightcraft_bucket::sha256_base64(&body)) {
+                return respond(c, 400, &xml, xml_error("BadDigest").as_bytes(), false);
+            }
             let etag = s.new_etag(&body);
             let content_type = rec.header("content-type").unwrap_or("binary/octet-stream").to_string();
             let mut body = body;
@@ -260,7 +264,11 @@ fn handle(c: &mut TcpStream, s: &State, rec: &Recorded, body: Vec<u8>) -> std::i
             let checksum = rec.header("x-amz-checksum-sha256").map(|v| (v.to_string(), "FULL_OBJECT".to_string()));
             objects.insert(key.clone(), Obj { data: body, etag: etag.clone(), content_type, meta, checksum });
             drop(objects);
-            let answered = respond(c, 200, &[("ETag", format!("\"{etag}\""))], b"", false);
+            let mut answer = vec![("ETag", format!("\"{etag}\""))];
+            if let Some(sent) = rec.header("x-amz-checksum-sha256") {
+                answer.push(("x-amz-checksum-sha256", sent.to_string()));
+            }
+            let answered = respond(c, 200, &answer, b"", false);
             if let Some(other) = s.replace_after_put.lock().unwrap().take() {
                 let new = format!("{}-replaced", s.new_etag(&other));
                 if let Some(o) = s.objects.lock().unwrap().get_mut(&key) {

@@ -294,6 +294,53 @@ fn the_secret_never_appears_in_errors_or_progress() {
     }
 }
 
+/// A client of `provider` at the test server (path-style, as the server reads requests).
+fn client_of(s: &Server, provider: Provider) -> Client {
+    let credentials = Credentials { key_id: "UPLOADKEYID".into(), secret: Secret::new(SECRET) };
+    let mut profile = Profile::new(provider, Some(s.endpoint()), "us-east-1", BUCKET, credentials);
+    profile.addressing = lightcraft_bucket::AddressingStyle::Path;
+    Client::with_config(profile, Config { retries: 1, ..Config::default() }, Arc::new(Counters::new())).unwrap()
+}
+
+/// The local file is read again for its MD5 only where the ETag is all there is to tell an object by: an object
+/// that was at the key already with no SHA-256 of the service's own (from before uploads carried one), or a provider
+/// that is sent none. A new upload is told by the service's SHA-256 (from the lookup, or without a reader from the
+/// upload's own answer), whatever its ETag looks like.
+#[test]
+fn the_files_md5_is_read_only_where_the_etag_is_all_there_is() {
+    let s = server();
+    let c = client_of(&s, Provider::S3);
+    let dir = tmp("lazyMd5");
+    let sources = files(&dir);
+    let never = AtomicBool::new(false);
+    let with = |conditional_put: bool, prefix: &str| Options { conditional_put, ..Options::new(Provider::S3, prefix) };
+    let up = Uploader::new(&c, Some(&c), with(false, "lib/")).unwrap();
+    let sent = up.upload_file(&sources[0], &|_, _| {}, &never).unwrap();
+    let again = up.upload_file(&sources[0], &|_, _| {}, &never).unwrap();
+    assert_eq!((sent.outcome, sent.check, sent.md5_checked), (Outcome::Uploaded, Check::Sha256Provider, false));
+    assert_eq!((again.outcome, again.check), (Outcome::Skipped, Check::Sha256Provider));
+    assert_eq!(up.md5_reads(), 0, "the service's SHA-256 told both");
+    // an object from before uploads carried a checksum: its ETag is what there is
+    let h = hash_file(&sources[1].path, &never).unwrap();
+    s.put(&up.key_for(&h.sha256, &sources[1].name), &std::fs::read(&sources[1].path).unwrap());
+    let found = up.upload_file(&sources[1], &|_, _| {}, &never).unwrap();
+    assert_eq!((found.outcome, found.check, found.md5_checked), (Outcome::Skipped, Check::Md5, true));
+    assert_eq!(up.md5_reads(), 1);
+    // without a reader the upload's own answer says the service checked the SHA-256
+    let blind = Uploader::new(&c, None, with(true, "blind/")).unwrap();
+    let unseen = blind.upload_file(&sources[2], &|_, _| {}, &never).unwrap();
+    assert_eq!((unseen.outcome, unseen.check, unseen.verified), (Outcome::Uploaded, Check::Sha256Provider, true));
+    assert_eq!(blind.md5_reads(), 0);
+    // a provider that is sent no checksum: by its ETag, as ever, with and without a reader
+    let plain = client_of(&s, Provider::Other);
+    for (reader, prefix) in [(Some(&plain as &dyn lightcraft_bucket_upload::Reader), "other/"), (None, "other-blind/")] {
+        let old = Uploader::new(&plain, reader, Options { conditional_put: true, ..Options::new(Provider::Other, prefix) }).unwrap();
+        let done = old.upload_file(&sources[2], &|_, _| {}, &never).unwrap();
+        assert_eq!((done.outcome, done.check, old.md5_reads()), (Outcome::Uploaded, Check::Md5, 1), "{prefix}");
+        assert!(!s.requests().iter().any(|q| q.target.contains(prefix) && q.header("x-amz-checksum-sha256").is_some()), "{prefix}");
+    }
+}
+
 /// Where the provider takes it, the upload carries the file's SHA-256 (`x-amz-checksum-sha256`) and the bucket's own
 /// SHA-256 of the object, read with `HEAD`, is the proof: nothing is read back, whatever the ETag looks like. A
 /// provider that doesn't take the header never gets it. A bucket whose SHA-256 of the object differs fails.
@@ -302,13 +349,10 @@ fn the_buckets_own_sha256_verifies_an_upload_where_the_provider_keeps_one() {
     use lightcraft_bucket::CHECKSUM_SHA256;
     for provider in [Provider::S3, Provider::R2, Provider::B2, Provider::Other] {
         let allowed = Options::new(provider, "lib/").checksum_sha256;
-        assert_eq!(allowed, matches!(provider, Provider::S3 | Provider::R2), "{provider:?}");
+        assert_eq!(allowed, provider != Provider::Other, "{provider:?}");
         let s = Server::start();
         *s.state.etag_of.lock().unwrap() = Some(|b: &[u8]| format!("opaque-{}", b.len()));
-        let credentials = Credentials { key_id: "UPLOADKEYID".into(), secret: Secret::new(SECRET) };
-        let mut profile = Profile::new(provider, Some(s.endpoint()), "us-east-1", BUCKET, credentials);
-        profile.addressing = lightcraft_bucket::AddressingStyle::Path;
-        let c = Client::with_config(profile, Config { retries: 1, ..Config::default() }, Arc::new(Counters::new())).unwrap();
+        let c = client_of(&s, provider);
         let dir = tmp(&format!("provider-sha-{}", provider.name()));
         let sources = files(&dir);
         let up = Uploader::new(&c, Some(&c), Options { conditional_put: false, ..Options::new(provider, "lib/") }).unwrap();
@@ -325,8 +369,6 @@ fn the_buckets_own_sha256_verifies_an_upload_where_the_provider_keeps_one() {
         let again = up.upload_file(&sources[0], &|_, _| {}, &AtomicBool::new(false)).unwrap();
         assert_eq!((again.outcome, again.check), (Outcome::Skipped, Check::Sha256Provider));
         // a bucket that holds other content under the name says so by its own SHA-256
-        let other = s.object(&up.key_for(&hash_file(&sources[1].path, &AtomicBool::new(false)).unwrap().sha256, &sources[1].name));
-        assert!(other.is_none());
         let key = sent.key.clone();
         let theirs = s.object(&key).unwrap().checksum.unwrap().0;
         let wrong = if theirs.starts_with('A') { theirs.replacen('A', "B", 1) } else { format!("A{}", &theirs[1..]) };

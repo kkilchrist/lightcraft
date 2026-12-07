@@ -77,7 +77,7 @@ pub struct Record {
     pub name: String,
     pub size: u64,
     pub sha256: String,
-    /// Empty when not known (an original moved from an older layout is hashed again before its upload).
+    /// No longer written (records from before carry it): the file's MD5 is read only if an upload needs it.
     pub md5: String,
     pub captured: Option<String>,
     /// The import it belongs to (its manifest).
@@ -256,7 +256,6 @@ pub struct Staged {
     pub item: Item,
     /// Made now (false: the same original was already waiting).
     pub created: bool,
-    pub md5: String,
 }
 
 /// An import's record, for its manifest.
@@ -653,7 +652,7 @@ impl PendingDir {
         self.ensure()?;
         let tmp = self.incoming_file()?;
         let copied = copy_hashing(src, &tmp, cancel, progress);
-        let (size, sha256, md5) = match copied {
+        let (size, sha256) = match copied {
             Ok(v) => v,
             Err(e) => {
                 let _ = std::fs::remove_file(&tmp);
@@ -663,7 +662,6 @@ impl PendingDir {
         record.key = key_for(&sha256);
         record.size = size;
         record.sha256 = sha256;
-        record.md5 = md5.clone();
         if record.created.is_empty() {
             record.created = now_rfc3339();
         }
@@ -675,7 +673,7 @@ impl PendingDir {
         }
         let reuse = |existing: Item| {
             let _ = std::fs::remove_file(&tmp);
-            Ok(Staged { item: existing, created: false, md5: md5.clone() })
+            Ok(Staged { item: existing, created: false })
         };
         loop {
             let Some(held) = self.lock(&id).inspect_err(|_| {
@@ -714,7 +712,7 @@ impl PendingDir {
                 return Err(e);
             }
             drop(held);
-            return Ok(Staged { item: Item { id, record, file }, created: true, md5 });
+            return Ok(Staged { item: Item { id, record, file }, created: true });
         }
     }
 
@@ -789,7 +787,7 @@ impl PendingDir {
             return Ok(existing);
         }
         let tmp = self.incoming_file()?;
-        let (size, sha256, md5) = copy_hashing(src, &tmp, &AtomicBool::new(false), None).inspect_err(|_| {
+        let (size, sha256) = copy_hashing(src, &tmp, &AtomicBool::new(false), None).inspect_err(|_| {
             let _ = std::fs::remove_file(&tmp);
         })?;
         if !record.sha256.is_empty() && record.sha256 != sha256 {
@@ -799,7 +797,6 @@ impl PendingDir {
         if record.sha256.is_empty() {
             record.sha256 = sha256;
         }
-        record.md5 = md5;
         if record.created.is_empty() {
             record.created = now_rfc3339();
         }
@@ -941,8 +938,8 @@ impl PendingDir {
     }
 }
 
-/// [`lightcraft_bucket_upload::copy_hashing`], worded for people: (size, SHA-256, MD5).
-fn copy_hashing(src: &Path, dest: &Path, cancel: &AtomicBool, progress: Option<&AtomicU64>) -> Result<(u64, String, String), String> {
+/// [`lightcraft_bucket_upload::copy_hashing`], worded for people: (size, SHA-256).
+fn copy_hashing(src: &Path, dest: &Path, cancel: &AtomicBool, progress: Option<&AtomicU64>) -> Result<(u64, String), String> {
     let last = AtomicU64::new(0);
     let report = |n: u64| {
         if let Some(p) = progress {
@@ -951,7 +948,7 @@ fn copy_hashing(src: &Path, dest: &Path, cancel: &AtomicBool, progress: Option<&
         }
     };
     match lightcraft_bucket_upload::copy_hashing(src, dest, cancel, &report) {
-        Ok(h) => Ok((h.size, h.sha256, h.md5)),
+        Ok(h) => Ok((h.size, h.sha256)),
         Err(lightcraft_bucket_upload::UploadError::Cancelled) => Err(super::BUCKET_CANCELLED.to_string()),
         Err(e) => Err(e.to_string()),
     }

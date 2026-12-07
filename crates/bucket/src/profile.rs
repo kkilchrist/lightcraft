@@ -64,7 +64,8 @@ impl Provider {
                 write_only_key: true,
                 display_scheme: "s3://",
                 egress_note: "AWS S3: about $0.09/GB out to the internet (first 100 GB a month free)",
-                // documented by AWS (additional checksums); not yet measured by the live smoke test
+                // measured (live probe, 2026-12-07): accepted on upload, a wrong one refused (400 BadDigest, no
+                // object), answered by `HEAD` with `x-amz-checksum-type: FULL_OBJECT`
                 checksum_mode: true,
                 checksum_sha256_put: true,
             },
@@ -77,7 +78,8 @@ impl Provider {
                 display_scheme: "r2://",
                 // assumption: from Cloudflare's published pricing at the time of writing
                 egress_note: "Cloudflare R2: no egress fees",
-                // assumption: from Cloudflare's documentation of R2's S3 API; not yet measured by the live smoke test
+                // measured (live probe, 2026-12-07): accepted on upload, a wrong one refused (400 BadDigest, no
+                // object), answered by `HEAD` without an `x-amz-checksum-type` header
                 checksum_mode: true,
                 checksum_sha256_put: true,
             },
@@ -89,9 +91,11 @@ impl Provider {
                 display_scheme: "b2://",
                 // assumption: from Backblaze's published pricing at the time of writing
                 egress_note: "Backblaze B2: free up to 3x the data stored each month, then about $0.01/GB",
-                // assumption: B2's S3 API isn't known to take or answer the additional checksum headers: never sent
-                checksum_mode: false,
-                checksum_sha256_put: false,
+                // measured (live probe, 2026-12-07; Backblaze's documentation says otherwise): an upload with
+                // `x-amz-checksum-sha256` is accepted and a wrong one refused (400 BadDigest, no object); `HEAD` with
+                // `x-amz-checksum-mode` answers it with `x-amz-checksum-type: FULL_OBJECT`
+                checksum_mode: true,
+                checksum_sha256_put: true,
             },
             Provider::Other => Capabilities {
                 conditional_put: false,

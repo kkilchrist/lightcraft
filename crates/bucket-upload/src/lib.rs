@@ -34,7 +34,7 @@ mod names;
 mod upload;
 
 pub use error::UploadError;
-pub use hash::{Hashed, copy_hashing, hash_file};
+pub use hash::{Hashed, copy_hashing, hash_file, md5_file};
 pub use manifest::{MANIFEST_FORMAT, manifest_json, manifest_key};
 pub use names::{MANIFESTS, ORIGINALS, content_type, extension_of, is_md5_etag, object_key, object_metadata, percent_encode, sha256_of_key};
 pub use upload::{Check, Done, LABEL, Options, Outcome, Progress, READ_BACK_LIMIT, Reader, Report, Source, Uploader, VERIFY_LABEL, Writer};

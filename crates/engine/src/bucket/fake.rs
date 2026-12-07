@@ -279,10 +279,11 @@ impl ObjectStore for FakeBucket {
         self.put(key, bytes);
         self.metadata.lock().unwrap_or_else(PoisonError::into_inner).insert(key.to_string(), opts.metadata.to_vec());
         self.put_checksums.lock().unwrap_or_else(PoisonError::into_inner).push((key.to_string(), opts.checksum_sha256));
-        if opts.checksum_sha256 && self.keeps_checksums.load(Ordering::Relaxed) {
+        let kept = opts.checksum_sha256 && self.keeps_checksums.load(Ordering::Relaxed);
+        if kept {
             self.set_checksum(key, &sha256);
         }
         progress(len);
-        Ok(PutResult { etag: self.meta(key).map(|m| m.etag) })
+        Ok(PutResult { etag: self.meta(key).map(|m| m.etag), checksum_sha256: kept.then_some(sha256) })
     }
 }

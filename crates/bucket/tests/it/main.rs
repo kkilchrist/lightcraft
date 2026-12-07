@@ -307,7 +307,7 @@ fn checksums_are_asked_for_and_sent_only_where_the_provider_takes_them() {
     let sha256 = lightcraft_bucket::sigv4::sha256_hex(&data);
     for provider in [Provider::S3, Provider::R2, Provider::B2, Provider::Other] {
         let asks = provider.capabilities().checksum_mode;
-        assert_eq!(asks, matches!(provider, Provider::S3 | Provider::R2), "{provider:?}");
+        assert_eq!(asks, provider != Provider::Other, "{provider:?}");
         assert_eq!(provider.capabilities().checksum_sha256_put, asks, "{provider:?}");
         let s = Server::start();
         let c = client_of(&s, provider);
@@ -336,6 +336,18 @@ fn checksums_are_asked_for_and_sent_only_where_the_provider_takes_them() {
         }
         let expected = asks.then(|| sha256.clone());
         assert_eq!((head.checksum_sha256, got.checksum_sha256), (expected.clone(), expected), "{provider:?}");
+        // a service that names no type (R2) and gives a plain SHA-256: taken
+        s.state.objects.lock().unwrap().get_mut("k").unwrap().checksum = Some((sent.clone(), String::new()));
+        assert_eq!(c.head("k").unwrap().unwrap().checksum_sha256, asks.then(|| sha256.clone()), "{provider:?}: no type header");
+        // a wrong checksum is refused by the service and nothing is kept
+        let wrong =
+            PutOptions { content_type: "image/x-test", metadata: &[], if_none_match: false, checksum_sha256: true, progress: None, cancel: None };
+        let other = dir.join("other");
+        std::fs::write(&other, b"other bytes").unwrap();
+        assert_eq!(
+            c.put_file_with("fresh", &other, &wrong).unwrap().checksum_sha256.as_deref(),
+            Some(lightcraft_bucket::sigv4::sha256_hex(b"other bytes").as_str())
+        );
         // a multipart upload's checksum of checksums, by its type or by its `-<parts>`, is not the object's hash
         for (value, kind) in
             [(sent.clone(), "COMPOSITE"), (format!("{sent}-2"), "COMPOSITE"), (format!("{sent}-2"), ""), ("not base64".to_string(), "FULL_OBJECT")]

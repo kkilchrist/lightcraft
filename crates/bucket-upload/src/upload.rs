@@ -198,6 +198,30 @@ pub struct Uploader<'a> {
     reader: Option<&'a dyn Reader>,
     opts: Options,
     counters: Option<Arc<Counters>>,
+    md5_reads: std::sync::atomic::AtomicUsize,
+}
+
+/// A local file's MD5, read only when something asks for it and then once ([`crate::md5_file`]).
+struct LazyMd5<'a> {
+    path: &'a Path,
+    sha256: &'a str,
+    cancel: &'a AtomicBool,
+    reads: &'a std::sync::atomic::AtomicUsize,
+    value: std::cell::OnceCell<String>,
+}
+
+impl LazyMd5<'_> {
+    /// Whether `etag` is an MD5 and this file's (the file is read for it only when the ETag is an MD5 at all).
+    fn is(&self, etag: &str) -> Result<bool, UploadError> {
+        if !is_md5_etag(etag) {
+            return Ok(false);
+        }
+        if self.value.get().is_none() {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            let _ = self.value.set(crate::md5_file(self.path, self.sha256, self.cancel)?);
+        }
+        Ok(self.value.get().is_some_and(|m| etag.trim_matches('"').eq_ignore_ascii_case(m)))
+    }
 }
 
 impl<'a> Uploader<'a> {
@@ -213,13 +237,19 @@ impl<'a> Uploader<'a> {
         if !opts.prefix.is_empty() && !opts.prefix.ends_with('/') {
             return Err(UploadError::Config("the prefix must be empty or end in `/`".into()));
         }
-        Ok(Uploader { writer, reader, opts, counters: None })
+        Ok(Uploader { writer, reader, opts, counters: None, md5_reads: std::sync::atomic::AtomicUsize::new(0) })
     }
 
     /// Count the requests under [`LABEL`] and [`VERIFY_LABEL`] in `counters` (the clients' own).
     pub fn with_counters(mut self, counters: Arc<Counters>) -> Uploader<'a> {
         self.counters = Some(counters);
         self
+    }
+
+    /// How many times a local file was read again for its MD5: only where an object could be told by nothing better
+    /// (see [`Uploader::upload`]).
+    pub fn md5_reads(&self) -> usize {
+        self.md5_reads.load(Ordering::Relaxed)
     }
 
     pub fn options(&self) -> &Options {
@@ -268,8 +298,9 @@ impl<'a> Uploader<'a> {
             md5_checked: check == Check::Md5,
             check,
         };
+        let md5 = LazyMd5 { path: &src.path, sha256: &hashed.sha256, cancel, reads: &self.md5_reads, value: std::cell::OnceCell::new() };
         if let Some(meta) = self.look_up(key)? {
-            let check = self.same_object(key, &meta, hashed, false, conflict)?;
+            let check = self.same_object(key, &meta, hashed, &md5, false, conflict)?;
             return Ok(done(Outcome::Skipped, Some(meta.etag), check));
         }
         let metadata = object_metadata(&src.name, src.captured.as_deref(), &hashed.sha256);
@@ -293,7 +324,7 @@ impl<'a> Uploader<'a> {
             Err(Error::PreconditionFailed { .. }) => {
                 return match self.look_up(key)? {
                     Some(meta) => {
-                        let check = self.same_object(key, &meta, hashed, false, conflict)?;
+                        let check = self.same_object(key, &meta, hashed, &md5, false, conflict)?;
                         Ok(done(Outcome::Skipped, Some(meta.etag), check))
                     }
                     None if self.reader.is_none() => Ok(done(Outcome::Skipped, None, Check::SizeOnly)),
@@ -302,31 +333,31 @@ impl<'a> Uploader<'a> {
             }
             Err(e) => return Err(UploadError::bucket(key, e)),
         };
-        // (an ETag of an MD5's shape that isn't the file's MD5 isn't a mismatch by itself: an encrypted bucket's ETags
-        // look so; the object is then read back)
-        let put_md5 = put.etag.as_deref().is_some_and(|e| is_md5_etag(e) && e.trim_matches('"').eq_ignore_ascii_case(&hashed.md5));
         if self.reader.is_none() {
-            return Ok(done(Outcome::Uploaded, put.etag, if put_md5 { Check::Md5 } else { Check::SizeOnly }));
+            // nothing can look the object up: the answer to the upload is all there is. A service that was sent the
+            // SHA-256 checked the body against it and says so by repeating it; else the ETag, when it is the file's
+            // MD5 (one of an MD5's shape that isn't is no mismatch by itself: an encrypted bucket's ETags look so)
+            let check = if put.checksum_sha256.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&hashed.sha256)) {
+                Check::Sha256Provider
+            } else if md5.is(put.etag.as_deref().unwrap_or_default())? {
+                Check::Md5
+            } else {
+                Check::SizeOnly
+            };
+            return Ok(done(Outcome::Uploaded, put.etag, check));
         }
         let meta = self.look_up(key)?.ok_or_else(|| UploadError::Verify { key: key.to_string(), what: "not found after the upload".into() })?;
         // (the object found is the one this upload sent only when its ETag is the one the upload was answered with:
         // another writer may have replaced it since, and then its metadata says nothing)
         let own = put.etag.as_deref().is_some_and(|e| e.trim_matches('"') == meta.etag.trim_matches('"'));
-        let check = self.same_object(key, &meta, hashed, own, verify)?;
-        let check = if check == Check::SizeOnly
-            && put_md5
-            && put.etag.as_deref().is_some_and(|e| e.trim_matches('"').eq_ignore_ascii_case(meta.etag.trim_matches('"')))
-        {
-            Check::Md5
-        } else {
-            check
-        };
+        let check = self.same_object(key, &meta, hashed, &md5, own, verify)?;
         Ok(done(Outcome::Uploaded, Some(meta.etag), check))
     }
 
     /// Whether the object `meta` describes holds the file `hashed` describes: its size, then the service's own
     /// SHA-256 of it when the lookup gave one (proof by itself, and a mismatch when it differs), then its ETag when that is
-    /// the file's MD5, else (only for the object this upload sent: `own`) its `content-sha256` metadata, else (up to
+    /// the file's MD5 (the file is read for its MD5 only then, and once), else (only for the object this upload sent:
+    /// `own`; before the ETag when the upload carried its SHA-256) its `content-sha256` metadata, else (up to
     /// [`Options::read_back_limit`]) its bytes read back and hashed. An ETag of MD5's shape that differs is read back
     /// too (an encrypted bucket's ETags aren't MD5s). A mismatch is an error made by `make`; [`Check::SizeOnly`] when
     /// nothing but the size could be compared.
@@ -335,6 +366,7 @@ impl<'a> Uploader<'a> {
         key: &str,
         meta: &ObjectMeta,
         hashed: &Hashed,
+        md5: &LazyMd5,
         own: bool,
         make: fn(key: String, what: String) -> UploadError,
     ) -> Result<Check, UploadError> {
@@ -348,7 +380,11 @@ impl<'a> Uploader<'a> {
             }
             return Ok(Check::Sha256Provider);
         }
-        if is_md5_etag(&meta.etag) && meta.etag.trim_matches('"').eq_ignore_ascii_case(&hashed.md5) {
+        // the file's MD5 is read only where the ETag is what there is to go by: an object that was there already
+        // (from before uploads carried a checksum), or a provider that is sent none. The object this upload just
+        // sent with its SHA-256 is told by the metadata it was sent with first, which costs no read
+        let metadata_first = own && self.opts.checksum_sha256;
+        if !metadata_first && md5.is(&meta.etag)? {
             return Ok(Check::Md5);
         }
         if own && let Some((_, sha)) = meta.metadata.iter().find(|(n, _)| n.eq_ignore_ascii_case("content-sha256")) {
@@ -356,6 +392,9 @@ impl<'a> Uploader<'a> {
                 return Err(make(key.to_string(), "its content-sha256 isn't the file's".into()));
             }
             return Ok(Check::Sha256Metadata);
+        }
+        if metadata_first && md5.is(&meta.etag)? {
+            return Ok(Check::Md5);
         }
         let Some(reader) = self.reader else { return Ok(Check::SizeOnly) };
         if meta.size > self.opts.read_back_limit {
