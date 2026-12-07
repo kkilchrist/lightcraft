@@ -117,13 +117,16 @@ A cache folder (or upload folder) on a drive that isn't connected (`/Volumes/<na
 | Grid thumbnail of a raw with a smart preview | the cache file | the smart preview: no request |
 | Grid thumbnail of a raw (its embedded preview) | the cache file | ranged reads of the header and the preview |
 | Grid thumbnail of a HEIF | the cache file | ranged reads of its own thumbnail |
-| Other grid thumbnails (no ranged route) | the cache file | the whole original when it is at most the thumbnail download limit (default 64 MB); else `BUCKET_REMOTE` |
+| Other grid thumbnails (no ranged route) | the cache file | the whole original when it is at most the thumbnail download limit (default 64 MB) and fits the session's thumbnail budget (default 2 GB); else `BUCKET_REMOTE` |
 | Full decodes in the background | the cache file | `BUCKET_REMOTE`: no download |
 | Opening, editing at 1:1, export, Convert to DNG, Photo Merge, AI Denoise, All Metadata (asked for) | the cache file | the original is downloaded first, with a `bucketDownload` row (bytes, cancellable) |
 | `bucket.add` (import in place) | the cache file | HEIF: ranged (`header`); raw: ranged headers (`planned`); else downloaded (`whole`) |
 
 Background work never downloads a whole original (the background preparation's builds, the smart-preview look
-refresh, the face scan), with one bounded exception, the grid's thumbnails (below). A photo with a smart preview renders from it while its original is only
+refresh, the face scan, Find Similar, the loupe's look-ahead and prefetch), with one bounded exception, the grid's
+thumbnails (below). The window's thread never sends a request: there a photo whose original isn't on this computer
+is `BUCKET_REMOTE` (develop tools that read its picture use what is in memory, else say it isn't downloaded), and
+the window downloads on a worker first where a command needs the original. A photo with a smart preview renders from it while its original is only
 in the bucket, as it does for an original on a drive that is offline.
 
 A ranged read sends `If-Match` with the ETag first seen: an object replaced in between is an error, never a mix of
@@ -139,8 +142,18 @@ download limit, and then rendered from the cache of originals like any cached or
 
 - The limit is `bucket.cache {"thumbnailDownloadMb": N}` (default 64; `0` never downloads; `null` goes back to the
   default), saved in `bucket-settings.json` in this computer's settings folder, never in a library.
-- At most 2 such downloads run at once; others wait their turn. They are counted under the label `thumbnail:whole`
-  in `bucket.stats`, go into the cache of originals (and its limit), and show a `bucketDownload` row.
+- Only a grid thumbnail's job downloads so (the grid's thumbnail and its stand-in, `photo.gridThumbnail`); any
+  other work gets `BUCKET_REMOTE`.
+- The download asks for the version that was sized (`If-Match` on the ETag listed or looked up) and takes at most that
+  many bytes and the limit: an object replaced since, or one that says or turns out to be larger, is not downloaded
+  (nothing is kept) and is looked up afresh next time.
+- A session's budget bounds them over time: `bucket.cache {"thumbnailBudgetMb": N}` (default 2048; `0` downloads
+  none; `null` the default; per computer, in `bucket-settings.json`). Each download takes its size from it first
+  and gives it back if it fails; once it is spent, such a thumbnail is not downloaded until LightCraft starts again.
+  `bucket.cache` reports `thumbnailSpentBytes`; Settings shows it.
+- At most 2 such downloads run at once; another waits at most 2 seconds for its turn, then is not downloaded (so
+  render workers don't queue behind downloads). They are counted under the label `thumbnail:whole` in `bucket.stats`,
+  go into the cache of originals (and its limit), and show a `bucketDownload` row.
 - The trade-off: a folder of formats the ranged readers can't serve (NEF, ORF, PEF, CRW, ERF, MRW, MEF, SRW, NRW,
   and raws with no embedded preview, such as some DNGs) gets thumbnails by downloading each original once, about
   10 to 50 MB each, where without it those cells stay empty until each original is opened. Above the limit (a
@@ -176,6 +189,7 @@ again. Smart previews and cached originals keep working meanwhile.
 | `pendingUpload` | On this computer in the folder of originals waiting to upload (below). |
 | `uploading` | Being uploaded: `done`, `total` bytes (with an upload queue registered). |
 | `unreachable` | The reference is in its backoff after an unreachable answer. |
+| `unknown` | Not in the cache, and the folder of originals waiting to upload can't be read now: it may wait there, so it is never said to be in the bucket. |
 
 ## Importing with upload
 
@@ -188,8 +202,9 @@ whose original is an object the import puts in the bucket:
    digits). The photo keeps its file name (`IMG_0001.JPG`); the key never holds any of it.
 3. The file is copied into this computer's folder of originals waiting to upload (`pendingUpload`, below), with a
    record of where it goes: the bucket (provider, endpoint, bucket, as this computer's credentials resolve the
-   reference's read profile; its write profile, when usable now, must resolve to the same one, or the import is
-   refused), the reference, key, profiles, name, size, SHA-256, MD5, capture time, import and library. Nothing there
+   reference's read profile; its write profile must resolve on this computer to the same one, or the import is
+   refused before anything is read: an import that could never upload would only keep its originals here), the
+   reference, key, profiles, name, size, SHA-256, MD5, capture time, import and library. Nothing there
    is ever evicted or removed before its upload is verified.
 4. The normal import runs on those paths (mode add: presets, keywords, duplicates, one undo step). Everything it
    reads (the header, the thumbnail, the metadata, and with `smartPreviews: true` the smart preview) comes from the
@@ -200,6 +215,14 @@ whose original is an object the import puts in the bucket:
 
 An import that fails part-way (after the catalog took some of its photos) still queues the uploads of the photos the
 library has; the others' copies are removed. The answer then carries `errors`.
+
+Two imports at once (in one process or two) may stage the same file. Each import holds a claim on what it staged
+(`claims/<nonce>.lock`, held, and `claims/<nonce>/<id>`), and a staged original is not uploaded while an import that
+holds it is still deciding. An import takes a copy back only when no other import claims it and no photo was added
+for it; otherwise it is kept and uploaded (when in doubt, keep and upload). An import that crashed or stopped
+without deciding leaves its claim unheld: its originals are then kept and uploaded. A cancelled import takes back
+what only it staged, so nothing is uploaded for photos it didn't add. An original another process uploaded
+meanwhile counts as done for this import's manifest.
 
 A file whose content is already in the library has the same object name, so it is a duplicate (`reason: path`, or
 `content` for a second copy in the same import) and is not uploaded again. Files the import doesn't add (failed,
@@ -220,10 +243,14 @@ detail, cancellable) while any runs. For each original:
   service itself refuses to replace an object; B2 answers that header with 501, so it is never sent there (the lookup
   before is what keeps an object on B2).
 - After it, the object is checked by content, never by size alone: its size must be the file's, and then, in this
-  order, its ETag when it is an MD5 (a simple upload on S3, R2 and B2) must be the file's MD5, else its
-  `x-amz-meta-content-sha256` the file's SHA-256, else it is read back (up to 512 MiB, in 8 MiB ranges with
+  order, its ETag when it is the file's MD5 (a simple upload on S3, R2 and B2), else its
+  `x-amz-meta-content-sha256` the file's SHA-256 (only when the object looked up is the one this upload sent: its
+  ETag is the one the upload was answered with), else it is read back (up to 512 MiB, in 8 MiB ranges with
   `If-Match`) and hashed. An object that can only be checked by size is `failed` ("unverified … the original is
   kept"), never counted as uploaded.
+- An object found at the key before the upload (`skipped`) is the file only when its ETag is the file's MD5 or its
+  bytes read back as the file: metadata on it is whatever its writer put. An ETag of an MD5's shape that isn't the
+  file's MD5 (an SSE-KMS bucket's) is not a mismatch by itself: the object is read back and its bytes decide.
 - Requests are counted in `bucket.stats` under the labels `upload` (the uploads) and `upload:verify` (the lookups).
 
 ### The folder of originals waiting to upload
@@ -237,10 +264,28 @@ bucket-pending/
   .lightcraft-bucket-pending
   <id>.<ext>          the original (id: SHA-256 of provider, endpoint, bucket, reference and key)
   <id>.json           its record
-  <id>.lock           held while a process uploads it
-  incoming/*.partial  a copy being made (left over ones older than an hour are removed)
+  <id>.lock           held while a process uploads it (and while one stages it)
+  <id>.done           a record whose upload is verified, being put away (finish: the record is renamed to it, the
+                      file moved into the cache, then it is removed; one a crash left is removed when the folder is read)
+  incoming/<token>-<n>.partial  a copy being made, named after its process (removed once that process is gone;
+                      one with no owner file once older than an hour); an upload's temporary manifest
+                      (lightcraft-manifest-….json.partial) likewise
+  incoming/<token>.owner  held by a running process for as long as it runs
+  claims/<nonce>.lock, claims/<nonce>/<id>  an import's claim on what it staged (above)
   batches/<batch>/batch.json, done-<id>.json, and batches/<batch>.lock (an import's manifest, once all are in)
 ```
+
+A record has `staging: true` while the import that staged it decides; such an original is uploaded only once no
+running import claims it.
+
+A folder LightCraft made is listed in `bucket-pending-made.txt` in this computer's settings folder (on the system
+disk). One listed there and gone (its drive unmounted, whatever its mount point) is never made afresh: importing
+with upload is refused with "is its drive connected?", and the folder reads as unreadable. To start afresh after
+removing it on purpose, take its line out of that file.
+
+A folder that can't be read (a drive gone, no permission) keeps what was read before: `bucket.uploads` says so in
+`error`, `bucket.cache` in `pendingUnreadable`, a photo not downloaded is `unknown`, and the window never says every
+original is in its bucket.
 
 A record (`format` `lightcraft-bucket-pending`, version 1):
 
@@ -257,7 +302,9 @@ is queued again (uploads resume after a restart, a crash, or in another process)
 `destination` its record names, with the record's profiles: before every attempt, the profiles' provider, endpoint
 and bucket are compared with it, and an upload never goes anywhere else, whatever the library's reference says now.
 One that can't start waits, with the reason in `bucket.uploads` (no write profile on this computer, a profile that
-now resolves to another bucket, a reader that is another bucket). Another process uploading it (it holds
+now resolves to another bucket, a reader that is another bucket). Upload jobs are keyed by the record's id, so two
+records for one catalog path (two libraries' references of the same name) are both uploaded. Manifests are written on
+a worker thread of their own, never when the queue is read again, and not while the bucket is in its backoff. Another process uploading it (it holds
 `<id>.lock`) shows as `elsewhere` and is watched until it ends. Failed and cancelled uploads are tried again with
 `bucket.uploads {"retry": true}` or when the library next opens.
 
@@ -456,8 +503,9 @@ default 3600). A `bucketImport` row counts the files hashed and the import, and 
 `upload.state` of each file: `queued`, `uploading` (`done`, `total`), `waiting` (`reason`), `failed` (`error`),
 `cancelled`, `inBucket` (verified), `duplicate` (the library had it: nothing uploaded), `notImported` (the import
 didn't add it). `duplicates` entries carry `source` (the local file) beside the import's `path`, `existing` and
-`reason`. Errors: no `writeProfile`, no paths, a `bucket://` path (that is `bucket.add`), no cache folder on this
-machine.
+`reason`. Errors: no `writeProfile`, a write profile that doesn't resolve on this computer or resolves to another
+bucket than the read profile ("can't upload from this computer"), no paths, a `bucket://` path (that is
+`bucket.add`), no cache folder on this machine.
 
 ### `cmd:bucket.uploads`
 
@@ -466,7 +514,8 @@ and waiting ones again (each is checked against the bucket its record names agai
 records that reference's current bucket for waiting originals an older version left without one (`confirmed`: how
 many); `wait` returns once none is queued or running (at most `timeoutS`). An upload leaves the list once its object
 is verified. Each upload carries `file` (its copy in the folder); `missing` lists records whose file is gone, and
-`folder` the folder. `imports` lists the imports whose files were all tried in this session. States: `queued`,
+`folder` the folder; `error` says when the folder can't be read now (the list is what was read before, and more may
+wait). `imports` lists the imports whose files were all tried in this session. States: `queued`,
 `uploading`, `waiting` (`reason`), `elsewhere` (another process), `failed` (`error`), `cancelled`.
 
 ```json
@@ -518,21 +567,22 @@ Removes cached originals (of `ids`, else all). The originals stay in the bucket.
 ### `cmd:bucket.cache`
 
 Reports the cache and the folder of originals waiting to upload; with `limitMb` or `reset` (the default limit),
-`thumbnailDownloadMb` (or `null` for its default), saves this computer's setting in `bucket-settings.json` and
+`thumbnailDownloadMb` or `thumbnailBudgetMb` (or `null` for their defaults), saves this computer's setting in `bucket-settings.json` and
 applies it. The folder is not a library setting (`dir` is refused): set `LIGHTCRAFT_BUCKET_CACHE_DIR`.
 
 ```json
 → {"limitMb": 5000}
 ← {"dir": "/Volumes/Big/LightCraft originals", "limitBytes": 5242880000, "usedBytes": 41323520, "files": 1,
    "pinned": 2, "limitMb": 5000, "usedMb": 39.4, "limitFrom": "settings",
-   "thumbnailDownloadMb": 64, "thumbnailDownloadFrom": "default",
+   "thumbnailDownloadMb": 64, "thumbnailDownloadFrom": "default", "thumbnailBudgetMb": 2048,
+   "thumbnailBudgetFrom": "default", "thumbnailSpentBytes": 0, "thumbnailSpentMb": 0.0,
    "pendingDir": "/Users/me/Library/Application Support/LightCraft/bucket-pending", "pendingFiles": 2,
    "pendingBytes": 47114240, "pendingMissing": 0, "pendingOrphans": 0}
 ```
 
 `pinned` counts the originals waiting to upload (in their own folder). `notice` is added when the cache's index
 was set aside and rebuilt, `pendingError` when the upload folder can't be used (then nothing can be imported with
-upload).
+upload), `pendingUnreadable` when it can't be read now (what was read before is kept).
 
 `error` is added when the folder is not in use (one with other files in it, a symbolic link); `dir` is then
 `null` and nothing is cached.
@@ -578,9 +628,14 @@ background`. (Before, it answered `ok: true` around an inner `"ok": false`.)
 - An uploads list: `bucket.uploads` (state, reason or error per file; `retry`), and its `imports` for the manifests.
 - Waiting originals (engine): `BucketStore::stage_pending`, `pending_items()`, `pending_uploads()`, `finish_pending`
   ([`crate::bucket::pending`]); the queue is `bucket::Uploads`, registered as the store's `UploadQueue`.
-- Requests that wait on a bucket (`bucket.add`, `bucket.import`, `bucket.fetch`, `bucket.uploads {wait}`) come in
-  steps (`BucketAdd`, `UploadImport`, `BucketFetch`): a window runs the requests on a worker and never on its UI
-  thread; `bucket.connect` right after a check of the same reference doesn't list again.
+- Requests that wait on a bucket (`bucket.add`, `bucket.import`, `bucket.fetch`, `bucket.list`, `bucket.uploads
+  {wait}`) come in steps (`BucketAdd`, `UploadImport`, `BucketFetch`, `BucketList`): a window runs the requests on a
+  worker and never on its UI thread; `bucket.connect` lists after a check of the same reference
+  (`bucket::connect_check`, run on a worker) without listing again. `approve`, `disconnect`, `cache` and `uploads`
+  without `wait` make no request.
+- The window marks its thread (`bucket::set_window_thread`, by the frame loop and the headless harness): the
+  store refuses any request there (`BUCKET_ON_WINDOW_THREAD`) and counts it (`bucket::window_violations`), so a
+  path that would block the window fails loudly in tests instead.
 
 ## In the window
 
@@ -597,7 +652,8 @@ has none, so none of this shows there.
   tooltip, without an upload profile on this computer) and Disconnect… (a confirmation that says nothing in the
   bucket is deleted and, when originals imported into it aren't uploaded yet, how many and that they wait for the
   bucket to be connected again under the same name). While any original waits to upload, a row "N Uploads Waiting"
-  (or "N Uploads Stopped", "N Uploads · M Stopped") opens Bucket Uploads. The header's + and the last row open
+  (or "N Uploads Stopped", "N Uploads · M Stopped"; "Uploads Unknown" while the folder can't be read) opens Bucket
+  Uploads. The header's + and the last row open
   Connect Bucket.
 - **File ▸ Connect Bucket…** (`dialog.connectBucket {name?, readProfile?, writeProfile?, prefix?}`): a name, the
   credentials profile (the profiles found; with none, the file it reads and a section to add, without values),
@@ -627,7 +683,8 @@ has none, so none of this shows there.
 - **Loupe**: a pill while the original downloads ("Downloading original… 3.1 of 20.0 MB"), or, with no picture to
   show, why and what to do: "Bucket can't be reached · Try Again", "Download cancelled · Download Original",
   "Original in the bucket · Download Original". A photo with a Smart Preview renders from it meanwhile.
-- **Settings ▸ Performance ▸ Bucket originals**: the cache's size limit (`bucket.cache {limitMb}`), what is in it,
+- **Settings ▸ Performance ▸ Bucket originals**: the cache's size limit (`bucket.cache {limitMb}`), the thumbnail
+  download limit and budget with what this session spent, what is in it,
   Clear Downloads (`bucket.evict`, which never removes an original waiting to upload: the section says how many it
   keeps and why), the folder (read-only: it is this computer's), `bucket.cache`'s `error`, and this
   session's request counts (`bucket.stats`) with Reset Counts.
@@ -638,6 +695,23 @@ has none, so none of this shows there.
 - The features that need a file on this computer (above) are off in the photo menu with the reason as their
   tooltip, and off in the menu bar.
 - Quitting never asks: uploads that don't finish go on when the library next opens.
+
+## Security notes
+
+- **Commands that need a person.** `bucket.approve` and `bucket.connect` approve a reference on this computer, and
+  any automation client (MCP, the control channel) can call them like any other command: LightCraft has no notion
+  of a command only a person may run (`CommandSpec` has `read_only` and MCP tools carry read-only and destructive
+  hints, but nothing refuses an agent). An agent fed text from a crafted library could approve that library's
+  reference. What it can't do: reach a bucket of its choosing. A reference only resolves through this computer's
+  credentials profiles, which are the authority on where requests go, and the write and read profiles must resolve
+  to the same bucket. So the exposure is uploading local files of supported formats to one of the user's own
+  buckets. Closing the gap needs a per-command "interactive only" flag the automation interfaces honour; it isn't
+  added here.
+- **No read roots for `bucket.import`.** Its paths are not limited to the automation read root (as for
+  `library.import`: LightCraft holds no session to folders yet).
+- **Network shares.** The folder of waiting originals relies on advisory file locks (`flock`); on SMB or NFS they may
+  not hold between computers. Two uploads of one key are harmless (same name, same content), but keep the folder
+  on a local disk.
 
 ## Not yet
 
