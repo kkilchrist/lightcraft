@@ -35,9 +35,9 @@ pub use object_store::{CREDENTIALS_ENV, Connector, ObjectStore, check_against_pr
 #[cfg(not(target_arch = "wasm32"))]
 pub use store::{BucketState, BucketStore, CacheReport, Lease, OFFLINE_BACKOFF, ObjectInfo, ProbeRoute, RangedTally, UploadQueue};
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) mod fake;
+pub mod fake;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests;

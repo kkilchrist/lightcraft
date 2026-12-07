@@ -1,5 +1,5 @@
 //! An in-memory bucket for tests: objects, a request log, and switches for "offline" and for a slow download that
-//! waits until it is cancelled.
+//! waits until it is cancelled. Other crates' tests reach it through the `test-support` feature.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -12,7 +12,7 @@ use super::{BucketRef, Connector, ObjectStore};
 
 /// One request the fake answered (or refused).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Call {
+pub enum Call {
     List(String),
     Head(String),
     Range { key: String, offset: u64, len: u64 },
@@ -21,7 +21,7 @@ pub(crate) enum Call {
 }
 
 #[derive(Default)]
-pub(crate) struct FakeBucket {
+pub struct FakeBucket {
     objects: Mutex<BTreeMap<String, (Vec<u8>, String)>>,
     pub calls: Mutex<Vec<Call>>,
     pub offline: AtomicBool,

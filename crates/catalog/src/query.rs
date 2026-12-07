@@ -49,6 +49,11 @@ pub struct Filter {
     /// Virtual copies only (`true`) or originals only (`false`); `None` = both (#5029).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub virtual_copy: Option<bool>,
+    /// Photos whose original is in a bucket (`true`: a [`crate::REMOTE_PREFIX`] location) or not (`false`); `None` =
+    /// both. From the location alone: whether an original is downloaded now changes outside the catalog (the cache of
+    /// originals on this computer), so it is no filter of a view or a smart album.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_bucket: Option<bool>,
     pub album: Option<AlbumId>,
     /// Show "Recently Deleted" instead of the library.
     pub deleted: bool,
@@ -372,6 +377,9 @@ impl Filter {
         if let Some(c) = self.virtual_copy {
             v.push(if c { "virtual copies".into() } else { "originals".into() });
         }
+        if let Some(b) = self.in_bucket {
+            v.push(if b { "in a bucket".into() } else { "not in a bucket".into() });
+        }
         for (name, val) in [
             ("keyword", &self.keyword),
             ("person", &self.person),
@@ -509,6 +517,9 @@ impl Filter {
             return false;
         }
         if self.virtual_copy.is_some_and(|c| c != p.copy_of.is_some()) {
+            return false;
+        }
+        if self.in_bucket.is_some_and(|b| b != matches!(&p.source, crate::Source::File { path } if crate::is_remote_path(path))) {
             return false;
         }
         if let Some(rs) = &self.rule_set

@@ -382,6 +382,14 @@ impl BucketStore {
         self.remote(id).is_ok_and(|r| lock(&r.down_until).is_some_and(|t| Instant::now() < t))
     }
 
+    /// End reference `id`'s offline backoff now (a person asked to try again): the next request goes out. It stays
+    /// marked unreachable until a request reaches it.
+    pub fn try_again(&self, id: &str) {
+        if let Ok(r) = self.remote(id) {
+            *lock(&r.down_until) = None;
+        }
+    }
+
     /// What is known of `l`'s object: from a listing or an earlier `HEAD`, else a `HEAD` now.
     fn object(&self, remote: &Remote, l: &Location) -> Result<ObjectInfo, Failure> {
         if let Some(o) = remote.known(&l.key) {

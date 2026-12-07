@@ -148,6 +148,32 @@ fn references(s: &mut Session, _: &Value) -> Result<Value> {
     }))
 }
 
+/// Where a credentials profile sends requests, for a connect form to show before anything is saved: the profile is the
+/// only authority on it (see `bucket.connect`). Names and addresses only: never a key or a secret.
+fn profile(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "bucket.profile";
+    let name =
+        str_param(p, "name").map(str::trim).filter(|v| !v.is_empty()).ok_or_else(|| bad(C, "missing `name` (a section of the credentials file)"))?;
+    let file = s.bucket.as_ref().and_then(|st| st.credentials_file()).or_else(crate::bucket::credentials_path);
+    let file = file.ok_or_else(|| bad(C, "no credentials file: set LIGHTCRAFT_BUCKET_CREDENTIALS"))?;
+    let profile = lightcraft_bucket::load_profile(Some(&file), name).map_err(|e| bad(C, format!("credentials: {e}")))?;
+    let r = BucketRef {
+        provider: profile.provider.name().to_string(),
+        bucket: profile.bucket.clone(),
+        region: Some(profile.region.clone()).filter(|v| !v.is_empty()),
+        endpoint: profile.endpoint.clone(),
+        ..Default::default()
+    };
+    Ok(json!({
+        "name": name,
+        "provider": r.provider,
+        "bucket": r.bucket,
+        "region": r.region,
+        "endpoint": r.endpoint,
+        "display": r.display(""),
+    }))
+}
+
 /// Whether an object key names a photo LightCraft imports (by its extension).
 fn is_photo_key(key: &str) -> bool {
     crate::import::is_supported(Path::new(key.rsplit('/').next().unwrap_or(key)))
@@ -478,6 +504,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{} → {references: [{id, provider, endpoint, region, bucket, prefix, readProfile, writeProfile, display, photos: n in the library, offline: bool (in the backoff after an unreachable answer)}], credentialsFile: path | null, profiles: [section names of the credentials file]}",
             super::always,
             references
+        ),
+        cmd!(
+            read "bucket.profile",
+            "Credentials Profile",
+            [],
+            None,
+            "{name: a section of the credentials file (bucket.references lists them)} → {name, provider: s3|r2|b2|other, bucket, region | null, endpoint | null, display: e.g. s3://bucket/} — where requests signed with that profile go, read from the credentials file on this computer; never a key or a secret",
+            super::always,
+            profile
         ),
         cmd!(
             read "bucket.list",
