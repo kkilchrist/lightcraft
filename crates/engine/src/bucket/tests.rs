@@ -623,3 +623,19 @@ fn connect_after_a_check_lists_the_bucket_once() {
     r.s.execute("bucket.connect", &json!({"id": "second", "readProfile": "test"})).unwrap();
     assert_eq!(r.fake.calls().len(), 1, "a check is used once");
 }
+
+/// A bucket that can't be reached (or refuses, or lacks what was asked) is not the caller's parameters: its error kind
+/// isn't BadParams, and the bucket's words (the sentinel) stay whole in the message.
+#[test]
+fn an_unreachable_bucket_is_not_a_bad_parameter() {
+    let mut r = rig("error-kind");
+    r.fake.offline.store(true, Ordering::Relaxed);
+    for (cmd, p) in [("bucket.list", json!({"ref": "main"})), ("bucket.add", json!({"ref": "main", "prefix": "shoot/"}))] {
+        let e = r.s.execute(cmd, &p).unwrap_err();
+        assert_ne!(e.kind(), crate::ErrorKind::BadParams, "{cmd}: {e}");
+        assert!(e.to_string().contains(BUCKET_OFFLINE), "{cmd}: {e}");
+        assert!(!e.to_string().contains("invalid parameters"), "{cmd}: {e}");
+    }
+    // a parameter that is wrong still is
+    assert_eq!(r.s.execute("bucket.list", &json!({"ref": "nope"})).unwrap_err().kind(), crate::ErrorKind::BadParams);
+}

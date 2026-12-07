@@ -42,6 +42,13 @@ fn save_or_restore(s: &mut Session, undo: impl FnOnce(&mut Session)) -> Result<(
     }
 }
 
+/// A bucket that couldn't be reached, refused the request or doesn't have what was asked for: not the caller's
+/// parameters ([`crate::ErrorKind::Other`], or `Cancelled`), with the bucket's own words (the sentinels, such as
+/// [`crate::bucket::BUCKET_OFFLINE`], stay whole in the message).
+fn bucket_error(cmd: &str, e: String) -> EngineError {
+    if e == crate::bucket::BUCKET_CANCELLED { EngineError::Cancelled(format!("{cmd}: {e}")) } else { EngineError::Other(format!("{cmd}: {e}")) }
+}
+
 fn mb(bytes: u64) -> f64 {
     (bytes as f64 / 1_048_576.0 * 10.0).round() / 10.0
 }
@@ -103,7 +110,7 @@ fn connect(s: &mut Session, p: &Value) -> Result<Value> {
     // (listed already when a window checked it a moment ago, off its UI thread)
     let (folders, objects) = match store.take_recent_check(&r) {
         Some(seen) => seen,
-        None => store.check_reference(&r).map(|page| (page.common_prefixes.len(), page.objects.len())).map_err(|e| bad(C, e))?,
+        None => store.check_reference(&r).map(|page| (page.common_prefixes.len(), page.objects.len())).map_err(|e| bucket_error(C, e))?,
     };
     let before = s.bucket_refs.clone();
     s.bucket_refs.retain(|o| o.id != r.id);
@@ -111,7 +118,7 @@ fn connect(s: &mut Session, p: &Value) -> Result<Value> {
     s.bucket_refs.sort_by(|a, b| a.id.cmp(&b.id));
     save_or_restore(s, |s| s.bucket_refs = before)?;
     // connecting on this computer is its approval of the reference
-    s.approve_bucket_ref(&r).map_err(|e| bad(C, e))?;
+    s.approve_bucket_ref(&r).map_err(|e| EngineError::Other(format!("{C}: {e}")))?;
     s.reload_buckets();
     Ok(json!({
         "reference": r,
@@ -148,7 +155,7 @@ fn approve(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(w) = &r.write_profile {
         lightcraft_bucket::load_profile(Some(&file), w).map_err(|e| bad(C, format!("credentials (writeProfile): {e}")))?;
     }
-    s.approve_bucket_ref(&r).map_err(|e| bad(C, e))?;
+    s.approve_bucket_ref(&r).map_err(|e| EngineError::Other(format!("{C}: {e}")))?;
     s.reload_buckets();
     Ok(json!({"approved": r.id, "reference": r, "display": r.display(&r.prefix)}))
 }
@@ -216,7 +223,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
     let prefix = str_param(p, "prefix").map(|v| v.trim_start_matches('/').to_string()).unwrap_or_else(|| r.prefix.clone());
     let recursive = p.get("recursive").and_then(Value::as_bool).unwrap_or(false);
     let max = p.get("max").and_then(Value::as_u64).map_or(MAX_OBJECTS, |m| (m as usize).clamp(1, MAX_OBJECTS));
-    let (page, truncated) = store.list_all(&r.id, &prefix, (!recursive).then_some('/'), max).map_err(|e| bad(C, e))?;
+    let (page, truncated) = store.list_all(&r.id, &prefix, (!recursive).then_some('/'), max).map_err(|e| bucket_error(C, e))?;
     let in_library: std::collections::HashMap<String, u64> = s
         .catalog
         .photos()
@@ -321,15 +328,17 @@ impl BucketAdd {
         let Some(task) = self.task.as_ref() else { return };
         let keys = match self.keys.take() {
             Some(k) => Ok(k),
-            None => self.store.list_all(&self.r.id, &self.prefix, (!self.recursive).then_some('/'), MAX_OBJECTS).map_err(|e| bad(C, e)).and_then(
-                |(page, truncated)| {
-                    if truncated {
-                        Err(bad(C, format!("more than {MAX_OBJECTS} objects under {}: add a narrower prefix", self.r.display(&self.prefix))))
-                    } else {
-                        Ok(page.objects.into_iter().map(|o| o.key).filter(|k| is_photo_key(k)).collect())
-                    }
-                },
-            ),
+            None => {
+                self.store.list_all(&self.r.id, &self.prefix, (!self.recursive).then_some('/'), MAX_OBJECTS).map_err(|e| bucket_error(C, e)).and_then(
+                    |(page, truncated)| {
+                        if truncated {
+                            Err(bad(C, format!("more than {MAX_OBJECTS} objects under {}: add a narrower prefix", self.r.display(&self.prefix))))
+                        } else {
+                            Ok(page.objects.into_iter().map(|o| o.key).filter(|k| is_photo_key(k)).collect())
+                        }
+                    },
+                )
+            }
         };
         if let Ok(keys) = &keys
             && !keys.is_empty()
@@ -1061,7 +1070,7 @@ fn cache(s: &mut Session, p: &Value) -> Result<Value> {
         let dir = machine.as_deref().ok_or_else(|| bad(C, "no settings folder on this computer to keep the limit in"))?;
         let mut settings = crate::bucket::machine::read_settings(dir);
         settings.cache_mb = mb;
-        crate::bucket::machine::write_settings(dir, &settings).map_err(|e| bad(C, e))?;
+        crate::bucket::machine::write_settings(dir, &settings).map_err(|e| EngineError::Other(format!("{C}: {e}")))?;
         s.reload_buckets();
     }
     let r = store.cache_report();
