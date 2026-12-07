@@ -65,6 +65,23 @@ pub struct ListPage {
     pub common_prefixes: Vec<String>,
     /// Pass to the next [`Client::list`] call; `None` on the last page.
     pub next_token: Option<String>,
+    /// Keys (objects and folders) of this page left out because no request could name them safely ([`valid_key`]):
+    /// a `.` or `..` segment, or a control character. Logged once per page.
+    pub skipped_keys: usize,
+}
+
+/// Whether `key` can be named in a request as it is: not empty, no control character, and no `.` or `..` segment
+/// (an HTTP stack normalises those away, so the request would name another object, or none). A key that isn't is
+/// refused before any request ([`Error::Config`]) and left out of listings ([`ListPage::skipped_keys`]).
+pub fn valid_key(key: &str) -> bool {
+    !key.is_empty() && !key.chars().any(char::is_control) && !key.split('/').any(|seg| seg == "." || seg == "..")
+}
+
+/// Whether `host` is this computer (`localhost`, `127.0.0.0/8`, `::1`): the only hosts a plain `http://` endpoint may
+/// name.
+fn is_loopback(host: &str) -> bool {
+    let h = host.trim_start_matches('[').trim_end_matches(']');
+    h.eq_ignore_ascii_case("localhost") || h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// What `HEAD` says about an object.
@@ -220,6 +237,9 @@ impl Client {
         if parsed.path != "/" {
             return Err(Error::Config("the endpoint must be a scheme, host and port only (no path)".into()));
         }
+        if !parsed.tls && !is_loopback(&parsed.host) {
+            return Err(Error::Config("the endpoint must be https:// (plain http:// only for a server on this computer)".into()));
+        }
         if profile.bucket.is_empty() || profile.bucket.contains(['/', ' ']) {
             return Err(Error::Config("the bucket name is empty or has a `/` or space".into()));
         }
@@ -268,6 +288,11 @@ impl Client {
     /// Send one signed request and read its status and headers.
     fn send(&self, tally: &mut Tally, call: Call, cancel: &AtomicBool) -> Result<Response, Error> {
         let Call { method, key, query, mut headers, body, payload_hash } = call;
+        if let Some(k) = key
+            && !valid_key(&self.full_key(k))
+        {
+            return Err(Error::Config("the object key has a `.` or `..` segment or a control character: no request can name it".into()));
+        }
         let path = self.path(key);
         let amz_date = sigv4::amz_date(SystemTime::now());
         headers.push(("x-amz-date".into(), amz_date.clone()));
@@ -365,6 +390,17 @@ impl Client {
             tally.down += r.body_read;
             self.pool.release(r);
             let mut page = xml::list_page(&body?)?;
+            let (objects, prefixes) = (page.objects.len(), page.common_prefixes.len());
+            page.objects.retain(|o| valid_key(&o.key));
+            page.common_prefixes.retain(|p| valid_key(p));
+            page.skipped_keys = objects - page.objects.len() + prefixes - page.common_prefixes.len();
+            if page.skipped_keys > 0 {
+                log::warn!(
+                    "{}: {} listed key(s) with a `.` or `..` segment or a control character left out",
+                    self.profile.display(),
+                    page.skipped_keys
+                );
+            }
             for o in &mut page.objects {
                 o.key = self.strip_prefix(std::mem::take(&mut o.key));
             }
@@ -381,6 +417,7 @@ impl Client {
             let page = self.list(prefix, delimiter, token.as_deref())?;
             all.objects.extend(page.objects);
             all.common_prefixes.extend(page.common_prefixes);
+            all.skipped_keys += page.skipped_keys;
             match page.next_token {
                 None => return Ok(all),
                 Some(t) if Some(&t) == token.as_ref() => return Err(Error::Protocol("the listing repeated its continuation token".into())),

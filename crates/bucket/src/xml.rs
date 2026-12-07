@@ -42,7 +42,7 @@ pub(crate) fn list_page(body: &[u8]) -> Result<ListPage, Error> {
     if truncated && next_token.is_none() {
         return Err(Error::Protocol("a truncated list without a continuation token".into()));
     }
-    Ok(ListPage { objects, common_prefixes, next_token })
+    Ok(ListPage { objects, common_prefixes, next_token, skipped_keys: 0 })
 }
 
 /// The `Code` and `Message` of an error body, when it is one.

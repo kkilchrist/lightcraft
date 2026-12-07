@@ -251,7 +251,7 @@ fn an_unreachable_bucket_is_offline_not_missing() {
     let c = Client::with_config(profile(format!("http://127.0.0.1:{port}")), config(), Arc::new(Counters::new())).unwrap();
     assert!(matches!(c.head("a"), Err(Error::Offline(_))), "{:?}", c.head("a"));
     // a name that can't resolve
-    let c = Client::with_config(profile("http://bucket.invalid".into()), config(), Arc::new(Counters::new())).unwrap();
+    let c = Client::with_config(profile("https://bucket.invalid".into()), config(), Arc::new(Counters::new())).unwrap();
     assert!(matches!(c.get_range("a", 0, 1), Err(Error::Offline(_))));
     // connecting fails at once: not retried
     assert_eq!(c.counters().snapshot().total.retries, 0);
@@ -379,4 +379,42 @@ fn counters_attribute_requests_to_the_callers_label() {
     assert_eq!(labelled.iter().map(|r| r.bytes_down).sum::<u64>(), 10);
     assert_eq!(snap.total.bytes_down, 40);
     assert!(snap.total.wall > Duration::ZERO);
+}
+
+/// Plain `http://` goes only to this computer: any other host is refused before a client exists, so no request (and
+/// no signature) ever crosses a network unencrypted.
+#[test]
+fn plain_http_is_refused_except_to_this_computer() {
+    for refused in ["http://s3.example.com", "http://10.0.0.2:9000", "http://bucket.invalid"] {
+        let e = Client::with_config(profile(refused.into()), config(), Arc::new(Counters::new())).err();
+        assert!(matches!(&e, Some(Error::Config(m)) if m.contains("https")), "{refused}: {e:?}");
+    }
+    for allowed in ["http://127.0.0.1:9000", "http://localhost:9000", "http://[::1]:9000", "https://s3.example.com"] {
+        assert!(Client::with_config(profile(allowed.into()), config(), Arc::new(Counters::new())).is_ok(), "{allowed}");
+    }
+}
+
+/// A key with a `.` or `..` segment or a control character is refused before any request (an HTTP stack would
+/// normalise it into another object's name); a listing leaves such keys out and counts them.
+#[test]
+fn keys_that_cant_be_named_safely_are_refused_and_left_out_of_listings() {
+    let s = Server::start();
+    s.put("photos/a.jpg", b"a");
+    s.put("photos/../escape.jpg", b"x");
+    s.put("photos/./b.jpg", b"x");
+    s.put("photos/c\td.jpg", b"x");
+    s.put("photos/sub/../d.jpg", b"x");
+    let c = client(&s);
+    let before = s.requests().len();
+    for k in ["../x.jpg", "a/./b.jpg", "a/../b.jpg", "a\nb.jpg", ".", ""] {
+        assert!(matches!(c.head(k), Err(Error::Config(_))), "{k:?}");
+        assert!(matches!(c.get_range(k, 0, 1), Err(Error::Config(_))), "{k:?}");
+    }
+    assert_eq!(s.requests().len(), before, "nothing was sent");
+    let page = c.list_all("photos/", None).unwrap();
+    let keys: Vec<&str> = page.objects.iter().map(|o| o.key.as_str()).collect();
+    assert_eq!(keys, ["photos/a.jpg"]);
+    assert_eq!(page.skipped_keys, 4);
+    // names that only look like dots are fine
+    assert!(lightcraft_bucket::valid_key("a/..b/c.d/...jpg"));
 }

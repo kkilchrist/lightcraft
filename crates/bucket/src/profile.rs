@@ -119,18 +119,26 @@ impl std::fmt::Debug for Secret {
     }
 }
 
-/// An access key: its id and secret.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// An access key: its id and secret. Neither prints: `Debug` shows `Credentials { key_id: …, secret: … }` (a key
+/// id names an account and a key, so it is kept out of logs too).
+#[derive(Clone, PartialEq, Eq)]
 pub struct Credentials {
     pub key_id: String,
     pub secret: Secret,
+}
+
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Credentials { key_id: …, secret: … }")
+    }
 }
 
 /// One bucket and how to reach it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Profile {
     pub provider: Provider,
-    /// `https://host[:port]` (or `http://` for a local server). `None` only for S3, which derives
+    /// `https://host[:port]` (or `http://` for a server on this computer: a client refuses plain `http://` to any other
+    /// host). `None` only for S3, which derives
     /// `https://s3.<region>.amazonaws.com`.
     pub endpoint: Option<String>,
     /// The signing region (`auto` for R2).
@@ -292,6 +300,7 @@ mod tests {
         let p = parse_credentials(FILE, "s3-read").unwrap();
         let shown = format!("{p:?} {:#?}", p.credentials);
         assert!(!shown.contains("se#cr=et"), "{shown}");
-        assert!(shown.contains("AKIDEXAMPLE"));
+        assert!(!shown.contains("AKIDEXAMPLE"), "the key id stays out too: {shown}");
+        assert!(shown.contains("S3") && shown.contains("b1"), "the rest of the profile still shows: {shown}");
     }
 }
