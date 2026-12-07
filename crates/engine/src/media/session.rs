@@ -555,6 +555,11 @@ impl crate::Session {
     pub fn quick_thumb_job(&mut self, job: &RenderJob) -> Option<QuickJob> {
         let p = self.catalog.photo(job.photo)?.clone();
         let (path, l) = self.embedded_of(&p)?;
+        // an original that is offline (or only in its bucket) with a smart preview: the thumbnail is rendered from the
+        // smart preview, on this computer, rather than read from the original's embedded preview over the network
+        if self.media.smart_stands_in(&p) {
+            return None;
+        }
         let edge = job.request.max_w.max(job.request.max_h);
         Some(QuickJob {
             request_id: 0,

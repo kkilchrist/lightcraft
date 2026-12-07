@@ -337,6 +337,20 @@ impl MediaCache {
         r
     }
 
+    /// Whether photo `p`'s smart preview stands in for its original: the original is known to be offline (an original
+    /// only in its bucket reads as offline) and the smart preview is known to be there (cached answers only).
+    pub(crate) fn smart_stands_in(&self, p: &Photo) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let (Source::File { path }, Some(dir)) = (&p.source, &self.smart_dir)
+            && self.availability.is_offline(path)
+        {
+            let sharded = crate::smart::sharded_file_path(dir, p);
+            let legacy = dir.join(crate::smart::file_name(p));
+            return [sharded, legacy].iter().any(|sp| self.availability.exists(&sp.to_string_lossy()) == Some(true));
+        }
+        false
+    }
+
     /// Is photo `p`'s original known to be missing (cached answer only)?
     fn original_offline(&self, p: &Photo) -> bool {
         matches!(&p.source, Source::File { path } if self.availability.is_offline(path))

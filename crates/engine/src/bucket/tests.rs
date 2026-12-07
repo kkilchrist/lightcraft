@@ -639,3 +639,22 @@ fn an_unreachable_bucket_is_not_a_bad_parameter() {
     // a parameter that is wrong still is
     assert_eq!(r.s.execute("bucket.list", &json!({"ref": "nope"})).unwrap_err().kind(), crate::ErrorKind::BadParams);
 }
+
+/// A raw in a bucket with a smart preview gets its grid thumbnail from the smart preview, with no request to the
+/// bucket (measurement B: an ARW's thumbnail read its embedded preview by ranges, 4 requests, where a HIF's took none).
+#[test]
+fn a_raw_with_a_smart_preview_gets_its_grid_thumbnail_with_no_request() {
+    let mut r = rig("smart-thumb");
+    // (an embedded preview big enough to be the thumbnail)
+    let fixture = crate::files::tests::Fixture { dng: true, sony: true, ..Default::default() };
+    r.fake.put("shoot/b.dng", crate::files::tests::tiff_with_preview_strip(&jpeg(512, 342, 1), 3_000_000, fixture));
+    add(&mut r.s, &["shoot/b.dng"]);
+    let id = r.s.active().unwrap();
+    let built = r.s.execute("library.smartPreviews", &json!({})).unwrap();
+    assert_eq!(built["built"], 1, "{built}");
+    r.s.execute("bucket.evict", &json!({})).unwrap();
+    r.fake.clear_calls();
+    let thumb = r.s.execute("photo.gridThumbnail", &json!({"id": id.0, "fresh": true})).unwrap();
+    assert_eq!(thumb["ok"], true, "{thumb}");
+    assert!(r.fake.calls().is_empty(), "{:?}", r.fake.calls());
+}
