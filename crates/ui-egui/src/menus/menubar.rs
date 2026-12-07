@@ -1026,7 +1026,10 @@ fn node(app: &LightcraftApp, e: &MenuEntry) -> MenuNode {
         "photo.delete" if matches!(app.session.source, lightcraft_engine::LibrarySource::Album(_)) => None,
         _ => shortcut,
     };
-    item(&e.id, Value::Null, live_label(app, &e.id, &e.label), shortcut, e.enabled, checked(app, &e.id))
+    // an engine command that needs a file on this computer, with a photo in a bucket selected: the engine refuses it
+    // when it runs (its enabled rule doesn't look at where originals are), so the menu shows it off
+    let enabled = e.enabled && crate::bucket::refused_for_selection(app, &e.id).is_none();
+    item(&e.id, Value::Null, live_label(app, &e.id, &e.label), shortcut, enabled, checked(app, &e.id))
 }
 
 /// Drop leading, trailing and doubled separators (also inside submenus) and empty submenus.

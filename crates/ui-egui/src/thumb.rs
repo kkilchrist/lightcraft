@@ -131,6 +131,7 @@ impl Surface {
             Mark::Copy => ("copy", "film:copy"),
             Mark::Preview => ("badge:previewOnly", "film:previewOnly"),
             Mark::Failed => ("badge:failed", "film:failed"),
+            Mark::Bucket => ("badge:bucket", "film:bucket"),
         };
         format!("{}:{}", if self == Surface::Grid { grid } else { film }, id.0)
     }
@@ -142,6 +143,8 @@ enum Mark {
     Copy,
     Preview,
     Failed,
+    /// Where the original of a photo in a bucket is ([`crate::bucket::Where`]).
+    Bucket,
 }
 
 // ------------------------------------------------------------------------ the marks row
@@ -375,6 +378,20 @@ pub(crate) fn spoken_rating(rating: u8) -> String {
 /// What the failure mark says on hover: why the photo has no thumbnail, in plain words, where to
 /// go from there, and the error itself. (The loupe's pill uses the same two headlines.)
 pub(crate) fn failure_text(offline: bool, error: &str) -> String {
+    // a photo in a bucket whose original isn't downloaded, and no picture of it kept: not a failure either
+    match crate::bucket::sentinel(error) {
+        Some(crate::bucket::Sentinel::Offline) => {
+            let head = crate::i18n::tr("Bucket can't be reached · no preview kept");
+            let hint = crate::i18n::tr("LightCraft tries the bucket again shortly; Try Again in the Buckets section does it now.");
+            return format!("{head}\n{hint}");
+        }
+        Some(_) => {
+            let head = crate::i18n::tr("Original in the bucket · no preview kept");
+            let hint = crate::i18n::tr("Open the photo to download its original, or build its Smart Preview.");
+            return format!("{head}\n{hint}");
+        }
+        None => {}
+    }
     if online_only(error) {
         // not a failure: the grid doesn't download an online-only original for its thumbnail
         let head = crate::i18n::tr("Online only · no preview kept");
@@ -429,6 +446,8 @@ pub(crate) struct Thumb<'a> {
     /// Whether the surface tints the cell around the photo with its colour label (the square grid
     /// and the filmstrip do; the justified grid has no surround).
     pub surround: bool,
+    /// Where the original is, for a photo in a bucket whose badge the surface shows ([`crate::bucket::badge_state`]).
+    pub bucket: Option<crate::bucket::Where>,
 }
 
 /// Draws the overlay; returns the stack badge's response, which covers part of the cell, so that
@@ -460,6 +479,10 @@ pub(crate) fn overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, th: &Thumb) ->
     if let Some(name) = &photo.copy_name {
         hard.extend(copy_tag(ui, th, &t, name, stack_rect.map(|r| r.width())));
     }
+    if let Some(state) = th.bucket {
+        let copy = hard.iter().copied().find(|r| Some(*r) != stack_rect);
+        hard.extend(bucket_badge(ui, th, state, copy, stack_rect));
+    }
     if let Some(why) = &photo.preview_only {
         preview_pill(ui, th, &t, why, stack_rect, &hard, bar.as_slice());
     }
@@ -477,7 +500,11 @@ fn failure_mark(app: &LightcraftApp, ui: &mut egui::Ui, th: &Thumb, t: &Tokens, 
     let side = (th.rect.width().min(th.rect.height()) * 0.4).clamp(12.0, 22.0);
     let icon = Rect::from_center_size(th.rect.center(), vec2(side, side));
     // (the text colour: it stands 3:1 on every theme's placeholder, which the amber does not on the light ones)
-    let mark = if online_only(error) { Icon::Cloud } else { Icon::Warning };
+    let mark = if online_only(error) || crate::bucket::sentinel(error).is_some_and(|s| s != crate::bucket::Sentinel::Offline) {
+        Icon::Cloud
+    } else {
+        Icon::Warning
+    };
     paint(&clipped(ui, th), icon, mark, t.text);
     let target = icon.expand(4.0).intersect(th.rect);
     register(ui, th.surface.widget(Mark::Failed, id), target);
@@ -617,6 +644,69 @@ fn copy_tag(ui: &mut egui::Ui, th: &Thumb, t: &Tokens, name: &str, stack_w: Opti
     ui.interact(br, egui::Id::unique((th.surface, "copy-tag", id.0)), Sense::hover())
         .on_hover_text(&tip)
         .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &tip));
+    Some(br)
+}
+
+/// Where the bucket badge goes on `photo`: its top right corner, or below the virtual-copy tag (`copy`) when that
+/// holds the corner; `None` when it fits nowhere inside the photo clear of the stack badge and the copy tag.
+pub(crate) fn bucket_badge_place(photo: Rect, copy: Option<Rect>, stack: Option<Rect>, m: &Metrics) -> Option<Rect> {
+    let side = m.badge;
+    let x = photo.right() - m.inset - side;
+    let y = copy.map_or(photo.top() + m.inset, |c| c.bottom() + 3.0);
+    let r = Rect::from_min_size(pos2(x, y), vec2(side, side));
+    let inside = r.left() >= photo.left() + m.inset && r.bottom() <= photo.bottom() - m.inset;
+    let clear = [copy, stack].into_iter().flatten().all(|o| !o.intersects(r));
+    (inside && clear).then_some(r)
+}
+
+/// An arc of the circle round `c` (radius `r`) from the top, clockwise, over `share` of the turn.
+fn arc(p: &Painter, c: egui::Pos2, r: f32, share: f32, stroke: Stroke) {
+    let steps = ((share * 48.0).ceil() as usize).max(2);
+    let points: Vec<egui::Pos2> = (0..=steps)
+        .map(|i| {
+            let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * share * i as f32 / steps as f32;
+            pos2(c.x + r * a.cos(), c.y + r * a.sin())
+        })
+        .collect();
+    p.add(egui::Shape::line(points, stroke));
+}
+
+/// The badge of a photo whose original is in a bucket: a cloud (only in the bucket), a check (downloaded), a ring
+/// filling up (downloading, uploading), a clock (waiting to upload) or a warning (the bucket can't be reached).
+/// Each state has a shape of its own, not only a colour; white on the dark pill the other badges use. Its tooltip
+/// and spoken name say the state and what it means.
+fn bucket_badge(ui: &mut egui::Ui, th: &Thumb, state: crate::bucket::Where, copy: Option<Rect>, stack: Option<Rect>) -> Option<Rect> {
+    use crate::bucket::Where;
+    let m = th.surface.metrics();
+    let br = bucket_badge_place(th.rect, copy, stack, &m)?;
+    let p = clipped(ui, th);
+    let c = br.center();
+    p.circle_filled(c, br.width() / 2.0, Color32::from_black_alpha(165));
+    let icon = br.shrink(br.width() * 0.12);
+    let ring = |p: &Painter, done: u64, total: u64| {
+        let r = br.width() / 2.0 - 2.0;
+        p.circle_stroke(c, r, Stroke::new(1.5, Color32::from_white_alpha(70)));
+        arc(p, c, r, crate::bucket::fraction(done, total).unwrap_or(0.1), Stroke::new(2.0, Color32::WHITE));
+    };
+    match state {
+        Where::Remote => paint(&p, icon, Icon::Cloud, Color32::WHITE),
+        Where::Local => paint(&p, icon, Icon::Check, Color32::WHITE),
+        Where::PendingUpload => paint(&p, icon, Icon::Clock, Color32::WHITE),
+        Where::Unreachable => paint(&p, icon, Icon::Warning, Color32::WHITE),
+        Where::Downloading { done, total } | Where::Uploading { done, total } => {
+            ring(&p, done, total);
+            let small = br.shrink(br.width() * 0.3);
+            paint(&p, small, Icon::Cloud, Color32::WHITE);
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+        }
+    }
+    let id = th.photo.id;
+    register(ui, th.surface.widget(Mark::Bucket, id), br);
+    let head = crate::bucket::headline(state);
+    let tip = format!("{head}\n{}", crate::bucket::hint(state));
+    ui.interact(br, egui::Id::unique((th.surface, "bucket-badge", id.0)), Sense::hover())
+        .on_hover_text(&tip)
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, tip.replace('\n', ": ")));
     Some(br)
 }
 

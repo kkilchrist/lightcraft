@@ -157,6 +157,7 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
                         hot: false,
                         failure,
                         surround: true,
+                        bucket: crate::bucket::badge_state(app, &photo, app.ui.settings.film_badges, false),
                     };
                     badge = crate::thumb::overlay(app, ui, &overlay);
                 }

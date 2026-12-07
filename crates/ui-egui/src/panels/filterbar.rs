@@ -433,6 +433,26 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             .map(|(l, v, c)| (l.to_string(), json!({"virtualCopy": v}), f.virtual_copy == c))
             .collect(),
     );
+    // where the originals are: in a bucket or on this computer's disks (only where some photo is in a bucket or the
+    // filter is on, so a library without buckets doesn't get a picker it can't use)
+    if f.in_bucket.is_some() || crate::bucket::reads_buckets(app) && !app.session.bucket_refs.is_empty() {
+        let bucket_label = match f.in_bucket {
+            None => "In a bucket or not",
+            Some(true) => "In a bucket",
+            Some(false) => "Not in a bucket",
+        };
+        picker(
+            app,
+            ui,
+            "inBucket",
+            bucket_label,
+            f.in_bucket.is_some(),
+            [("In a bucket or not", Value::Null, None), ("In a bucket", json!(true), Some(true)), ("Not in a bucket", json!(false), Some(false))]
+                .into_iter()
+                .map(|(l, v, b)| (l.to_string(), json!({"inBucket": v}), f.in_bucket == b))
+                .collect(),
+        );
+    }
 
     // metadata pickers
     let ui: &mut egui::Ui = if two_rows { &mut row2 } else { &mut row1 };

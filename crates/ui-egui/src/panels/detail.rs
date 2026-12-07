@@ -387,11 +387,15 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let rendering = ui.ctx().data_mut(|d| rendering_overdue(d.get_temp_mut_or(egui::Id::unique("loupe-rendering"), None), keys, coming, now));
     // the render failed while a stand-in is up: what is on screen is all there will be (also while
     // a library change retries it)
-    let failed = failed_render(app, id, !rendering && (!show_before || split), shown);
-    if rendering || failed.is_some() {
-        let over = if crop_tool { canvas } else { img_rect.intersect(if split { main_area } else { canvas }) };
-        let over = if over.is_positive() { over } else { canvas };
-        status_pill(ui, app, &photo, [canvas, over], nav, failed);
+    let failed = failed_render(app, id, !rendering && (!show_before || split), shown).map(str::to_string);
+    let over = if crop_tool { canvas } else { img_rect.intersect(if split { main_area } else { canvas }) };
+    let over = if over.is_positive() { over } else { canvas };
+    // a photo in a bucket: its download as it runs, or why there is no picture and the way on (with nothing drawn
+    // at all, the failure the canvas shows is the render's)
+    let failure = failed.clone().or_else(|| (shown == "none").then(|| app.renderer.failure_of(Slot::Main, id).map(str::to_string)).flatten());
+    let bucket = info::bucket_pill(ui, app, &photo, canvas, over, nav, failure.as_deref());
+    if !bucket && (rendering || failed.is_some()) {
+        status_pill(ui, app, &photo, [canvas, over], nav, failed.as_deref());
     }
     if !fullscreen {
         photo.preview_only.as_deref().inspect(|why| preview_only_pill(ui, canvas, why));
@@ -642,6 +646,12 @@ fn window_views(mode: ViewMode, v: &Views) -> Vec<WindowView> {
 /// What the canvas says when nothing could be drawn: why the photo failed, or that it is rendering.
 fn none_message(app: &LightcraftApp, p: &egui::Painter, t: &Tokens, canvas: Rect, id: PhotoId) {
     match app.renderer.failure_of(Slot::Main, id) {
+        // an original in a bucket with no picture kept: nothing is wrong with the photo (the pill says what to do)
+        Some(e) if crate::bucket::sentinel(e).is_some() => {
+            let head = crate::i18n::tr("No picture of this photo on this computer yet");
+            p.text(canvas.center() - vec2(0.0, 10.0), Align2::CENTER_CENTER, head, t.semibold(14.0), t.text);
+            p.text(canvas.center() + vec2(0.0, 12.0), Align2::CENTER_CENTER, crate::bucket::error_text(e), t.font(12.0), t.text_dim);
+        }
         Some(e) => {
             p.text(canvas.center() - vec2(0.0, 10.0), Align2::CENTER_CENTER, crate::i18n::tr("This photo can't be opened"), t.semibold(14.0), t.text);
             p.text(canvas.center() + vec2(0.0, 12.0), Align2::CENTER_CENTER, e, t.font(12.0), t.text_dim);

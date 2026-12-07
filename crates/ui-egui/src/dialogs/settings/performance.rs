@@ -85,7 +85,136 @@ pub(super) fn performance_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &To
     );
     #[cfg(not(target_arch = "wasm32"))]
     smart_previews(app, ui, t);
+    #[cfg(not(target_arch = "wasm32"))]
+    bucket_originals(app, ui, t);
     ai_masks(app, ui, t);
+}
+
+/// The limits the cache of originals downloaded from buckets offers, in MB (`bucket.cache {limitMb}`).
+#[cfg(not(target_arch = "wasm32"))]
+const BUCKET_CACHE_MB: [u64; 6] = [5_000, 10_000, 20_000, 50_000, 100_000, 200_000];
+
+/// "20 GB" for 20 000 MB (the engine's limits are decimal: 20 000 MB is the default).
+#[cfg(not(target_arch = "wasm32"))]
+fn gb_label(mb: u64) -> String {
+    if mb.is_multiple_of(1000) { format!("{} GB", mb / 1000) } else { format!("{mb} MB") }
+}
+
+/// Originals downloaded from buckets (`docs/bucket-originals.md`): the cache's size limit, what is in it, its folder
+/// (set per computer, so read-only here), Clear Downloads, and this session's request counts with Reset. Shown when
+/// the session reads buckets; a cache folder that can't be used says why (`bucket.cache`'s `error`).
+#[cfg(not(target_arch = "wasm32"))]
+fn bucket_originals(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
+    if !crate::bucket::reads_buckets(app) {
+        return;
+    }
+    // (the cache's size is added up from its folder: refreshed every 2 s and after a change, not each frame)
+    let memo = egui::Id::unique("bucket-cache-report");
+    let now = ui.input(|i| i.time);
+    let (cache, stats): (Value, Value) = match ui.data(|d| d.get_temp::<(f64, Value, Value)>(memo)) {
+        Some((at, c, s)) if now - at < 2.0 => (c, s),
+        _ => {
+            let c = app.run("bucket.cache", json!({})).unwrap_or(Value::Null);
+            let s = app.run("bucket.stats", json!({})).unwrap_or(Value::Null);
+            ui.data_mut(|d| d.insert_temp(memo, (now, c.clone(), s.clone())));
+            (c, s)
+        }
+    };
+    let forget = |ui: &egui::Ui| ui.data_mut(|d| d.remove::<(f64, Value, Value)>(memo));
+    heading(ui, t, "Bucket originals");
+    let cur = cache["limitMb"].as_u64().unwrap_or(20_000);
+    row(ui, t, crate::i18n::tr("Size limit"), |ui| {
+        let custom = (!BUCKET_CACHE_MB.contains(&cur)).then(|| gb_label(cur));
+        let labels: Vec<String> = BUCKET_CACHE_MB.iter().map(|mb| gb_label(*mb)).collect();
+        let mut opts: Vec<(u64, &str)> = BUCKET_CACHE_MB.iter().zip(&labels).map(|(mb, l)| (*mb, l.as_str())).collect();
+        if let Some(l) = &custom {
+            opts.push((cur, l.as_str()));
+        }
+        let mut v = cur;
+        if choices(ui, "settingsBucketCache", &opts, &mut v) && super::controls::live(ui) {
+            if let Err(e) = app.run("bucket.cache", json!({"limitMb": v})) {
+                app.toast(ui.ctx(), e);
+            }
+            forget(ui);
+        }
+    });
+    hint(
+        ui,
+        t,
+        crate::i18n::tr(
+            "Originals opened or exported are kept on this computer up to this size; the ones used least recently go first. They stay in the bucket. A size the list doesn't offer is set with bucket.cache.",
+        ),
+    );
+    let used = cache["usedBytes"].as_u64().unwrap_or(0);
+    let files = cache["files"].as_u64().unwrap_or(0);
+    let pinned = cache["pinned"].as_u64().unwrap_or(0);
+    let mut cleared = None;
+    row(ui, t, crate::i18n::tr("In use"), |ui| {
+        let mut text = crate::i18n::tr_format!("{mb} MB · {n} originals", mb = crate::bucket::mb(used), n = files);
+        if pinned > 0 {
+            text.push_str(&crate::i18n::tr_format!(" · {n} waiting to upload", n = pinned));
+        }
+        let r = ui.label(RichText::new(text).color(t.text));
+        register(ui, "text:settingsBucketUsed", r.rect);
+        if super::controls::button(ui, "settingsBucketClear", "Clear Downloads", files > pinned) {
+            cleared = Some(app.run("bucket.evict", json!({})));
+        }
+    });
+    if let Some(r) = cleared {
+        forget(ui);
+        crate::bucket::originals_changed(app);
+        match r {
+            Ok(v) => {
+                let n = v["evicted"].as_u64().unwrap_or(0);
+                let kept = v["kept"].as_array().map_or(0, Vec::len);
+                let mut msg = crate::i18n::tr_format!(
+                    "Removed {n} downloaded originals ({mb} MB)",
+                    n = n,
+                    mb = crate::bucket::mb(v["bytes"].as_u64().unwrap_or(0))
+                );
+                if kept > 0 {
+                    msg.push_str(&crate::i18n::tr_format!("; kept {kept} in use or waiting to upload", kept = kept));
+                }
+                app.toast(ui.ctx(), msg);
+            }
+            Err(e) => app.toast(ui.ctx(), e),
+        }
+    }
+    row(ui, t, crate::i18n::tr("Folder"), |ui| {
+        let dir = cache["dir"].as_str().unwrap_or_default();
+        let shown = if dir.is_empty() { crate::i18n::tr("None").to_string() } else { dir.to_string() };
+        path_label(ui, "settingsBucketFolder", &shown, egui::TextStyle::Body.resolve(ui.style()), t.text, 0.0);
+    });
+    if let Some(e) = cache["error"].as_str() {
+        let r = ui.add(egui::Label::new(RichText::new(e).color(t.reject)).wrap());
+        crate::widgets::register_response("text:settingsBucketError", r.rect, &r);
+    }
+    hint(ui, t, crate::i18n::tr("Set for this computer with LIGHTCRAFT_BUCKET_CACHE_DIR, not by the library."));
+    let total = &stats["total"];
+    let n = |k: &str| total[k].as_u64().unwrap_or(0);
+    let mut reset = false;
+    row(ui, t, crate::i18n::tr("This session"), |ui| {
+        let requests =
+            if n("requests") == 1 { crate::i18n::tr("1 request").to_string() } else { crate::i18n::tr_format!("{n} requests", n = n("requests")) };
+        let text = crate::i18n::tr_format!(
+            "{requests} · {down} MB down · {up} MB up · {retries} retried · {errors} failed",
+            requests = requests,
+            down = crate::bucket::mb(n("bytesDown")),
+            up = crate::bucket::mb(n("bytesUp")),
+            retries = n("retries"),
+            errors = n("errors"),
+        );
+        let r = ui.add(egui::Label::new(RichText::new(text).color(t.text)).wrap());
+        register(ui, "text:settingsBucketStats", r.rect);
+    });
+    ui.horizontal(|ui| {
+        ui.add_space(LABEL_W);
+        reset = super::controls::button(ui, "settingsBucketStatsReset", "Reset Counts", n("requests") > 0);
+    });
+    if reset {
+        let _ = app.run("bucket.stats", json!({"reset": true}));
+        forget(ui);
+    }
 }
 
 /// Where AI masks (SAM 3) run: the choice (`segment.settings {runOn}`), what they run on, why not on

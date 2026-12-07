@@ -364,6 +364,49 @@ pub(crate) fn failed_pill(
     super::host::target(ui, ("render-failed", id), r, super::host::Target::new(format!("{text}: {error}")).hover_only().tooltip(error));
 }
 
+/// The loupe's pill for a photo in a bucket: the download of its original as it runs ("Downloading original… 3.1 of
+/// 20.0 MB"), or why there is no picture of it, each with the way on: the bucket can't be reached (Try Again), the
+/// download was cancelled or not started (Download Original). A live region, so the change is announced. Returns
+/// whether it showed (then the generic failure pill doesn't).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bucket_pill(
+    ui: &mut egui::Ui,
+    app: &mut LightcraftApp,
+    photo: &lightcraft_catalog::Photo,
+    canvas: Rect,
+    over: Rect,
+    navigator: Option<Rect>,
+    failed: Option<&str>,
+) -> bool {
+    use crate::bucket::{Sentinel, Where};
+    let Some(state) = crate::bucket::state_of(app, photo) else { return false };
+    let why = failed.and_then(crate::bucket::sentinel);
+    let (text, action) = match (state, why) {
+        (Where::Downloading { .. }, _) => {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+            (crate::bucket::headline(state), None)
+        }
+        (_, Some(Sentinel::Offline)) => (crate::i18n::tr("Bucket can't be reached · Try Again").to_string(), Some(crate::i18n::tr("Try Again"))),
+        (_, Some(Sentinel::Cancelled)) => {
+            (crate::i18n::tr("Download cancelled · Download Original").to_string(), Some(crate::i18n::tr("Download Original")))
+        }
+        (_, Some(Sentinel::Remote)) => {
+            (crate::i18n::tr("Original in the bucket · Download Original").to_string(), Some(crate::i18n::tr("Download Original")))
+        }
+        _ => return false,
+    };
+    let caution = action.is_some();
+    let r = loupe_pill(ui, canvas, over, navigator, "loupe:bucket", &text, caution);
+    let tip = crate::bucket::hint(state);
+    let spec = super::host::Target::new(text.clone()).tooltip(tip);
+    let out = super::host::target(ui, ("loupe-bucket", photo.id.0), r, if action.is_some() { spec } else { spec.hover_only() });
+    crate::widgets::announce_live(&out.response);
+    if action.is_some() && out.clicked() {
+        crate::bucket::try_again(app, photo);
+    }
+    true
+}
+
 pub(super) fn quick_name(q: lightcraft_engine::media::QuickSource) -> &'static str {
     use lightcraft_engine::media::QuickSource;
     match q {

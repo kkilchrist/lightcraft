@@ -96,7 +96,12 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         let small = |ui: &mut egui::Ui, text: &str| ui.label(egui::RichText::new(crate::i18n::tr(text)).size(11.5).color(t.text_dim));
         small(ui, "File Name");
         ui.allocate_ui_with_layout(vec2(ui.available_width(), 22.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if crate::widgets::icon_button(ui, "infoRename", Icon::Pencil, vec2(20.0, 20.0), false, true, "Rename…").clicked() {
+            // (a key in a bucket is no file name LightCraft can change: the pencil is off, its tooltip says why)
+            let refused = crate::bucket::path_of(&p).map(|_| crate::bucket::refusal("Renaming the file"));
+            let tip = refused.clone().unwrap_or_else(|| crate::i18n::tr("Rename…").to_string());
+            if crate::widgets::icon_button(ui, "infoRename", Icon::Pencil, vec2(20.0, 20.0), false, refused.is_none(), &tip).clicked()
+                && refused.is_none()
+            {
                 let _ = app.run("dialog.rename", json!({}));
             }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -104,14 +109,22 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             });
         });
         ui.add_space(4.0);
-        small(ui, "File Path");
+        // a photo in a bucket: where its original is, as people see it (`s3://bucket/key`), never a URL
+        let in_bucket = crate::bucket::location_of(app, &p);
+        // (not "Location": that is where the photo was taken, further down)
+        small(ui, if in_bucket.is_some() { "Original in Bucket" } else { "File Path" });
         ui.horizontal(|ui| {
             let path = match &p.source {
+                _ if in_bucket.is_some() => in_bucket.clone().unwrap_or_default(),
                 lightcraft_catalog::Source::File { path } => path.clone(),
                 lightcraft_catalog::Source::Demo { .. } => crate::i18n::tr("Generated demo photo").into(),
             };
             // Selectable so the source path can still be copied (#1885 turned plain labels off).
-            ui.add(egui::Label::new(egui::RichText::new(path).size(12.0).color(t.text_label)).truncate().selectable(true));
+            let shown = ui.add(egui::Label::new(egui::RichText::new(&path).size(12.0).color(t.text_label)).truncate().selectable(true));
+            if in_bucket.is_some() {
+                crate::widgets::register_response("text:infoLocation", shown.rect, &shown);
+                shown.on_hover_text(&path);
+            }
             if crate::menus::ui_enabled(app, "app.showInFinder") {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if crate::widgets::icon_button(ui, "infoReveal", Icon::Folder, vec2(20.0, 20.0), false, true, crate::menus::reveal_label())
@@ -122,6 +135,9 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 });
             }
         });
+        if in_bucket.is_some() {
+            bucket_lines(app, ui, &t, &p);
+        }
         ui.add_space(4.0);
         small(ui, "Captured");
         ui.allocate_ui_with_layout(vec2(ui.available_width(), 22.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -237,7 +253,8 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 let legacy = d.join(lightcraft_engine::smart::file_name(&p));
                 avail.exists(&shard.to_string_lossy()) == Some(true) || avail.exists(&legacy.to_string_lossy()) == Some(true)
             });
-            if !online || smart {
+            // (a photo in a bucket: said under its location)
+            if !crate::bucket::in_bucket(&p) && (!online || smart) {
                 let text = match (online, smart) {
                     (false, true) => "Original offline · editing the smart preview",
                     (false, false) => "Original offline · no smart preview",
@@ -255,6 +272,86 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             let _ = app.run("dialog.allMetadata", json!({}));
         }
     });
+}
+
+/// Where the original of a photo in a bucket is now and what that means for editing it, its size, why the last
+/// download failed, and what can be done: Download Original (or Remove Download) and Build Smart Preview. The state line
+/// is a live region, so a download that finishes or fails is announced.
+fn bucket_lines(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, p: &lightcraft_catalog::Photo) {
+    use crate::bucket::Where;
+    let Some(state) = crate::bucket::state_of(app, p) else { return };
+    // (a cached answer, checked off the UI thread: unknown counts as no Smart Preview)
+    let avail = &app.session.media.availability;
+    let smart = app.session.media.smart_dir.as_ref().is_some_and(|d| {
+        let shard = lightcraft_engine::smart::sharded_file_path(d, p);
+        let legacy = d.join(lightcraft_engine::smart::file_name(p));
+        avail.exists(&shard.to_string_lossy()) == Some(true) || avail.exists(&legacy.to_string_lossy()) == Some(true)
+    });
+    let text = match state {
+        Where::Remote if smart => crate::i18n::tr("Original in the bucket · editing the Smart Preview").to_string(),
+        Where::Remote => crate::i18n::tr("Original in the bucket · no Smart Preview").to_string(),
+        Where::Unreachable if smart => crate::i18n::tr("Bucket can't be reached · editing the Smart Preview").to_string(),
+        Where::Unreachable => crate::i18n::tr("Bucket can't be reached · no Smart Preview").to_string(),
+        other => crate::bucket::headline(other),
+    };
+    ui.add_space(6.0);
+    let caution = matches!(state, Where::Unreachable) || (matches!(state, Where::Remote) && !smart);
+    let line = ui.add(egui::Label::new(egui::RichText::new(&text).color(if caution { t.caution } else { t.text_label })).wrap());
+    crate::widgets::register_response("text:infoBucketState", line.rect, &line);
+    crate::widgets::announce_live(&line);
+    if p.file_size > 0 {
+        ui.label(egui::RichText::new(crate::i18n::tr_format!("{mb} MB", mb = crate::bucket::mb(p.file_size))).size(11.5).color(t.text_dim));
+    }
+    if let Some(e) = app.ui.bucket.failed.get(&p.id).cloned() {
+        let why = crate::bucket::error_text(&e);
+        let r = ui.add(egui::Label::new(egui::RichText::new(crate::i18n::tr_format!("Download stopped: {why}", why = why)).color(t.caution)).wrap());
+        crate::widgets::register_response("text:infoBucketError", r.rect, &r);
+        crate::widgets::announce_live(&r);
+    }
+    let busy = crate::bucket::downloading(app, p.id) || matches!(state, Where::Downloading { .. });
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| match state {
+        Where::Remote | Where::Unreachable | Where::Downloading { .. } => {
+            let label = if busy { crate::i18n::tr("Downloading…") } else { crate::i18n::tr("Download Original") };
+            if text_button(ui, "infoBucketDownload", label, busy)
+                .on_hover_text(crate::i18n::tr("Keep the original on this computer: opening and exporting use it"))
+                .clicked()
+                && !busy
+            {
+                crate::bucket::download(app, ui.ctx(), &[p.id], false);
+            }
+            if !smart
+                && text_button(ui, "infoBucketSmart", crate::i18n::tr("Download & Build Smart Preview"), busy)
+                    .on_hover_text(crate::i18n::tr("A Smart Preview is built from the original, so it is downloaded first"))
+                    .clicked()
+                && !busy
+            {
+                crate::bucket::download(app, ui.ctx(), &[p.id], true);
+            }
+        }
+        Where::Local => {
+            if text_button(ui, "infoBucketEvict", crate::i18n::tr("Remove Download"), false)
+                .on_hover_text(crate::i18n::tr("Frees the space on this computer; the original stays in the bucket"))
+                .clicked()
+            {
+                match app.run("bucket.evict", json!({"ids": [p.id.0]})) {
+                    Ok(r) if r["evicted"].as_u64() == Some(0) => {
+                        app.toast(ui.ctx(), crate::i18n::tr("The original is in use or waiting to upload: it was kept"))
+                    }
+                    Ok(_) => crate::bucket::originals_changed(app),
+                    Err(e) => app.toast(ui.ctx(), e),
+                }
+            }
+            if !smart
+                && text_button(ui, "infoBucketSmart", crate::i18n::tr("Build Smart Preview"), false).clicked()
+                && let Err(e) = app.run("library.smartPreviews", json!({"ids": [p.id.0], "background": true}))
+            {
+                app.toast(ui.ctx(), e);
+            }
+        }
+        Where::PendingUpload | Where::Uploading { .. } => {}
+    });
+    ui.add_space(4.0);
 }
 
 /// The camera card at the top of Info: camera, lens, size · file size and format, then the

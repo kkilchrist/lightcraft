@@ -837,6 +837,7 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
         hot: engaged,
         failure,
         surround: square,
+        bucket: crate::bucket::badge_state(app, &photo, show_marks, app.ui.settings.grid_badges == crate::state::GridBadges::Always),
     };
     let badge = crate::thumb::overlay(app, ui, &overlay);
     if let Some(resp) = &resp {
@@ -856,6 +857,9 @@ pub(crate) fn cell_description(app: &LightcraftApp, photo: &lightcraft_catalog::
     }
     if let Some(l) = photo.label {
         spoken.push_str(&crate::i18n::tr_format!(", {} label", crate::i18n::color_label(&app.session.catalog, l)));
+    }
+    if let Some(state) = crate::bucket::state_of(app, photo) {
+        spoken.push_str(&crate::bucket::spoken(state));
     }
     spoken
 }
@@ -1437,7 +1441,12 @@ fn context_menu_open_and_edit(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Ph
         }
         // the raw itself, unrendered: for a raw developer set as the other editor
         let original = crate::menus::ui_enabled(app, "photo.openOriginalInExternal");
-        if Row::new(crate::i18n::tr("Open Original in Other Editor (RAW, no copy)")).enabled(original).show(ui) {
+        let row = refused_row(
+            app,
+            Row::new(crate::i18n::tr("Open Original in Other Editor (RAW, no copy)")).enabled(original),
+            "photo.openOriginalInExternal",
+        );
+        if row.show(ui) {
             let _ = app.run("photo.openOriginalInExternal", json!({}));
         }
     });
@@ -1527,12 +1536,21 @@ fn context_menu_albums(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) 
     }
 }
 
+/// `row` turned off with the reason as its tooltip, when command `id` needs a file on this computer and a selected
+/// photo is in a bucket (the engine would refuse it).
+fn refused_row(app: &LightcraftApp, row: Row, id: &str) -> Row {
+    match crate::bucket::refused_for_selection(app, id) {
+        Some(why) => row.enabled(false).tooltip(why),
+        None => row,
+    }
+}
+
 fn context_menu_file_actions(app: &mut LightcraftApp, ui: &mut egui::Ui) {
-    if Row::new(crate::i18n::tr("Rename…")).show(ui) {
+    if refused_row(app, Row::new(crate::i18n::tr("Rename…")), "dialog.rename").show(ui) {
         let _ = app.run("dialog.rename", json!({}));
     }
     let can_pick = app.services.pick_folder.is_some() || app.services.picker.is_some();
-    if can_pick && Row::new(crate::i18n::tr("Move to Folder…")).show(ui) {
+    if can_pick && refused_row(app, Row::new(crate::i18n::tr("Move to Folder…")), "photo.moveToFolder").show(ui) {
         // the folder dialog goes through the shared picker (off the UI thread where the host has
         // one: then photo.moveToFolder runs when it closes)
         let req = crate::pick::PickRequest::folder(crate::i18n::tr("Move to Folder…"));
@@ -1543,6 +1561,20 @@ fn context_menu_file_actions(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         {
             match app.run("photo.moveToFolder", json!({"folder": into})) {
                 Ok(r) => app.toast(ui.ctx(), crate::i18n::tr_format!("Moved {} photo(s)", r["moved"])),
+                Err(e) => app.toast(ui.ctx(), e),
+            }
+        }
+    }
+    // originals in a bucket: keep them on this computer, or free the space (they stay in the bucket)
+    let selected = app.session.selected();
+    if crate::bucket::any_in_bucket(app, &selected) {
+        if Row::new(crate::i18n::tr("Download Originals")).named("button:contextBucketDownload").show(ui) {
+            crate::bucket::download(app, ui.ctx(), &selected, false);
+        }
+        if Row::new(crate::i18n::tr("Remove Downloads")).named("button:contextBucketEvict").show(ui) {
+            let ids: Vec<u64> = selected.iter().map(|i| i.0).collect();
+            match app.run("bucket.evict", json!({"ids": ids})) {
+                Ok(_) => crate::bucket::originals_changed(app),
                 Err(e) => app.toast(ui.ctx(), e),
             }
         }
@@ -1619,18 +1651,19 @@ fn context_menu_stack_and_edits(app: &mut LightcraftApp, ui: &mut egui::Ui, id: 
 fn context_menu_locate_and_export(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     // the original moved or its drive is gone: point the photo at the file again
     // (a cached answer, checked off the UI thread)
-    let missing = matches!(&app.session.catalog.photo(id).map(|p| p.source.clone()), Some(lightcraft_catalog::Source::File { path }) if app.session.media.availability.is_offline(path));
+    // (an original in a bucket is never on disk to point at: its states are the bucket's)
+    let missing = matches!(&app.session.catalog.photo(id).map(|p| p.source.clone()), Some(lightcraft_catalog::Source::File { path }) if !lightcraft_catalog::is_remote_path(path) && app.session.media.availability.is_offline(path));
     if missing && Row::new(crate::i18n::tr("Locate Missing File…")).show(ui) {
         let _ = app.run("photo.locate", json!({}));
     }
     let reveal = crate::menus::ui_enabled(app, "app.showInFinder");
-    if Row::new(crate::i18n::tr(crate::menus::reveal_label())).enabled(reveal).show(ui) {
+    if refused_row(app, Row::new(crate::i18n::tr(crate::menus::reveal_label())).enabled(reveal), "app.showInFinder").show(ui) {
         let _ = app.run("app.showInFinder", json!({}));
     }
     // the photo's folder in the sidebar's Folders section, as Lightroom's Go to Folder in Library
     // (the photo right-clicked, which a multi-selection may leave other than the active one)
     let in_folders = crate::menus::show_in_folders_enabled(app, Some(id));
-    if Row::new(crate::i18n::tr("Show in Folders")).enabled(in_folders).show(ui) {
+    if refused_row(app, Row::new(crate::i18n::tr("Show in Folders")).enabled(in_folders), "app.showInFolders").show(ui) {
         let _ = app.run("app.showInFolders", json!({"id": id.0}));
     }
     if Row::new(crate::i18n::tr("Show in Map")).show(ui) {

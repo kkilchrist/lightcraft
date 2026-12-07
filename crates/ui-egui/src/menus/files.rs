@@ -80,6 +80,10 @@ pub(super) fn show_in_finder(app: &mut LightcraftApp) -> Result<Value, String> {
 fn photo_folder(app: &LightcraftApp, id: Option<lightcraft_catalog::PhotoId>) -> Option<String> {
     let photo = id.or_else(|| app.session.active()).and_then(|id| app.session.catalog.photo(id)).filter(|p| p.in_library())?;
     let lightcraft_engine::catalog::Source::File { path } = &photo.source else { return None };
+    // (a bucket's folders aren't rows of Folders: the Buckets section shows them)
+    if lightcraft_catalog::is_remote_path(path) {
+        return None;
+    }
     let dir = path.rfind(['/', '\\']).and_then(|i| path.get(..i.max(1)))?;
     (!lightcraft_catalog::folders::is_startup_disk(dir)).then(|| dir.to_string())
 }
