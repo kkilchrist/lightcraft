@@ -46,6 +46,14 @@ pub const DEFAULT_THUMBNAIL_DOWNLOAD_MB: u64 = 64;
 /// Whole downloads for grid thumbnails at once, at most: a grid scrolled through a folder doesn't fill the link.
 pub const THUMBNAIL_DOWNLOADS: usize = 2;
 
+/// How long a grid thumbnail waits for one of the [`THUMBNAIL_DOWNLOADS`] turns before it gives up (not downloaded):
+/// a render worker never waits long behind other thumbnails' downloads.
+pub const THUMBNAIL_TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What grid thumbnails may download whole in one session by default, in MB ([`BucketStore::thumbnail_original`]);
+/// `bucket.cache {thumbnailBudgetMb}` sets it per machine. Spent, a thumbnail that needs a download is not downloaded.
+pub const DEFAULT_THUMBNAIL_BUDGET_MB: u64 = 2048;
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -279,6 +287,18 @@ pub struct BucketStore {
     thumbnail_limit: AtomicU64,
     /// Whole downloads for grid thumbnails running now, and their turn ([`THUMBNAIL_DOWNLOADS`]).
     thumbnail_slots: (Mutex<usize>, std::sync::Condvar),
+    /// What grid thumbnails may download whole in this session, in bytes, and what they have (taken before each
+    /// download, given back when it fails).
+    thumbnail_budget: AtomicU64,
+    thumbnail_spent: AtomicU64,
+}
+
+/// The limits of a bounded whole download ([`BucketStore::thumbnail_original`]).
+struct Bound {
+    /// At most this many bytes.
+    max_bytes: u64,
+    /// Only this version of the object (`If-Match`).
+    etag: Option<String>,
 }
 
 /// What a check of a reference is remembered by: its id, read profile (which names the bucket) and prefix.
@@ -350,6 +370,8 @@ impl BucketStore {
             checked: Mutex::new(HashMap::new()),
             thumbnail_limit: AtomicU64::new(DEFAULT_THUMBNAIL_DOWNLOAD_MB << 20),
             thumbnail_slots: (Mutex::new(0), std::sync::Condvar::new()),
+            thumbnail_budget: AtomicU64::new(DEFAULT_THUMBNAIL_BUDGET_MB << 20),
+            thumbnail_spent: AtomicU64::new(0),
         }
     }
 
@@ -454,6 +476,7 @@ impl BucketStore {
 
     /// One request to `remote`'s bucket: refused at once while it is in its backoff; an unreachable answer starts one.
     fn call<T>(&self, remote: &Remote, f: impl FnOnce(&dyn ObjectStore) -> Result<T, Error>) -> Result<T, Failure> {
+        super::off_window_thread("a request").map_err(Failure::Other)?;
         if lock(&remote.down_until).is_some_and(|t| Instant::now() < t) {
             return Err(Failure::Offline);
         }
@@ -633,42 +656,76 @@ impl BucketStore {
         self.thumbnail_limit.load(Ordering::Relaxed)
     }
 
-    /// `path`'s original for a grid thumbnail that has no stored thumbnail and no ranged route: as [`Self::original`],
-    /// and in the background too when the object is at most the thumbnail download limit
-    /// ([`Self::set_thumbnail_download_limit`]): downloaded whole into the cache of originals (counted as
-    /// `thumbnail:whole`), [`THUMBNAIL_DOWNLOADS`] at a time. A larger one, with the limit 0, or in automatic work
-    /// ([`super::thumbnail_downloads_allowed`]) is [`BUCKET_REMOTE`].
+    /// What grid thumbnails may download whole in this session, in bytes.
+    pub fn set_thumbnail_budget(&self, bytes: u64) {
+        self.thumbnail_budget.store(bytes, Ordering::Relaxed);
+    }
+
+    /// What grid thumbnails may download whole in this session, and what they have downloaded, in bytes.
+    pub fn thumbnail_budget(&self) -> (u64, u64) {
+        (self.thumbnail_budget.load(Ordering::Relaxed), self.thumbnail_spent.load(Ordering::Relaxed))
+    }
+
+    /// `path`'s original for a thumbnail that has no stored thumbnail and no ranged route. Outside a grid thumbnail's
+    /// job: as [`Self::original`] (never on the window's thread). In a grid thumbnail's job
+    /// ([`super::for_grid_thumbnail`]), only when the object is at most the thumbnail download limit ([`Self::set_thumbnail_download_limit`]) and fits what is left
+    /// of the session's budget ([`Self::set_thumbnail_budget`]): downloaded whole into the cache of originals
+    /// (counted as `thumbnail:whole`), [`THUMBNAIL_DOWNLOADS`] at a time, only the object version that was sized
+    /// (`If-Match`) and never more bytes than that limit. Otherwise [`BUCKET_REMOTE`] (not downloaded).
     pub fn thumbnail_original(self: &Arc<Self>, path: &str) -> Result<(PathBuf, Lease), String> {
         if let Some(local) = self.local_file(path) {
             return Ok(local);
         }
-        if super::downloads_allowed() {
-            return self.fetch(path);
+        if !super::thumbnail_downloads_allowed() {
+            // (not a grid thumbnail: an interactive load downloads as any original does; anything else doesn't)
+            if super::downloads_allowed() {
+                return self.fetch(path);
+            }
+            return Err(BUCKET_REMOTE.to_string());
         }
         let limit = self.thumbnail_download_limit();
-        if limit == 0 || !super::thumbnail_downloads_allowed() {
+        if limit == 0 {
             return Err(BUCKET_REMOTE.to_string());
         }
         let l = Location::parse(path).ok_or_else(|| format!("{path}: not a bucket location"))?;
         let remote = self.remote(&l.reference)?;
-        // (the size: listed when the photo was added, else one HEAD)
-        let size = match remote.known(&l.key) {
-            Some(o) => o.size,
-            None => self.labelled("thumbnail:whole", || self.object(&remote, &l)).map_err(|f| f.text(&remote.reference.display(&l.key)))?.size,
-        };
-        if size > limit {
+        // (the size and version: listed when the photo was added, else one HEAD)
+        let info = self.labelled("thumbnail:whole", || self.object(&remote, &l)).map_err(|f| f.text(&remote.reference.display(&l.key)))?;
+        if info.size > limit {
             return Err(BUCKET_REMOTE.to_string());
         }
+        // the session's budget, taken before the download (two at once can't both fit in what is left for one)
+        let budget = self.thumbnail_budget.load(Ordering::Relaxed);
+        let took = self
+            .thumbnail_spent
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |spent| spent.checked_add(info.size).filter(|&after| after <= budget));
+        if took.is_err() {
+            return Err(BUCKET_REMOTE.to_string());
+        }
+        let give_back = || {
+            let _ = self.thumbnail_spent.try_update(Ordering::SeqCst, Ordering::SeqCst, |spent| Some(spent.saturating_sub(info.size)));
+        };
         let (count, turn) = &self.thumbnail_slots;
         let mut n = lock(count);
+        let deadline = Instant::now() + THUMBNAIL_TURN_WAIT;
         while *n >= THUMBNAIL_DOWNLOADS {
-            n = turn.wait(n).unwrap_or_else(PoisonError::into_inner);
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                drop(n);
+                give_back();
+                return Err(BUCKET_REMOTE.to_string());
+            }
+            n = turn.wait_timeout(n, left).map(|(g, _)| g).unwrap_or_else(|e| e.into_inner().0);
         }
         *n += 1;
         drop(n);
-        let got = self.fetch_as(path, Some("thumbnail:whole"));
+        let bound = Bound { max_bytes: info.size.min(limit), etag: Some(info.etag.clone()).filter(|e| !e.is_empty()) };
+        let got = self.fetch_as(path, Some("thumbnail:whole"), Some(&bound));
         *lock(count) -= 1;
         turn.notify_one();
+        if got.is_err() {
+            give_back();
+        }
         got
     }
 
@@ -676,11 +733,12 @@ impl BucketStore {
     /// stack (`bucketDownload`, in bytes); the cached file when it is there already. A cancelled or failed download
     /// leaves no file and no cache entry.
     pub fn fetch(self: &Arc<Self>, path: &str) -> Result<(PathBuf, Lease), String> {
-        self.fetch_as(path, None)
+        self.fetch_as(path, None, None)
     }
 
-    /// [`Self::fetch`], counted under `label` (else `original:<extension>`).
-    fn fetch_as(self: &Arc<Self>, path: &str, label: Option<&str>) -> Result<(PathBuf, Lease), String> {
+    /// [`Self::fetch`], counted under `label` (else `original:<extension>`), within `bound` when given.
+    fn fetch_as(self: &Arc<Self>, path: &str, label: Option<&str>, bound: Option<&Bound>) -> Result<(PathBuf, Lease), String> {
+        super::off_window_thread("a download")?;
         let l = Location::parse(path).ok_or_else(|| format!("{path}: not a bucket location"))?;
         let remote = self.remote(&l.reference)?;
         if !lightcraft_bucket::valid_key(&l.key) {
@@ -706,11 +764,13 @@ impl BucketStore {
         let label = label.map_or_else(|| format!("original:{}", l.extension()), str::to_string);
         // (into a name of this process's own, then renamed: two processes fetching one original never share a file)
         let tmp = super::cache::temp_for(&dest);
+        let opts = lightcraft_bucket::GetOptions { if_match: bound.and_then(|b| b.etag.as_deref()), max_bytes: bound.map(|b| b.max_bytes) };
         let got = self.labelled(&label, || {
             self.call(&remote, |c| {
                 c.get_to_file(
                     &l.key,
                     &tmp,
+                    &opts,
                     &mut |done, total| {
                         let total = total.unwrap_or(known_size);
                         task.progress(done, total);
@@ -725,6 +785,10 @@ impl BucketStore {
         let meta = match got {
             Ok(meta) => meta,
             Err(f) => {
+                if matches!(f, Failure::Changed | Failure::Missing) {
+                    // (a later download asks the bucket afresh)
+                    remote.forget(&l.key);
+                }
                 // (the client removes its partial file; a file at the destination is never half-written)
                 return Err(f.text(&shown));
             }
@@ -760,6 +824,10 @@ impl BucketStore {
             return Ok(Box::new(Leased { inner, _lease: lease }));
         }
         let io = |e: String| std::io::Error::other(e);
+        if super::on_window_thread() {
+            // (no request on the window's thread: a photo whose original isn't here is remote there)
+            return Err(io(BUCKET_REMOTE.to_string()));
+        }
         let l = Location::parse(path).ok_or_else(|| io(format!("{path}: not a bucket location")))?;
         let remote = self.remote(&l.reference).map_err(io)?;
         let info = self.object(&remote, &l).map_err(|f| io(f.text(&remote.reference.display(&l.key))))?;
@@ -1154,7 +1222,7 @@ impl BucketStore {
     /// bucket: an error otherwise.
     pub fn destination_for(&self, r: &BucketRef) -> Result<Destination, String> {
         let read = self.reader(&r.id)?.destination().map_err(|e| sanitize(&e.to_string()))?;
-        if let Ok(w) = self.writer(r) {
+        if let Ok(w) = self.write_client(r) {
             let write = w.destination().map_err(|e| sanitize(&e.to_string()))?;
             if write != read {
                 return Err(format!("bucket reference '{}': its write profile is {write}, its read profile {read}", r.id));
@@ -1168,7 +1236,7 @@ impl BucketStore {
     /// (it would only keep its originals here, waiting).
     pub fn upload_destination(&self, r: &BucketRef) -> Result<Destination, String> {
         let read = self.reader(&r.id)?.destination().map_err(|e| sanitize(&e.to_string()))?;
-        let w = self.writer(r).map_err(|e| format!("bucket reference '{}' can't upload from this computer: {e}", r.id))?;
+        let w = self.write_client(r).map_err(|e| format!("bucket reference '{}' can't upload from this computer: {e}", r.id))?;
         let write = w.destination().map_err(|e| sanitize(&e.to_string()))?;
         if write != read {
             return Err(format!(
@@ -1200,6 +1268,8 @@ impl BucketStore {
     /// A client for `r` as its read profile names it (not one of the references in use: an upload's own reference, as
     /// its record says). No request is made.
     pub fn client_for(&self, r: &BucketRef) -> Result<Arc<dyn ObjectStore>, String> {
+        // (made to send requests: never on the window's thread)
+        super::off_window_thread("a client for requests")?;
         let connector = self.connector.read().unwrap_or_else(PoisonError::into_inner).clone();
         connector(r, &self.counters).map_err(|e| sanitize(&e))
     }
@@ -1207,6 +1277,12 @@ impl BucketStore {
     /// A client signing with `r`'s write profile (checked against the reference as the read profile is), counting
     /// into the same counters. An error when the reference has none or this computer's credentials file lacks it.
     pub fn writer(&self, r: &BucketRef) -> Result<Arc<dyn ObjectStore>, String> {
+        super::off_window_thread("a client for uploads")?;
+        self.write_client(r)
+    }
+
+    /// [`Self::writer`] for its destination alone (no request is made with it): on any thread.
+    fn write_client(&self, r: &BucketRef) -> Result<Arc<dyn ObjectStore>, String> {
         let w =
             r.write_profile.as_deref().filter(|w| !w.trim().is_empty()).ok_or_else(|| format!("bucket reference '{}' has no write profile", r.id))?;
         let as_writer = BucketRef { read_profile: w.to_string(), ..r.clone() };

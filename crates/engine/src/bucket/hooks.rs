@@ -218,6 +218,7 @@ impl crate::Session {
         let (machine, host) = self.bucket_machine();
         store.configure_cache(dir, super::machine::cache_limit_mb(machine.as_deref(), host).0);
         store.set_thumbnail_download_limit(super::machine::thumbnail_download_mb(machine.as_deref()).0.saturating_mul(1 << 20));
+        store.set_thumbnail_budget(super::machine::thumbnail_budget_mb(machine.as_deref()).0.saturating_mul(1 << 20));
         store.configure_pending(super::pending::pending_root(machine.as_deref(), host));
         // originals pinned for their upload resume (or wait, saying why) with this library's references
         if let Some(u) = &self.bucket_uploads {

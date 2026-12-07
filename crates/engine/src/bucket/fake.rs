@@ -67,6 +67,11 @@ impl FakeBucket {
     }
 
     /// Whole-object downloads made.
+    /// The size of the object at `key` (0 when there is none).
+    pub fn meta_size(&self, key: &str) -> u64 {
+        self.meta(key).map_or(0, |m| m.size)
+    }
+
     pub fn whole_downloads(&self) -> usize {
         self.calls().iter().filter(|c| matches!(c, Call::Whole(_))).count()
     }
@@ -164,8 +169,23 @@ impl ObjectStore for FakeBucket {
         self.get_range_if_match(key, &etag, offset, len)
     }
 
-    fn get_to_file(&self, key: &str, dest: &Path, progress: &mut dyn FnMut(u64, Option<u64>), cancel: &AtomicBool) -> Result<ObjectMeta, Error> {
+    fn get_to_file(
+        &self,
+        key: &str,
+        dest: &Path,
+        opts: &lightcraft_bucket::GetOptions<'_>,
+        progress: &mut dyn FnMut(u64, Option<u64>),
+        cancel: &AtomicBool,
+    ) -> Result<ObjectMeta, Error> {
         self.log(Call::Whole(key.to_string()))?;
+        if let Some(m) = self.meta(key) {
+            if opts.if_match.is_some_and(|e| e.trim_matches('"') != m.etag.trim_matches('"')) {
+                return Err(Error::PreconditionFailed { code: Some("PreconditionFailed".into()) });
+            }
+            if opts.max_bytes.is_some_and(|max| m.size > max) {
+                return Err(Error::Protocol(format!("the object is {} bytes, over the allowed", m.size)));
+            }
+        }
         self.whole_labels.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(super::store::current_label());
         let bytes = self
             .objects

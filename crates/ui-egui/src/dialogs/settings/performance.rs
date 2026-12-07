@@ -98,6 +98,10 @@ const BUCKET_CACHE_MB: [u64; 6] = [5_000, 10_000, 20_000, 50_000, 100_000, 200_0
 #[cfg(not(target_arch = "wasm32"))]
 const THUMBNAIL_DOWNLOAD_MB: [u64; 5] = [0, 32, 64, 128, 256];
 
+/// What grid thumbnails may download whole in one session, in MB (`bucket.cache {thumbnailBudgetMb}`; 0: nothing).
+#[cfg(not(target_arch = "wasm32"))]
+const THUMBNAIL_BUDGET_MB: [u64; 5] = [0, 500, 1000, 2000, 5000];
+
 /// "Never" for 0, else "64 MB".
 #[cfg(not(target_arch = "wasm32"))]
 fn thumb_label(mb: u64) -> String {
@@ -178,6 +182,34 @@ fn bucket_originals(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         t,
         crate::i18n::tr(
             "A thumbnail that can't be read from part of the original (many raw formats) downloads the whole original, up to this size, into the downloads above. Never: those photos have no thumbnail until opened.",
+        ),
+    );
+    // what those downloads may add up to in one session, and what they have
+    let budget_cur = cache["thumbnailBudgetMb"].as_u64().unwrap_or(2048);
+    row(ui, t, crate::i18n::tr("Thumbnail download budget"), |ui| {
+        let budget_label = |mb: u64| if mb == 0 { crate::i18n::tr("None").to_string() } else { gb_label(mb) };
+        let labels: Vec<String> = THUMBNAIL_BUDGET_MB.iter().map(|mb| budget_label(*mb)).collect();
+        let mut opts: Vec<(u64, &str)> = THUMBNAIL_BUDGET_MB.iter().zip(&labels).map(|(mb, l)| (*mb, l.as_str())).collect();
+        let custom = budget_label(budget_cur);
+        if !THUMBNAIL_BUDGET_MB.contains(&budget_cur) {
+            opts.push((budget_cur, custom.as_str()));
+        }
+        let mut v = budget_cur;
+        if choices(ui, "settingsBucketThumbBudget", &opts, &mut v) && super::controls::live(ui) {
+            if let Err(e) = app.run("bucket.cache", json!({"thumbnailBudgetMb": v})) {
+                app.toast(ui.ctx(), e);
+            }
+            forget(ui);
+            app.renderer.retry_bucket(None);
+        }
+    });
+    let spent = cache["thumbnailSpentBytes"].as_u64().unwrap_or(0);
+    hint(
+        ui,
+        t,
+        &crate::i18n::tr_format!(
+            "Downloaded for thumbnails this session: {mb} MB. Once the budget is spent, a thumbnail that needs its whole original isn't downloaded until LightCraft starts again.",
+            mb = crate::bucket::mb(spent)
         ),
     );
     let used = cache["usedBytes"].as_u64().unwrap_or(0);

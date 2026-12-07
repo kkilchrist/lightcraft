@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use lightcraft_bucket::{Client, Counters, Error, ListPage, ObjectMeta, PutOptions, PutResult};
+use lightcraft_bucket::{Client, Counters, Error, GetOptions, ListPage, ObjectMeta, PutOptions, PutResult};
 
 use super::BucketRef;
 
@@ -20,8 +20,16 @@ pub trait ObjectStore: Send + Sync {
     fn get_range_if_match(&self, key: &str, etag: &str, offset: u64, len: u64) -> Result<Vec<u8>, Error>;
     /// Bytes `[offset, offset + len)` of whatever the object is now (for an object whose ETag the service didn't give).
     fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>, Error>;
-    /// The whole object into `dest` (through `<dest>.partial`, removed on failure or cancel).
-    fn get_to_file(&self, key: &str, dest: &Path, progress: &mut dyn FnMut(u64, Option<u64>), cancel: &AtomicBool) -> Result<ObjectMeta, Error>;
+    /// The whole object into `dest` (through `<dest>.partial`, removed on failure or cancel), under `opts`' conditions
+    /// (see [`Client::get_to_file_with`]).
+    fn get_to_file(
+        &self,
+        key: &str,
+        dest: &Path,
+        opts: &GetOptions<'_>,
+        progress: &mut dyn FnMut(u64, Option<u64>),
+        cancel: &AtomicBool,
+    ) -> Result<ObjectMeta, Error>;
     /// Where requests go, as this computer's credentials resolved them (provider, normalised endpoint, bucket): no
     /// request is made.
     fn destination(&self) -> Result<super::Destination, Error>;
@@ -46,8 +54,15 @@ impl ObjectStore for Client {
         Client::get_range(self, key, offset, len)
     }
 
-    fn get_to_file(&self, key: &str, dest: &Path, progress: &mut dyn FnMut(u64, Option<u64>), cancel: &AtomicBool) -> Result<ObjectMeta, Error> {
-        Client::get_to_file(self, key, dest, progress, cancel)
+    fn get_to_file(
+        &self,
+        key: &str,
+        dest: &Path,
+        opts: &GetOptions<'_>,
+        progress: &mut dyn FnMut(u64, Option<u64>),
+        cancel: &AtomicBool,
+    ) -> Result<ObjectMeta, Error> {
+        Client::get_to_file_with(self, key, dest, opts, progress, cancel)
     }
 
     fn put_file(&self, key: &str, src: &Path, opts: &PutOptions) -> Result<PutResult, Error> {

@@ -1107,7 +1107,15 @@ fn cache(s: &mut Session, p: &Value) -> Result<Value> {
             Some(v.as_u64().ok_or_else(|| bad(C, "`thumbnailDownloadMb` must be a whole number of MB, or null"))?)
         });
     }
-    if changed.is_some() || thumbs.is_some() {
+    let mut budget: Option<Option<u64>> = None;
+    if let Some(v) = p.get("thumbnailBudgetMb") {
+        budget = Some(if v.is_null() {
+            None
+        } else {
+            Some(v.as_u64().ok_or_else(|| bad(C, "`thumbnailBudgetMb` must be a whole number of MB, or null"))?)
+        });
+    }
+    if changed.is_some() || thumbs.is_some() || budget.is_some() {
         // this computer's setting, never the library's (a shared library must not empty other libraries' downloads)
         let dir = machine.as_deref().ok_or_else(|| bad(C, "no settings folder on this computer to keep the limit in"))?;
         let mut settings = crate::bucket::machine::read_settings(dir);
@@ -1116,6 +1124,9 @@ fn cache(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if let Some(mb) = thumbs {
             settings.thumbnail_download_mb = mb;
+        }
+        if let Some(mb) = budget {
+            settings.thumbnail_budget_mb = mb;
         }
         crate::bucket::machine::write_settings(dir, &settings).map_err(|e| EngineError::Other(format!("{C}: {e}")))?;
         s.reload_buckets();
@@ -1128,6 +1139,11 @@ fn cache(s: &mut Session, p: &Value) -> Result<Value> {
     let (thumb_mb, thumb_from) = crate::bucket::machine::thumbnail_download_mb(machine.as_deref());
     v["thumbnailDownloadMb"] = json!(thumb_mb);
     v["thumbnailDownloadFrom"] = json!(thumb_from);
+    let (budget_mb, budget_from) = crate::bucket::machine::thumbnail_budget_mb(machine.as_deref());
+    v["thumbnailBudgetMb"] = json!(budget_mb);
+    v["thumbnailBudgetFrom"] = json!(budget_from);
+    v["thumbnailSpentBytes"] = json!(store.thumbnail_budget().1);
+    v["thumbnailSpentMb"] = json!(mb(store.thumbnail_budget().1));
     Ok(v)
 }
 
@@ -1280,7 +1296,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Originals Cache",
             [],
             None,
-            "{limitMb?: whole MB (default 20000), reset?: bool (the default limit), thumbnailDownloadMb?: whole MB | null (the largest original a grid thumbnail with no stored thumbnail and no ranged route may download whole, in the background; default 64, 0 = never, null = the default)} — with any, saved as this computer's setting (bucket-settings.json in its settings folder; never in a library: $LIGHTCRAFT_BUCKET_CACHE_MB overrides it) and applied (downloaded originals over the limit are evicted, least recently used first). The folder is this machine's ($LIGHTCRAFT_BUCKET_CACHE_DIR, else bucket-originals in its cache folder), never a library's; one with other files in it is refused (error) → {dir: path | null, limitBytes, usedBytes, files, pinned, limitMb, usedMb, limitFrom: env|settings|default, thumbnailDownloadMb, thumbnailDownloadFrom: settings|default, error?: why the folder is not in use}",
+            "{limitMb?: whole MB (default 20000), reset?: bool (the default limit), thumbnailDownloadMb?: whole MB | null (the largest original a grid thumbnail with no stored thumbnail and no ranged route may download whole, in the background; default 64, 0 = never, null = the default), thumbnailBudgetMb?: whole MB | null (what grid thumbnails may download whole in one session; default 2048, 0 = nothing, null = the default; spent, a thumbnail that needs a download is not downloaded)} — with any, saved as this computer's setting (bucket-settings.json in its settings folder; never in a library: $LIGHTCRAFT_BUCKET_CACHE_MB overrides it) and applied (downloaded originals over the limit are evicted, least recently used first). The folder is this machine's ($LIGHTCRAFT_BUCKET_CACHE_DIR, else bucket-originals in its cache folder), never a library's; one with other files in it is refused (error) → {dir: path | null, limitBytes, usedBytes, files, pinned, limitMb, usedMb, limitFrom: env|settings|default, thumbnailDownloadMb, thumbnailDownloadFrom: settings|default, thumbnailBudgetMb, thumbnailBudgetFrom: settings|default, thumbnailSpentBytes, thumbnailSpentMb (downloaded for grid thumbnails this session), error?: why the folder is not in use}",
             has_bucket,
             cache
         ),

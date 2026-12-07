@@ -727,7 +727,7 @@ fn thumbnail_downloads_wait_their_turn() {
         .iter()
         .map(|k| {
             let (store, p) = (r.store.clone(), path(k));
-            std::thread::spawn(move || crate::memory::in_background(|| store.thumbnail_original(&p).map(|_| ())))
+            std::thread::spawn(move || crate::memory::in_background(|| super::for_grid_thumbnail(|| store.thumbnail_original(&p).map(|_| ()))))
         })
         .collect();
     let started = || r.fake.whole_downloads();
@@ -742,6 +742,68 @@ fn thumbnail_downloads_wait_their_turn() {
         let _ = w.join().unwrap();
     }
     assert_eq!(started(), 3, "then it runs");
+}
+
+/// A grid thumbnail's whole download is bounded: only the object version that was sized (one replaced since by a
+/// larger one isn't downloaded), only in a grid thumbnail's job (Find Similar, look-ahead and other background work
+/// never download), and only within the session's budget (spent, nothing more is downloaded). A turn not given soon
+/// is given up rather than waited for.
+#[test]
+fn a_thumbnails_whole_download_stays_within_its_bounds() {
+    let mut r = rig("thumb-bounds");
+    for (i, k) in ["s/a.jpg", "s/b.jpg", "s/c.jpg"].iter().enumerate() {
+        r.fake.put(k, jpeg(96, 64, i as u32));
+    }
+    add(&mut r.s, &["s/a.jpg", "s/b.jpg", "s/c.jpg"]);
+    r.s.execute("bucket.evict", &json!({})).unwrap();
+    let grid = |store: &Arc<BucketStore>, k: &str| {
+        crate::memory::in_background(|| super::for_grid_thumbnail(|| store.thumbnail_original(&path(k)).map(|(f, _)| f)))
+    };
+
+    // background work that isn't a grid thumbnail: nothing downloaded
+    r.fake.clear_calls();
+    let other = crate::memory::in_background(|| r.store.thumbnail_original(&path("s/a.jpg")).map(|(f, _)| f));
+    assert_eq!(other.unwrap_err(), BUCKET_REMOTE);
+    assert_eq!(r.fake.whole_downloads(), 0, "{:?}", r.fake.calls());
+
+    // replaced since it was listed, by something larger: not downloaded, nothing kept
+    r.fake.put("s/a.jpg", vec![7u8; 40 << 20]);
+    assert!(grid(&r.store, "s/a.jpg").is_err());
+    assert!(!r.store.is_local(&path("s/a.jpg")));
+    let report = r.s.execute("bucket.cache", &json!({})).unwrap();
+    assert_eq!(report["thumbnailSpentBytes"], 0, "a failed download spends nothing: {report}");
+
+    // a budget for one: the first is downloaded, the next isn't
+    let one = r.fake.meta_size("s/b.jpg");
+    r.store.set_thumbnail_budget(one + one / 2);
+    assert!(grid(&r.store, "s/b.jpg").is_ok());
+    assert_eq!(grid(&r.store, "s/c.jpg").unwrap_err(), BUCKET_REMOTE);
+    assert!(!r.store.is_local(&path("s/c.jpg")));
+    let report = r.s.execute("bucket.cache", &json!({})).unwrap();
+    assert_eq!(report["thumbnailSpentBytes"], one, "{report}");
+
+    // every turn taken by downloads that don't end: a third gives up while they still run
+    r.store.set_thumbnail_budget(u64::MAX);
+    r.s.execute("bucket.evict", &json!({})).unwrap();
+    r.fake.hold_downloads.store(true, Ordering::Relaxed);
+    let held: Vec<_> = ["s/b.jpg", "s/c.jpg"]
+        .iter()
+        .map(|k| {
+            let (store, k) = (r.store.clone(), k.to_string());
+            std::thread::spawn(move || grid(&store, &k).map(|_| ()))
+        })
+        .collect();
+    let t0 = std::time::Instant::now();
+    while r.fake.whole_downloads() < super::store::THUMBNAIL_DOWNLOADS && t0.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    r.fake.put("s/a.jpg", jpeg(96, 64, 9));
+    assert_eq!(grid(&r.store, "s/a.jpg").unwrap_err(), BUCKET_REMOTE, "no turn: given up");
+    assert!(held.iter().all(|h| !h.is_finished()), "while the others still download");
+    r.fake.hold_downloads.store(false, Ordering::Relaxed);
+    for h in held {
+        h.join().unwrap().unwrap();
+    }
 }
 
 /// `bucket.add` keeps each photo's grid thumbnail while the bytes are in hand (an original downloaded whole, or the

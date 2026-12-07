@@ -66,6 +66,49 @@ mod tests_upload;
 
 thread_local! {
     static NO_DOWNLOADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static GRID_THUMBNAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static WINDOW_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Requests the window's thread tried to make, refused ([`set_window_thread`]).
+static WINDOW_VIOLATIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Mark this thread as the window's (the app's frame loop, a headless window harness): no bucket request may run on
+/// it. One that tries is refused ([`BUCKET_ON_WINDOW_THREAD`]) and counted ([`window_violations`]).
+pub fn set_window_thread(on: bool) {
+    WINDOW_THREAD.with(|b| b.set(on));
+}
+
+/// Whether this thread is the window's ([`set_window_thread`]).
+pub fn on_window_thread() -> bool {
+    WINDOW_THREAD.with(|b| b.get())
+}
+
+/// How many bucket requests the window's thread tried to make in this process (each refused).
+pub fn window_violations() -> usize {
+    WINDOW_VIOLATIONS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The refusal of a bucket request on the window's thread (a defect: it is logged and counted).
+pub const BUCKET_ON_WINDOW_THREAD: &str = "a bucket request can't run on the window's thread";
+
+/// `Err` (counted, logged) when this thread is the window's: a bucket request must not run here.
+pub(crate) fn off_window_thread(what: &str) -> Result<(), String> {
+    if !on_window_thread() {
+        return Ok(());
+    }
+    WINDOW_VIOLATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    log::error!("bucket: {what} on the window's thread, refused");
+    Err(BUCKET_ON_WINDOW_THREAD.to_string())
+}
+
+/// Run `f` as a grid thumbnail's job: the one kind of work that may download a small original whole
+/// ([`BucketStore::thumbnail_original`]), within this computer's limits.
+pub fn for_grid_thumbnail<R>(f: impl FnOnce() -> R) -> R {
+    let was = GRID_THUMBNAIL.with(|b| b.replace(true));
+    let r = f();
+    GRID_THUMBNAIL.with(|b| b.set(was));
+    r
 }
 
 /// Run `f` with whole-original downloads refused on this thread, as in [`crate::memory::in_background`] but without
@@ -91,17 +134,19 @@ pub fn cache_root() -> Option<std::path::PathBuf> {
     }
 }
 
-/// Whether this thread may download a whole original: not in the background ([`crate::memory::is_background`]) and
-/// not inside [`without_downloads`].
+/// Whether this thread may download a whole original: not in the background ([`crate::memory::is_background`]), not
+/// inside [`without_downloads`], and not the window's thread ([`set_window_thread`]: there a photo whose original
+/// isn't here is [`BUCKET_REMOTE`], and the caller downloads it on a worker first).
 pub fn downloads_allowed() -> bool {
-    !crate::memory::is_background() && !NO_DOWNLOADS.with(|b| b.get())
+    !crate::memory::is_background() && !NO_DOWNLOADS.with(|b| b.get()) && !on_window_thread()
 }
 
-/// Whether a grid thumbnail on this thread may download a small original whole ([`BucketStore::thumbnail_original`]):
-/// not in automatic work run [`without_downloads`] (the background preparation, the face scan), which would otherwise
-/// download every small original of a library.
+/// Whether this thread may download a small original whole for a thumbnail ([`BucketStore::thumbnail_original`]):
+/// only in a grid thumbnail's job ([`for_grid_thumbnail`]), never in automatic work run [`without_downloads`] (the
+/// background preparation, the face scan) nor elsewhere in the background (Find Similar, the loupe's look-ahead), which
+/// would otherwise download every small original of a library.
 pub fn thumbnail_downloads_allowed() -> bool {
-    !NO_DOWNLOADS.with(|b| b.get())
+    GRID_THUMBNAIL.with(|b| b.get()) && !NO_DOWNLOADS.with(|b| b.get()) && !on_window_thread()
 }
 
 /// The refusal for a feature that needs a local file: `"<what> isn't available for a photo in a bucket"`.

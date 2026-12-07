@@ -406,4 +406,10 @@ fn settings_set_the_thumbnail_download_limit() {
     click(&mut r.h, "button:settingsBucketThumbs-0");
     let report = run(&mut r.h, "bucket.cache", json!({}));
     assert_eq!(report["thumbnailDownloadMb"], 0, "Never: {report}");
+    // and what those downloads may add up to in a session (saved for this computer), beside what they have
+    assert!(has(&r.h, "button:settingsBucketThumbBudget-0"), "the budget's choice is there");
+    click(&mut r.h, "button:settingsBucketThumbBudget-1");
+    let report = run(&mut r.h, "bucket.cache", json!({}));
+    assert_eq!((report["thumbnailBudgetMb"].as_u64(), report["thumbnailBudgetFrom"].as_str()), (Some(500), Some("settings")), "{report}");
+    assert!(report["thumbnailSpentBytes"].is_u64(), "{report}");
 }

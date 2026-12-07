@@ -39,6 +39,18 @@ pub struct Settings {
     /// The largest original a grid thumbnail may download whole, in MB (`None`: the default; 0: never).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thumbnail_download_mb: Option<u64>,
+    /// What grid thumbnails may download whole in one session, in MB (`None`: the default; 0: nothing).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thumbnail_budget_mb: Option<u64>,
+}
+
+/// What grid thumbnails may download whole in one session on this machine, in MB: the settings file's, else
+/// [`super::store::DEFAULT_THUMBNAIL_BUDGET_MB`].
+pub fn thumbnail_budget_mb(dir: Option<&Path>) -> (u64, LimitFrom) {
+    match dir.map(read_settings).and_then(|s| s.thumbnail_budget_mb) {
+        Some(mb) => (mb, LimitFrom::Settings),
+        None => (super::store::DEFAULT_THUMBNAIL_BUDGET_MB, LimitFrom::Default),
+    }
 }
 
 /// The largest original a grid thumbnail may download whole on this machine, in MB: the settings file's, else

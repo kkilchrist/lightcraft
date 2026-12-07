@@ -1101,9 +1101,12 @@ fn grid_thumbnail(s: &mut Session, p: &Value) -> Result<Value> {
         q
     });
     let started = web_time::Instant::now();
-    let r = crate::memory::in_background(|| match quick {
-        Some(q) => q.run(),
-        None => job.run(),
+    // (a grid thumbnail's job: it may download a small original whole, within this computer's limits)
+    let r = crate::memory::in_background(|| {
+        crate::bucket::for_grid_thumbnail(|| match quick {
+            Some(q) => q.run(),
+            None => job.run(),
+        })
     });
     let ms = started.elapsed().as_millis() as u64;
     let source = match r.quick {

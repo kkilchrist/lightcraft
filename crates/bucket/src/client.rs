@@ -170,6 +170,15 @@ struct Tally {
     up: u64,
 }
 
+/// Conditions of a whole-object download ([`Client::get_to_file_with`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GetOptions<'a> {
+    /// Only this object version (its ETag): `If-Match`.
+    pub if_match: Option<&'a str>,
+    /// At most this many bytes: a larger object is refused before or while it is read.
+    pub max_bytes: Option<u64>,
+}
+
 /// A client for one bucket. Cheap to share by reference between threads (`Sync`); connections are
 /// pooled per host.
 pub struct Client {
@@ -512,14 +521,36 @@ impl Client {
     /// file is removed on failure or cancel. `progress(bytes_done, total)` is called as data
     /// arrives (`total` when the server announced it).
     pub fn get_to_file(&self, key: &str, dest: &Path, progress: &mut dyn FnMut(u64, Option<u64>), cancel: &AtomicBool) -> Result<ObjectMeta, Error> {
+        self.get_to_file_with(key, dest, &GetOptions::default(), progress, cancel)
+    }
+
+    /// [`Client::get_to_file`] with conditions: only the object version `if_match` names ([`Error::PreconditionFailed`]
+    /// once it changed), and at most `max_bytes` (an object said or found to be larger is refused, nothing kept).
+    pub fn get_to_file_with(
+        &self,
+        key: &str,
+        dest: &Path,
+        opts: &GetOptions<'_>,
+        progress: &mut dyn FnMut(u64, Option<u64>),
+        cancel: &AtomicBool,
+    ) -> Result<ObjectMeta, Error> {
         let part = path_with_suffix(dest, ".partial");
+        let mut headers = Vec::new();
+        if let Some(e) = opts.if_match.filter(|e| !e.is_empty()) {
+            headers.push(("if-match".to_string(), format!("\"{}\"", xml::unquote_etag(e))));
+        }
         let result = self.run(OpKind::GetFile, true, cancel, |tally| {
-            let mut r = self.send(tally, Call::new("GET", Some(key)), cancel)?;
+            let mut r = self.send(tally, Call { headers: headers.clone(), ..Call::new("GET", Some(key)) }, cancel)?;
             if r.status != 200 {
                 return Err(self.fail(r, Some(key), tally));
             }
             let meta = meta_of(&r)?;
-            let out = stream_to(&mut r, &part, progress, &self.limits(cancel));
+            if let Some(max) = opts.max_bytes
+                && meta.size > max
+            {
+                return Err(Error::Protocol(format!("the object is {} bytes, over the {max} allowed", meta.size)));
+            }
+            let out = stream_to(&mut r, &part, progress, &self.limits(cancel), opts.max_bytes);
             tally.down += r.body_read;
             if out.is_ok() {
                 self.pool.release(r);
@@ -624,7 +655,7 @@ fn meta_of(r: &Response) -> Result<ObjectMeta, Error> {
 }
 
 /// Stream the body into a new `part` file.
-fn stream_to(r: &mut Response, part: &Path, progress: &mut dyn FnMut(u64, Option<u64>), limits: &Limits) -> Result<(), Error> {
+fn stream_to(r: &mut Response, part: &Path, progress: &mut dyn FnMut(u64, Option<u64>), limits: &Limits, max: Option<u64>) -> Result<(), Error> {
     let disk = |e: std::io::Error| Error::Io(format!("{}: {e}", part.display()));
     // (a fresh file: whatever was at that name, a link included, is replaced, never written through)
     if std::fs::symlink_metadata(part).is_ok() {
@@ -640,6 +671,11 @@ fn stream_to(r: &mut Response, part: &Path, progress: &mut dyn FnMut(u64, Option
             break;
         }
         f.write_all(buf.get(..n).unwrap_or_default()).map_err(disk)?;
+        if let Some(max) = max
+            && r.body_read > max
+        {
+            return Err(Error::Protocol(format!("the object sent more than the {max} bytes allowed")));
+        }
         progress(r.body_read, total);
     }
     f.sync_all().map_err(disk)

@@ -901,6 +901,8 @@ impl Renderer {
         }
         let key = job.key;
         let background = matches!(slot, Slot::Thumb(_) | Slot::ThumbQuick(_) | Slot::Prefetch(_));
+        // (a grid thumbnail may download a small original whole, within this computer's limits; nothing else here may)
+        let grid = matches!(slot, Slot::Thumb(_) | Slot::ThumbQuick(_));
         let display = self.display.clone();
         self.pool.submit(
             slot,
@@ -909,7 +911,11 @@ impl Renderer {
             Box::new(move || {
                 let look = Some((geometry_look(&job.settings), job.request.apply_crop));
                 let sampling = PhotoSampling::new(&job);
-                let run = || if background { lightcraft_engine::memory::in_background(|| job.run()) } else { job.run() };
+                let run = || match (background, grid) {
+                    (true, true) => lightcraft_engine::memory::in_background(|| lightcraft_engine::bucket::for_grid_thumbnail(|| job.run())),
+                    (true, false) => lightcraft_engine::memory::in_background(|| job.run()),
+                    _ => job.run(),
+                };
                 let mut done = Self::run_for(run, &display);
                 done.full_res = sampling.full_res(&done.result);
                 Finished { look, ..done }
@@ -989,12 +995,18 @@ impl Renderer {
         let key = job.key;
         let display = self.display.clone();
         let background = matches!(slot, Slot::QuickAhead(_));
+        // (a grid thumbnail's stand-in: bounded whole downloads only, never an original of any size)
+        let grid = matches!(slot, Slot::ThumbQuick(_));
         self.pool.submit(
             slot,
             key,
             priority,
             Box::new(move || {
-                let run = || if background { lightcraft_engine::memory::in_background(|| job.run()) } else { job.run() };
+                let run = || match (background, grid) {
+                    (true, _) => lightcraft_engine::memory::in_background(|| job.run()),
+                    (false, true) => lightcraft_engine::bucket::for_grid_thumbnail(|| job.run()),
+                    (false, false) => job.run(),
+                };
                 Self::run_for(run, &display)
             }),
         );

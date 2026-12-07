@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use lightcraft_bucket::{Client, Config, Counters, Credentials, Error, OpKind, Profile, Provider, PutOptions, Secret};
+use lightcraft_bucket::{Client, Config, Counters, Credentials, Error, GetOptions, OpKind, Profile, Provider, PutOptions, Secret};
 use server::{BUCKET, FORBIDDEN, SHORT, SLOW, Server};
 
 const SECRET: &str = "TestSecret/with+chars=EXAMPLE";
@@ -286,6 +286,27 @@ fn get_to_file_streams_reports_progress_and_renames() {
     let snap = c.counters().snapshot();
     let rec = snap.by_op.iter().find(|r| r.op == Some(OpKind::GetFile)).unwrap();
     assert_eq!(rec.bytes_down, data.len() as u64);
+}
+
+/// A bounded whole download takes only the object version it names (`If-Match`) and never more than its byte limit:
+/// a replaced or larger object is refused with nothing left behind.
+#[test]
+fn a_bounded_download_takes_only_that_version_within_its_size() {
+    let s = Server::start();
+    let etag = s.put("a.jpg", &[3u8; 5000]);
+    let c = client(&s);
+    let dir = tmp("bounded");
+    let dest = dir.join("a.jpg");
+    let get = |opts: GetOptions<'_>| c.get_to_file_with("a.jpg", &dest, &opts, &mut |_, _| {}, &AtomicBool::new(false));
+    let r = get(GetOptions { if_match: Some(&etag), max_bytes: Some(4999) });
+    assert!(r.is_err(), "over the limit: {r:?}");
+    assert!(!dest.exists() && !dir.join("a.jpg.partial").exists());
+    s.put("a.jpg", &[4u8; 5000]);
+    let r = get(GetOptions { if_match: Some(&etag), max_bytes: Some(5000) });
+    assert!(matches!(r, Err(Error::PreconditionFailed { .. })), "replaced since: {r:?}");
+    assert!(!dest.exists() && !dir.join("a.jpg.partial").exists());
+    get(GetOptions { if_match: None, max_bytes: Some(5000) }).unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), [4u8; 5000]);
 }
 
 #[test]
