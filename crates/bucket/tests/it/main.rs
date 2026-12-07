@@ -1,0 +1,340 @@
+//! Integration tests: the client against an in-memory S3-compatible server (`server.rs`), and live
+//! smoke tests against real buckets (`live.rs`, ignored by default).
+
+mod live;
+mod server;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use lightcraft_bucket::{Client, Config, Counters, Credentials, Error, OpKind, Profile, Provider, Secret};
+use server::{BUCKET, FORBIDDEN, SHORT, SLOW, Server};
+
+const SECRET: &str = "TestSecret/with+chars=EXAMPLE";
+
+fn profile(endpoint: String) -> Profile {
+    let credentials = Credentials { key_id: "TESTKEYID".into(), secret: Secret::new(SECRET) };
+    Profile::new(Provider::Other, Some(endpoint), "us-east-1", BUCKET, credentials)
+}
+
+fn config() -> Config {
+    Config {
+        connect_timeout: Duration::from_secs(2),
+        idle_timeout: Duration::from_millis(800),
+        retries: 2,
+        backoff: Duration::from_millis(5),
+        ..Config::default()
+    }
+}
+
+fn client(s: &Server) -> Client {
+    Client::with_config(profile(s.endpoint()), config(), Arc::new(Counters::new())).unwrap()
+}
+
+fn tmp(name: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("lc-bucket-it-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+#[test]
+fn every_request_is_signed_and_the_secret_never_leaves() {
+    let s = Server::start();
+    s.put("a.txt", b"hello world");
+    let c = client(&s);
+    c.head("a.txt").unwrap();
+    c.get_range("a.txt", 0, 5).unwrap();
+    c.list_all("", None).unwrap();
+    let dir = tmp("sign");
+    let src = dir.join("up.txt");
+    std::fs::write(&src, b"data").unwrap();
+    c.put_file("b.txt", &src, "text/plain", &[("note".into(), "x".into())], false).unwrap();
+    let reqs = s.requests();
+    assert!(reqs.len() >= 4);
+    for r in &reqs {
+        let auth = r.header("authorization").unwrap_or_default();
+        assert!(auth.starts_with("AWS4-HMAC-SHA256 Credential=TESTKEYID/"), "{auth}");
+        assert!(r.header("x-amz-date").is_some() && r.header("x-amz-content-sha256").is_some());
+        assert!(!r.target.contains(SECRET), "{}", r.target);
+        for (k, v) in &r.headers {
+            assert!(!v.contains(SECRET) && !k.contains(SECRET), "{k}");
+        }
+    }
+    // the upload's payload hash is the body's, not UNSIGNED-PAYLOAD
+    let put = reqs.iter().find(|r| r.method == "PUT").unwrap();
+    assert_eq!(put.header("x-amz-content-sha256"), Some(lightcraft_bucket::sigv4::sha256_hex(b"data").as_str()));
+    assert!(put.header("authorization").unwrap().contains("x-amz-meta-note"));
+}
+
+#[test]
+fn keys_with_spaces_unicode_and_plus_round_trip() {
+    let s = Server::start();
+    let c = client(&s);
+    let dir = tmp("keys");
+    let src = dir.join("f");
+    std::fs::write(&src, b"0123456789").unwrap();
+    let keys = ["photos/2024 trip/a+b é.jpg", "x/100%.raw", "x/&amp;<tag>.txt"];
+    for k in keys {
+        c.put_file(k, &src, "image/jpeg", &[], false).unwrap();
+        assert_eq!(s.object(k).map(|o| o.data), Some(b"0123456789".to_vec()), "{k}");
+        assert_eq!(c.head(k).unwrap().map(|m| m.size), Some(10), "{k}");
+    }
+    let listed: Vec<String> = c.list_all("", None).unwrap().objects.into_iter().map(|o| o.key).collect();
+    let mut want: Vec<String> = keys.iter().map(|k| k.to_string()).collect();
+    want.sort();
+    assert_eq!(listed, want);
+}
+
+#[test]
+fn listing_pages_and_groups_by_delimiter() {
+    let s = Server::start();
+    for k in ["_rig/a", "_rig/b", "_rig/c", "_rig/sub/d", "_rig/sub/e", "_rig/z/f", "other/x"] {
+        s.put(k, k.as_bytes());
+    }
+    let c = client(&s);
+    let first = c.list("_rig/", Some('/'), None).unwrap();
+    assert!(first.next_token.is_some() && first.objects.len() + first.common_prefixes.len() <= server::PAGE);
+    let all = c.list_all("_rig/", Some('/')).unwrap();
+    let keys: Vec<_> = all.objects.iter().map(|o| o.key.as_str()).collect();
+    assert_eq!(keys, ["_rig/a", "_rig/b", "_rig/c"]);
+    assert_eq!(all.common_prefixes, ["_rig/sub/", "_rig/z/"]);
+    assert!(all.objects.iter().all(|o| !o.etag.is_empty() && !o.etag.contains('"') && o.last_modified.is_some()));
+    // without a delimiter every key below the prefix, across pages
+    assert_eq!(c.list_all("_rig/", None).unwrap().objects.len(), 6);
+    let lists = s.requests().iter().filter(|r| r.target.contains("list-type=2")).count();
+    assert!(lists > 3, "paged: {lists}");
+}
+
+#[test]
+fn a_profile_prefix_is_added_to_keys_and_taken_off_listings() {
+    let s = Server::start();
+    s.put("lib/one/a.jpg", b"aaaa");
+    s.put("elsewhere/a.jpg", b"b");
+    let mut p = profile(s.endpoint());
+    p.prefix = Some("lib/".into());
+    let c = Client::with_config(p, config(), Arc::new(Counters::new())).unwrap();
+    assert_eq!(c.get_range("one/a.jpg", 0, 4).unwrap(), b"aaaa");
+    let all = c.list_all("", Some('/')).unwrap();
+    assert_eq!(all.common_prefixes, ["one/"]);
+}
+
+#[test]
+fn head_reports_metadata_and_none_for_a_missing_key() {
+    let s = Server::start();
+    let c = client(&s);
+    let dir = tmp("head");
+    let src = dir.join("f");
+    std::fs::write(&src, b"abc").unwrap();
+    let meta = [("Original-Name".to_string(), "IMG 0001.CR3".to_string()), ("sha256".to_string(), "ff".to_string())];
+    let put = c.put_file("k", &src, "image/x-canon-cr3", &meta, false).unwrap();
+    let m = c.head("k").unwrap().unwrap();
+    assert_eq!(m.size, 3);
+    assert_eq!(Some(m.etag), put.etag);
+    assert_eq!(m.content_type.as_deref(), Some("image/x-canon-cr3"));
+    assert!(m.last_modified.is_some());
+    assert!(m.metadata.contains(&("original-name".to_string(), "IMG 0001.CR3".to_string())), "{:?}", m.metadata);
+    assert_eq!(c.head("missing").unwrap(), None);
+    // metadata that can't go in a header is refused before sending
+    let bad = [("a b".to_string(), "x".to_string())];
+    assert!(matches!(c.put_file("k2", &src, "x/y", &bad, false), Err(Error::Config(_))));
+    let bad = [("n".to_string(), "é".to_string())];
+    assert!(matches!(c.put_file("k2", &src, "x/y", &bad, false), Err(Error::Config(_))));
+}
+
+#[test]
+fn ranges_are_sent_and_checked() {
+    let s = Server::start();
+    let data: Vec<u8> = (0..=255u8).cycle().take(1000).collect();
+    s.put("big", &data);
+    let c = client(&s);
+    assert_eq!(c.get_range("big", 100, 50).unwrap(), &data[100..150]);
+    let r = s.requests();
+    assert_eq!(r.last().and_then(|r| r.header("range")), Some("bytes=100-149"));
+    // a range past the end comes back short, ending with the object
+    assert_eq!(c.get_range("big", 990, 100).unwrap(), &data[990..]);
+    // a range starting past the end is an HTTP error, not data
+    assert!(matches!(c.get_range("big", 5000, 10), Err(Error::Http { status: 416, .. })));
+    assert!(matches!(c.get_range("big", 0, 0), Err(Error::Config(_))));
+    assert!(matches!(c.get_range("missing", 0, 10), Err(Error::NotFound { .. })));
+}
+
+#[test]
+fn if_match_detects_a_replaced_object() {
+    let s = Server::start();
+    let etag = s.put("obj", b"first version");
+    let c = client(&s);
+    assert_eq!(c.get_range_if_match("obj", &etag, 0, 5).unwrap(), b"first");
+    // quoted the way HEAD and list return it is fine too
+    assert_eq!(c.get_range_if_match("obj", &format!("\"{etag}\""), 6, 7).unwrap(), b"version");
+    s.put("obj", b"second version");
+    assert!(matches!(c.get_range_if_match("obj", &etag, 6, 7), Err(Error::PreconditionFailed { .. })));
+    assert!(s.requests().iter().any(|r| r.header("if-match").is_some_and(|m| m.contains(&etag))));
+}
+
+#[test]
+fn access_denied_and_not_found_are_told_apart_with_their_codes() {
+    let s = Server::start();
+    let c = client(&s);
+    match c.get_range(&format!("{FORBIDDEN}x"), 0, 1) {
+        Err(Error::AccessDenied { code, message }) => {
+            assert_eq!(code.as_deref(), Some("AccessDenied"));
+            assert!(message.is_some_and(|m| m.contains('&')));
+        }
+        r => panic!("{r:?}"),
+    }
+    assert!(matches!(c.get_range("nope", 0, 1), Err(Error::NotFound { key }) if key == "nope"));
+    assert!(matches!(c.list_all(FORBIDDEN, None), Err(Error::AccessDenied { .. })));
+}
+
+#[test]
+fn if_none_match_refuses_to_replace_and_is_not_retried() {
+    let s = Server::start();
+    let c = client(&s);
+    let dir = tmp("inm");
+    let src = dir.join("f");
+    std::fs::write(&src, b"one").unwrap();
+    c.put_file("k", &src, "text/plain", &[], true).unwrap();
+    std::fs::write(&src, b"two").unwrap();
+    assert!(matches!(c.put_file("k", &src, "text/plain", &[], true), Err(Error::PreconditionFailed { .. })));
+    assert_eq!(s.object("k").map(|o| o.data), Some(b"one".to_vec()));
+    // without the condition it replaces
+    c.put_file("k", &src, "text/plain", &[], false).unwrap();
+    assert_eq!(s.object("k").map(|o| o.data), Some(b"two".to_vec()));
+    // a conditional upload that meets a 503 is not retried; a plain one is
+    c.counters().reset();
+    s.state.fail_next.store(1, Ordering::SeqCst);
+    assert!(matches!(c.put_file("k3", &src, "text/plain", &[], true), Err(Error::Http { status: 503, .. })));
+    assert_eq!(c.counters().snapshot().total.requests, 1);
+    s.state.fail_next.store(1, Ordering::SeqCst);
+    c.put_file("k3", &src, "text/plain", &[], false).unwrap();
+    assert_eq!(s.object("k3").map(|o| o.data), Some(b"two".to_vec()));
+}
+
+#[test]
+fn server_errors_and_dropped_connections_are_retried_and_counted() {
+    let s = Server::start();
+    s.put("a", b"abcdef");
+    let c = client(&s);
+    s.state.fail_next.store(2, Ordering::SeqCst);
+    assert_eq!(c.get_range("a", 0, 3).unwrap(), b"abc");
+    let snap = c.counters().take();
+    assert_eq!((snap.total.requests, snap.total.retries, snap.total.errors), (3, 2, 0));
+    // more failures than retries: the last error comes back, with its code
+    s.state.fail_next.store(10, Ordering::SeqCst);
+    assert!(matches!(c.get_range("a", 0, 1), Err(Error::Http { status: 503, code: Some(ref code), .. }) if code == "SlowDown"));
+    let snap = c.counters().take();
+    assert_eq!((snap.total.requests, snap.total.errors), (u64::from(config().retries) + 1, 1));
+    s.state.fail_next.store(0, Ordering::SeqCst);
+    // a connection dropped without an answer is retried
+    s.state.drop_next.store(1, Ordering::SeqCst);
+    assert_eq!(c.get_range("a", 3, 3).unwrap(), b"def");
+}
+
+#[test]
+fn keep_alive_serves_many_range_reads_on_one_connection() {
+    let s = Server::start();
+    s.put("a", &[7u8; 4096]);
+    let c = client(&s);
+    for i in 0..20 {
+        assert_eq!(c.get_range("a", i * 100, 100).unwrap().len(), 100);
+    }
+    c.head("a").unwrap();
+    assert_eq!(s.state.accepted.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn an_unreachable_bucket_is_offline_not_missing() {
+    // a port nothing listens on
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let c = Client::with_config(profile(format!("http://127.0.0.1:{port}")), config(), Arc::new(Counters::new())).unwrap();
+    assert!(matches!(c.head("a"), Err(Error::Offline(_))), "{:?}", c.head("a"));
+    // a name that can't resolve
+    let c = Client::with_config(profile("http://bucket.invalid".into()), config(), Arc::new(Counters::new())).unwrap();
+    assert!(matches!(c.get_range("a", 0, 1), Err(Error::Offline(_))));
+    // connecting fails at once: not retried
+    assert_eq!(c.counters().snapshot().total.retries, 0);
+}
+
+#[test]
+fn a_server_that_stops_answering_times_out() {
+    let s = Server::start();
+    s.put("a", b"x");
+    let c = client(&s);
+    s.state.stall_next.store(1, Ordering::SeqCst);
+    let t = Instant::now();
+    assert!(matches!(c.get_range("a", 0, 1), Err(Error::Offline(_))));
+    assert!(t.elapsed() < Duration::from_secs(10), "bounded by the idle timeout: {:?}", t.elapsed());
+}
+
+#[test]
+fn get_to_file_streams_reports_progress_and_renames() {
+    let s = Server::start();
+    let data: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    s.put("big.raw", &data);
+    let c = client(&s);
+    let dir = tmp("dl");
+    let dest = dir.join("big.raw");
+    let mut seen = Vec::new();
+    let meta = c.get_to_file("big.raw", &dest, &mut |done, total| seen.push((done, total)), &AtomicBool::new(false)).unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), data);
+    assert_eq!(meta.size, data.len() as u64);
+    assert!(seen.windows(2).all(|w| w[0].0 <= w[1].0), "progress only grows");
+    assert_eq!(seen.last(), Some(&(data.len() as u64, Some(data.len() as u64))));
+    assert!(!dir.join("big.raw.partial").exists());
+    let snap = c.counters().snapshot();
+    let rec = snap.by_op.iter().find(|r| r.op == Some(OpKind::GetFile)).unwrap();
+    assert_eq!(rec.bytes_down, data.len() as u64);
+}
+
+#[test]
+fn a_cancelled_or_broken_download_leaves_no_file() {
+    let s = Server::start();
+    s.put(&format!("{SLOW}a"), &[1u8; 2000]);
+    s.put(&format!("{SHORT}a"), &[2u8; 2000]);
+    s.put("ok", b"fine");
+    let c = client(&s);
+    let dir = tmp("cancel");
+    // cancelled while the body trickles in
+    let dest = dir.join("slow");
+    let cancel = AtomicBool::new(false);
+    let mut progress = |done: u64, _| {
+        if done > 0 {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    };
+    let r = c.get_to_file(&format!("{SLOW}a"), &dest, &mut progress, &cancel);
+    assert!(matches!(r, Err(Error::Cancelled)), "{r:?}");
+    assert!(!dest.exists() && !dir.join("slow.partial").exists());
+    // the server closes halfway through the body (every try): an error, nothing left behind
+    let dest = dir.join("short");
+    let r = c.get_to_file(&format!("{SHORT}a"), &dest, &mut |_, _| {}, &AtomicBool::new(false));
+    assert!(matches!(r, Err(Error::Connection(_))), "{r:?}");
+    assert!(!dest.exists() && !dir.join("short.partial").exists());
+    // a missing object: not found, nothing left behind
+    let dest = dir.join("missing");
+    assert!(matches!(c.get_to_file("missing", &dest, &mut |_, _| {}, &AtomicBool::new(false)), Err(Error::NotFound { .. })));
+    assert!(!dir.join("missing.partial").exists());
+    // the same client still works afterwards
+    assert_eq!(c.get_range("ok", 0, 4).unwrap(), b"fine");
+}
+
+#[test]
+fn counters_attribute_requests_to_the_callers_label() {
+    let s = Server::start();
+    s.put("a", &[0u8; 100]);
+    let c = client(&s);
+    {
+        let _g = c.counters().scope("thumbnail:a");
+        c.head("a").unwrap();
+        c.get_range("a", 0, 10).unwrap();
+    }
+    c.get_range("a", 0, 30).unwrap();
+    let snap = c.counters().snapshot();
+    let labelled: Vec<_> = snap.by_op.iter().filter(|r| r.label.as_deref() == Some("thumbnail:a")).collect();
+    assert_eq!(labelled.iter().map(|r| r.requests).sum::<u64>(), 2);
+    assert_eq!(labelled.iter().map(|r| r.bytes_down).sum::<u64>(), 10);
+    assert_eq!(snap.total.bytes_down, 40);
+    assert!(snap.total.wall > Duration::ZERO);
+}
