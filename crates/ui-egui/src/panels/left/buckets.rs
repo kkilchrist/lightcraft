@@ -306,8 +306,11 @@ pub(super) fn bucket_rows(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if !pending.is_empty() {
         let n = pending.len();
         let stopped = pending.iter().filter(|o| o.state.retryable()).count();
-        let label = if stopped > 0 {
-            crate::i18n::tr_format!("{n} Upload{} Waiting · {stopped} Stopped", crate::i18n::plural_s(n), n = n, stopped = stopped)
+        // (short enough for the sidebar: the dialog has the rest)
+        let label = if stopped == n {
+            crate::i18n::tr_format!("{n} Upload{} Stopped", crate::i18n::plural_s(n), n = n)
+        } else if stopped > 0 {
+            crate::i18n::tr_format!("{n} Uploads · {stopped} Stopped", n = n, stopped = stopped)
         } else {
             crate::i18n::tr_format!("{n} Upload{} Waiting", crate::i18n::plural_s(n), n = n)
         };

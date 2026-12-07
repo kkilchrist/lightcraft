@@ -273,7 +273,7 @@ impl Tokens {
                 star: rgb(0x3a3a3a),
                 pick: rgb(0x2a2a2a),
                 reject: rgb(0xc83434),
-                caution: rgb(0xb0761a),
+                caution: rgb(0x8f5d0f),
                 ..base
             },
             ThemeKind::Paper => Tokens {
@@ -307,7 +307,7 @@ impl Tokens {
                 star: rgb(0x3a3a3a),
                 pick: rgb(0x2a2a2a),
                 reject: rgb(0xc83434),
-                caution: rgb(0xb0761a),
+                caution: rgb(0x8f5d0f),
                 ..base
             },
         }

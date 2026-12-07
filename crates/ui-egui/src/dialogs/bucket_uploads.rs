@@ -1,6 +1,6 @@
 //! Bucket Uploads (`dialog.bucketUploads`): every original imported into a bucket that isn't in it yet, with its state
 //! and why it waits or failed, Try Again for one and Try Again for All (`bucket.uploads {retry}`). Read from the upload
-//! queue in memory each frame it is open (no command per frame); cancelling is the `bucketUpload` row's ✕.
+//! queue in memory each frame it is open (no command per frame); cancelling is the `bucketUpload` row's stop button.
 
 use crate::LightcraftApp;
 use crate::theme::Tokens;
@@ -37,7 +37,7 @@ pub(crate) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         ui.add(
             egui::Label::new(
                 egui::RichText::new(crate::i18n::tr(
-                    "Until an original is uploaded, LightCraft's only copy of it is in this computer's download folder. Uploads go on in the background and when the library next opens; ✕ on the upload's activity row stops them.",
+                    "Until an original is uploaded, LightCraft's only copy of it is in this computer's download folder. Uploads go on in the background and when the library next opens; the stop button on the upload's activity row stops them.",
                 ))
                 .color(t.caution)
                 .size(11.5),

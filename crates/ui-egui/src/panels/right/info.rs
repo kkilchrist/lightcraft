@@ -7,6 +7,7 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     padded(ui, |ui| {
         camera_card(ui, &p);
         ui.add_space(6.0);
+        only_here_notice(app, ui, &t, &p);
         if let Some(why) = &p.preview_only {
             if crate::widgets::preview_only_notice(ui, "info", why) {
                 crate::panels::edit::reload_preview_only(app, ui.ctx(), id);
@@ -277,6 +278,26 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
 /// Where the original of a photo in a bucket is now and what that means for editing it, its size, why the last
 /// download failed, and what can be done: Download Original (or Remove Download) and Build Smart Preview. The state line
 /// is a live region, so a download that finishes or fails is announced.
+/// At the top of Info, under the camera card, for a photo whose original isn't in its bucket yet: said every time,
+/// whatever the upload is doing, where it can't be missed (the one thing to know before deleting the source files).
+fn only_here_notice(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, p: &lightcraft_catalog::Photo) {
+    use crate::bucket::Where;
+    if !matches!(crate::bucket::state_of(app, p), Some(Where::PendingUpload | Where::Uploading { .. } | Where::UploadStopped)) {
+        return;
+    }
+    egui::Frame::new().stroke(egui::Stroke::new(1.0, t.caution)).corner_radius(6.0).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let r = ui.add(
+            egui::Label::new(
+                egui::RichText::new(crate::i18n::tr("Original on this computer only · not in the bucket yet")).color(t.caution).strong(),
+            )
+            .wrap(),
+        );
+        crate::widgets::register_response("text:infoBucketOnlyHere", r.rect, &r);
+    });
+    ui.add_space(6.0);
+}
+
 fn bucket_lines(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, p: &lightcraft_catalog::Photo) {
     use crate::bucket::Where;
     let Some(state) = crate::bucket::state_of(app, p) else { return };
@@ -313,14 +334,6 @@ fn bucket_lines(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, p: &ligh
         line.on_hover_text(why);
     }
     if pending {
-        // said every time, whatever the state: the one thing a person must know before deleting the source
-        let r = ui.add(
-            egui::Label::new(
-                egui::RichText::new(crate::i18n::tr("Original on this computer only · not in the bucket yet")).color(t.caution).strong(),
-            )
-            .wrap(),
-        );
-        crate::widgets::register_response("text:infoBucketOnlyHere", r.rect, &r);
         ui.add(
             egui::Label::new(
                 egui::RichText::new(crate::i18n::tr(
@@ -398,14 +411,18 @@ fn bucket_lines(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, p: &ligh
             {
                 app.toast(ui.ctx(), e);
             }
-            // never offered as if it could: the engine keeps an original until its upload is verified
-            ui.add_enabled_ui(false, |ui| {
-                text_button(ui, "infoBucketEvict", crate::i18n::tr("Remove Download"), false)
-                    .response
-                    .on_disabled_hover_text(crate::i18n::tr("Not until it is uploaded: this computer has LightCraft's only copy of the original"))
-            });
         }
     });
+    if pending {
+        // never offered as if it could: the engine keeps an original until its upload is verified (on its own row, so
+        // the panel keeps its width)
+        ui.add_space(2.0);
+        ui.add_enabled_ui(false, |ui| {
+            text_button(ui, "infoBucketEvict", crate::i18n::tr("Remove Download"), false)
+                .response
+                .on_disabled_hover_text(crate::i18n::tr("Not until it is uploaded: this computer has LightCraft's only copy of the original"))
+        });
+    }
     ui.add_space(4.0);
 }
 
