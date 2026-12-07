@@ -419,6 +419,14 @@ impl PendingDir {
         for e in rd.flatten() {
             let Ok(m) = std::fs::symlink_metadata(e.path()) else { continue };
             let Some(name) = e.file_name().to_str().map(str::to_string) else { continue };
+            // (an owner file of a process that ended: removed by the check itself)
+            if m.is_file()
+                && let Some(token) = name.strip_suffix(".owner")
+                && token != super::owner::token()
+            {
+                let _ = super::owner::alive(&incoming, token);
+                continue;
+            }
             if !m.is_file() || !name.ends_with(".partial") {
                 continue;
             }
@@ -1137,6 +1145,12 @@ mod tests {
         assert!(mine.exists(), "a running process's copy, however old");
         assert!(!gone.exists(), "a gone process's copy");
         assert!(!manifest.exists(), "a crashed upload's manifest");
+        // the owner file of a process that ended with nothing left behind goes too; a running one's stays
+        let ended = d.join(INCOMING).join("5-6.owner");
+        std::fs::write(&ended, b"").unwrap();
+        PendingDir::open(&d).unwrap();
+        assert!(!ended.exists());
+        assert!(d.join(INCOMING).join(format!("{}.owner", super::super::owner::token())).exists());
         let _ = std::fs::remove_file(f);
         let _ = std::fs::remove_dir_all(&d);
     }
