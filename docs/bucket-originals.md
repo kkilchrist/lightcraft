@@ -246,9 +246,10 @@ any cached original. A larger one is not downloaded, and the cell shows the phot
   go into the cache of originals (and its limit), and show a `bucketDownload` row.
 - The trade-off: a folder of formats the ranged readers can't serve (NEF, ORF, PEF, CRW, ERF, MRW, MEF, SRW, NRW,
   and raws with no embedded preview, such as some DNGs) gets thumbnails by downloading each original once, about
-  10 to 50 MB each, where without it those cells stay empty until each original is opened. Nothing bounds what a
-  long scroll adds up to but the cache of originals' own limit. Above the limit the cell stays empty: open the
-  photo, build its smart preview, or raise the limit.
+  10 to 50 MB each, where without it those cells stay empty until each original is opened. The per-file limit
+  applies to each cell by itself and there is no total for a session: nothing bounds what a long scroll adds up to
+  but the cache of originals' own size limit (the least recently used originals are evicted past it). An original
+  over the per-file limit leaves its cell empty: open the photo, build its smart preview, or raise that limit.
 - A DNG with no preview at all (one uncompressed CFA image, as in some converted files) has no small picture to
   read: its thumbnail needs the sensor data, so the whole original, within the limit.
 
