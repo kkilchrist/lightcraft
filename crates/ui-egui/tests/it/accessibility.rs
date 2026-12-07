@@ -142,8 +142,11 @@ fn every_interactive_node_has_a_name_in_every_view_and_tool() {
         "dialog.saveMetadataPreset",
         "dialog.autoStack",
         "dialog.contactSheet",
+        "dialog.connectBucket",
     ] {
         let mut h = harness(ViewMode::PhotoGrid, RightPanel::None);
+        // (Connect Bucket needs a session that reads buckets: an in-memory one, with a profile to pick)
+        let bucket_dir = (dialog == "dialog.connectBucket").then(|| super::buckets::give_bucket(&mut h.state_mut().session, "audit"));
         if let Err(e) = h.state_mut().run(dialog, serde_json::json!({})) {
             problems.push(format!("{dialog}: does not open ({e})"));
             continue;
@@ -160,6 +163,9 @@ fn every_interactive_node_has_a_name_in_every_view_and_tool() {
             .count();
         if untitled > 0 {
             problems.push(format!("{dialog}: {untitled} of {windows} windows have no title"));
+        }
+        if let Some(dir) = bucket_dir {
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
     problems.sort();

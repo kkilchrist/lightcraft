@@ -1,0 +1,88 @@
+//! The Connect Bucket dialog as a screen reader meets it: a modal dialog with its title, the keyboard in the name
+//! field when it opens, Return to connect, and a refusal under its field announced as a live region.
+use std::sync::Arc;
+
+use egui::accesskit::{Live, Role};
+use egui::vec2;
+use egui_kittest::{Harness, kittest::NodeT};
+use lightcraft_engine::bucket::BucketStore;
+use lightcraft_engine::bucket::fake::FakeBucket;
+use lightcraft_ui_egui::{LightcraftApp, Services};
+
+/// Make `s` read buckets from an in-memory one, with a credentials file holding profile `test` (no real key), in a
+/// temporary folder the caller removes.
+pub fn give_bucket(s: &mut lightcraft_engine::Session, tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("lc-it-bucket-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let creds = dir.join("credentials");
+    std::fs::write(&creds, "[test]\nprovider = s3\nregion = us-east-1\nbucket = photos-1\nkey_id = TEST-NOT-A-KEY\nsecret = test-not-a-secret\n")
+        .unwrap();
+    let fake = FakeBucket::new();
+    let store = Arc::new(BucketStore::with_connector(s.activity.clone(), fake.connector()));
+    store.set_credentials_file(creds);
+    store.set_connector(fake.connector());
+    s.install_bucket(store);
+    dir
+}
+
+fn harness(session: lightcraft_engine::Session) -> Harness<'static, LightcraftApp> {
+    let mut app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
+    app.headless_host = true;
+    let mut builder = Harness::builder()
+        .with_size(vec2(1500.0, 950.0))
+        .with_context_setup(|ctx| LightcraftApp::new(lightcraft_engine::Session::new(), Services::default()).install_framework(ctx));
+    if lightcraft_engine::CRAFT_FONTS.is_empty() {
+        builder = builder.allow_missing_glyphs();
+    }
+    let mut h = builder.build_ui_state(
+        |ui, app: &mut LightcraftApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        app,
+    );
+    h.run_steps(10);
+    h
+}
+
+#[test]
+fn the_connect_dialog_is_modal_takes_the_keyboard_and_announces_a_refusal() {
+    let mut session = lightcraft_engine::Session::with_demo();
+    let dir = give_bucket(&mut session, "a11y");
+    let mut h = harness(session);
+    h.state_mut().run("dialog.connectBucket", serde_json::json!({"name": "Not Valid!", "readProfile": "test"})).expect("it opens");
+    h.run_steps(6);
+    let nodes: Vec<_> = h.root().children_recursive().map(|n| n.accesskit_node()).collect();
+    let dialog = nodes.iter().find(|n| matches!(n.role(), Role::Dialog | Role::Window | Role::AlertDialog)).expect("a window");
+    assert_eq!(dialog.role(), Role::Dialog);
+    assert_eq!(dialog.label().as_deref(), Some("Connect Bucket"));
+    assert!(dialog.data().is_modal(), "the rest of the window isn't read");
+    let focused = nodes.iter().find(|n| n.is_focused()).expect("something has the keyboard");
+    assert_eq!(focused.role(), Role::TextInput, "the name field has the keyboard");
+    assert!(focused.label().unwrap_or_default().starts_with("Name"), "{:?}", focused.label());
+    // (as the audit reads them: a hidden node folds into its field's; a field with no caption is read by its value)
+    for n in nodes.iter().filter(|n| matches!(n.role(), Role::Button | Role::ComboBox | Role::TextInput) && !n.is_hidden()) {
+        let name = n.label().filter(|l| !l.trim().is_empty()).or_else(|| n.value()).unwrap_or_default();
+        assert!(!name.trim().is_empty(), "every control is named: {:?} at {:?}", n.role(), n.bounding_box());
+    }
+
+    // Return in the name field asks to connect: refused, and the reason is read out where it shows
+    h.key_press(egui::Key::Enter);
+    h.run_steps(6);
+    assert!(h.state().ui.dialog.is_some(), "the dialog stays open");
+    let live: Vec<String> = h
+        .root()
+        .children_recursive()
+        .map(|n| n.accesskit_node())
+        .filter(|n| n.live() == Live::Polite)
+        .filter_map(|n| n.label().or_else(|| n.value()))
+        .collect();
+    assert!(live.iter().any(|l| l.contains("lowercase")), "the name's refusal is a live region: {live:?}");
+
+    // Escape closes it
+    h.key_press(egui::Key::Escape);
+    h.run_steps(6);
+    assert!(h.state().ui.dialog.is_none(), "Escape cancels");
+    let _ = std::fs::remove_dir_all(dir);
+}

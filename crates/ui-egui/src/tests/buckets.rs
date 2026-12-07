@@ -1,0 +1,285 @@
+//! Originals in a bucket, in the window (`docs/bucket-originals.md`), against the engine's in-memory bucket: the
+//! Buckets section lists a bucket off the UI thread and adds a folder, an unreachable bucket offers Try Again, the
+//! Connect Bucket dialog connects or keeps its refusal under the field, the badges, the Info panel's Download
+//! Original, the loupe's download and its cancel, the features a photo in a bucket can't use, and the filter.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use lightcraft_catalog::PhotoId;
+use lightcraft_engine::bucket::fake::FakeBucket;
+use lightcraft_engine::bucket::{BUCKET_CANCELLED, BucketRef, BucketState, BucketStore};
+use serde_json::json;
+
+use crate::headless::Headless;
+use crate::render::Slot;
+use crate::{LightcraftApp, Services};
+
+const T: Duration = Duration::from_secs(60);
+
+/// A library on disk reading reference `main` (S3 bucket `photos-1`) from an in-memory bucket, its cache in the
+/// library's folder, and a credentials file with profile `test` (no real key).
+struct Rig {
+    h: Headless,
+    fake: Arc<FakeBucket>,
+    store: Arc<BucketStore>,
+    dir: PathBuf,
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn png(seed: usize) -> Vec<u8> {
+    let (w, h) = (48, 32);
+    let data: Vec<[u8; 4]> =
+        (0..w * h).map(|p| [((p * 3 + seed * 40) % 256) as u8, ((p / w) * 6 % 256) as u8, (seed * 70 % 256) as u8, 255]).collect();
+    let img = lightcraft_raster::Rgba8 { width: w, height: h, data };
+    lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap()
+}
+
+/// The rig, with `keys` in the bucket and `added` of them in the library (added where they are, then their downloads
+/// removed: only in the bucket).
+fn rig(tag: &str, keys: &[&str], added: &[&str], offline: bool) -> Rig {
+    let dir = std::env::temp_dir().join(format!("lc-ui-bucket-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let creds = dir.join("credentials");
+    std::fs::write(&creds, "[test]\nprovider = s3\nregion = us-east-1\nbucket = photos-1\nkey_id = TEST-NOT-A-KEY\nsecret = test-not-a-secret\n")
+        .unwrap();
+    let mut s = lightcraft_engine::Session::new().with_fs();
+    s.open_library(dir.join("Library"), false).unwrap();
+    let fake = FakeBucket::new();
+    for (i, k) in keys.iter().enumerate() {
+        fake.put(k, png(i));
+    }
+    let store = Arc::new(BucketStore::with_connector(s.activity.clone(), fake.connector()));
+    // (the file first: choosing it starts from the real connector, which the fake then replaces)
+    store.set_credentials_file(creds);
+    store.set_connector(fake.connector());
+    s.install_bucket(store.clone());
+    s.bucket_refs = vec![BucketRef {
+        id: "main".into(),
+        provider: "s3".into(),
+        bucket: "photos-1".into(),
+        region: Some("us-east-1".into()),
+        read_profile: "test".into(),
+        ..Default::default()
+    }];
+    s.bucket_cache_dir = Some(dir.join("cache"));
+    s.reload_buckets();
+    if !added.is_empty() {
+        s.execute("bucket.add", &json!({"ref": "main", "keys": added})).unwrap();
+    }
+    let mut app = LightcraftApp::new(s, Services { png: None, ..Default::default() });
+    app.ui.left_panel = true;
+    // (the grid: a photo open in the loupe would download its original as the rig makes it remote)
+    app.ui.view = crate::state::ViewMode::PhotoGrid;
+    let mut h = Headless::new(app, [1400.0, 1400.0], 1.0);
+    assert!(h.settle(T), "{tag}: settles");
+    // (once the first renders are done with them: only in the bucket from here)
+    let evicted = h.request("engine.execute", json!({"command": "bucket.evict", "params": {}}), T);
+    assert_eq!(evicted["result"]["kept"], json!([]), "{tag}: {evicted}");
+    crate::bucket::originals_changed(&mut h.app);
+    fake.offline.store(offline, Ordering::Relaxed);
+    if offline {
+        // (what was listed while it answered is listed again, and finds it gone)
+        crate::panels::left::forget_bucket_listings(&h.view.ctx, None);
+    }
+    assert!(h.settle(T), "{tag}: settles");
+    Rig { h, fake, store, dir }
+}
+
+fn has(h: &Headless, id: &str) -> bool {
+    h.app.widgets.iter().any(|(w, _)| w == id)
+}
+
+fn click(h: &mut Headless, id: &str) {
+    h.step();
+    assert_eq!(h.request("ui.clickWidget", json!({"id": id}), T)["ok"], true, "{id}");
+    for _ in 0..4 {
+        h.step();
+    }
+}
+
+fn run(h: &mut Headless, command: &str, params: serde_json::Value) -> serde_json::Value {
+    let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
+    assert_eq!(r["ok"], true, "{command}: {r}");
+    r["result"].clone()
+}
+
+fn photos(h: &Headless) -> Vec<PhotoId> {
+    let mut ids: Vec<PhotoId> = h.app.session.catalog.photos().map(|p| p.id).collect();
+    ids.sort();
+    ids
+}
+
+fn state(r: &Rig, id: PhotoId) -> BucketState {
+    let p = r.h.app.session.catalog.photo(id).unwrap();
+    let lightcraft_catalog::Source::File { path } = &p.source else { panic!("a file") };
+    r.store.state(path)
+}
+
+#[test]
+fn the_buckets_section_lists_a_bucket_off_the_ui_thread_and_adds_a_folder() {
+    let mut r = rig("sidebar", &["shoots/a.png", "shoots/b.png", "top.png"], &[], false);
+    let h = &mut r.h;
+    // the listing ran on a worker, which settling waited for
+    assert!(has(h, "source:bucket:main:"), "the connection's row");
+    assert!(has(h, "source:bucket:main:shoots/"), "its folder, listed");
+    assert!(has(h, "source:bucketAdd:main:"), "its own photo, waiting to be added");
+    assert!(!has(h, "source:bucketAdd:main:shoots/"), "a folded folder's photos aren't offered yet");
+    click(h, "bucketToggle:main:shoots/");
+    assert!(h.settle(T));
+    assert!(has(h, "source:bucketAdd:main:shoots/"), "an open folder offers its photos");
+
+    click(h, "source:bucketAdd:main:shoots/");
+    assert!(h.settle(T), "the import runs in the background, and ends");
+    assert_eq!(photos(h).len(), 2, "the folder's two photos are in the library");
+    assert!(!has(h, "source:bucketAdd:main:shoots/"), "nothing left there to add");
+
+    // a folder with photos in the library shows them
+    click(h, "source:bucket:main:shoots/");
+    assert!(h.settle(T));
+    assert_eq!(h.app.session.visible_cloned().len(), 2, "{:?}", h.app.session.source);
+}
+
+#[test]
+fn an_unreachable_bucket_offers_try_again_and_lists_once_it_is_back() {
+    let mut r = rig("offline", &["shoots/a.png"], &[], true);
+    assert!(has(&r.h, "source:bucketRetry:main:"), "Try Again under the connection");
+    assert!(!has(&r.h, "source:bucket:main:shoots/"), "nothing listed");
+    r.fake.offline.store(false, Ordering::Relaxed);
+    click(&mut r.h, "source:bucketRetry:main:");
+    assert!(r.h.settle(T));
+    assert!(has(&r.h, "source:bucket:main:shoots/"), "listed once it answers");
+    assert!(!has(&r.h, "source:bucketRetry:main:"), "and Try Again is gone");
+}
+
+#[test]
+fn the_connect_dialog_connects_or_keeps_the_refusal_under_its_field() {
+    let mut r = rig("connect", &["a.png"], &[], false);
+    let h = &mut r.h;
+    // a name the engine wouldn't take: said under the name, and the dialog stays
+    run(h, "dialog.connectBucket", json!({"name": "Bad Name!", "readProfile": "test"}));
+    h.request("ui.dialog.confirm", json!({}), T);
+    assert!(h.settle(T));
+    assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::ConnectBucket { .. })), "still open");
+    assert!(
+        has(h, "text:bucketNameError")
+            || h.app.ui.bucket.connect.error.as_ref().is_some_and(|(f, _)| *f == crate::dialogs::connect_bucket::Field::Name)
+    );
+
+    // the bucket can't be reached: the dialog stays, the reason under the credentials
+    r.fake.offline.store(true, Ordering::Relaxed);
+    let h = &mut r.h;
+    run(h, "dialog.connectBucket", json!({"name": "second", "readProfile": "test"}));
+    h.request("ui.dialog.confirm", json!({}), T);
+    assert!(h.settle(T));
+    assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::ConnectBucket { .. })), "still open");
+    h.step();
+    assert!(has(h, "text:bucketReadError"), "the reason is under the credentials");
+    assert!(h.app.session.bucket_refs.iter().all(|b| b.id != "second"), "not connected");
+
+    // reachable: connected, the dialog closes, and Buckets shows it
+    r.fake.offline.store(false, Ordering::Relaxed);
+    let h = &mut r.h;
+    if let Some(store) = &h.app.session.bucket {
+        store.try_again("second");
+    }
+    run(h, "dialog.connectBucket", json!({"name": "second", "readProfile": "test"}));
+    h.request("ui.dialog.confirm", json!({}), T);
+    assert!(h.settle(T));
+    assert!(h.app.ui.dialog.is_none(), "closed on success");
+    assert!(h.app.session.bucket_refs.iter().any(|b| b.id == "second"), "connected");
+    assert!(has(h, "source:bucket:second:"), "its row in Buckets");
+}
+
+#[test]
+fn a_photo_in_a_bucket_has_its_badge_its_info_and_no_file_features() {
+    let mut r = rig("badges", &["a.png", "b.png"], &["a.png", "b.png"], false);
+    let ids = photos(&r.h);
+    assert_eq!(ids.len(), 2);
+    for id in &ids {
+        assert_eq!(state(&r, *id), BucketState::Remote);
+        assert!(has(&r.h, &format!("badge:bucket:{}", id.0)), "a remote photo's badge");
+    }
+    let p = r.h.app.session.catalog.photo(ids[0]).unwrap().clone();
+    assert!(crate::panels::grid::cell_description(&r.h.app, &p).contains("original in the bucket"), "said to a screen reader");
+
+    // what needs a file on this computer is off, with the reason
+    run(&mut r.h, "library.select", json!({"ids": [ids[0].0]}));
+    for id in ["dialog.rename", "app.showInFinder", "app.showInFolders", "photo.locate"] {
+        assert!(!crate::menus::ui_enabled(&r.h.app, id), "{id} is off");
+    }
+    let entries = crate::menus::menu_entries(&r.h.app);
+    assert!(entries.iter().filter(|e| e.id == "photo.moveToFolder").all(|e| !e.enabled), "Move to Folder is off in the menu bar");
+    assert!(crate::bucket::refused_for_selection(&r.h.app, "dialog.rename").is_some_and(|why| why.contains("bucket")), "the reason names the bucket");
+
+    // Info ▸ Download Original: the original comes down, the badge goes (shown only when every badge is)
+    run(&mut r.h, "panel.info", json!({}));
+    assert!(r.h.settle(T));
+    assert!(has(&r.h, "text:infoBucketState"), "the state line");
+    click(&mut r.h, "button:infoBucketDownload");
+    assert!(r.h.settle(T), "the download ends");
+    assert_eq!(state(&r, ids[0]), BucketState::Local);
+    r.h.step();
+    assert!(!has(&r.h, &format!("badge:bucket:{}", ids[0].0)), "a downloaded original has no badge by default");
+    assert!(has(&r.h, &format!("badge:bucket:{}", ids[1].0)), "the other is still only in the bucket");
+    assert!(has(&r.h, "button:infoBucketEvict"), "and can be removed");
+}
+
+#[test]
+fn the_loupe_shows_the_download_and_offers_it_again_once_cancelled() {
+    let mut r = rig("loupe", &["a.png"], &["a.png"], false);
+    let id = photos(&r.h)[0];
+    // (no picture of it kept either: the previews made while it was here go)
+    run(&mut r.h, "library.clearPreviews", json!({}));
+    assert!(r.h.settle(T));
+    r.fake.hold_downloads.store(true, Ordering::Relaxed);
+    run(&mut r.h, "library.select", json!({"ids": [id.0]}));
+    r.h.app.ui.view = crate::state::ViewMode::Detail;
+    // opening the photo downloads its original, with its row on the activity stack and the pill over the photo
+    let downloading = r.h.step_until(T, |h| has(h, "loupe:bucket") && h.app.session.activity.list().iter().any(|t| t.kind == "bucketDownload"));
+    assert!(downloading, "the download shows in the loupe and on the activity stack");
+    assert!(matches!(state(&r, id), BucketState::Downloading { .. }));
+    let row = r.h.app.session.activity.list().into_iter().find(|t| t.kind == "bucketDownload").unwrap();
+    run(&mut r.h, "activity.cancel", json!({"id": row.id}));
+    r.fake.hold_downloads.store(false, Ordering::Relaxed);
+    let cancelled = r.h.step_until(T, |h| h.app.renderer.failure_of(Slot::Main, id) == Some(BUCKET_CANCELLED) && has(h, "loupe:bucket"));
+    assert!(cancelled, "the cancel is said, with the way on: {:?}", r.h.app.renderer.failure_of(Slot::Main, id));
+
+    // the pill's Download Original: downloaded this time, and the photo renders
+    click(&mut r.h, "loupe:bucket");
+    assert!(r.h.step_until(T, |h| h.app.renderer.failure_of(Slot::Main, id).is_none() && !h.busy()), "rendered");
+    assert_eq!(state(&r, id), BucketState::Local);
+}
+
+#[test]
+fn the_filter_tells_photos_in_a_bucket_from_the_others() {
+    let mut r = rig("filter", &["a.png"], &["a.png"], false);
+    // a photo on this computer's disk beside it (the filter reads the location only: the file needn't exist)
+    let local = r.h.app.session.catalog.alloc_photo_id();
+    let photo = lightcraft_catalog::Photo::new(
+        local,
+        lightcraft_catalog::Source::File { path: r.dir.join("here.png").to_string_lossy().into_owned() },
+        "here.png",
+        "PNG",
+        48,
+        32,
+        "2026-01-01T10:00:00",
+    );
+    r.h.app.session.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let h = &mut r.h;
+    run(h, "library.filter", json!({"inBucket": true}));
+    assert_eq!(h.app.session.visible_cloned().len(), 1);
+    assert!(!h.app.session.visible_cloned().contains(&local));
+    run(h, "library.filter", json!({"inBucket": false}));
+    assert_eq!(h.app.session.visible_cloned(), vec![local]);
+    run(h, "library.filter", json!({"inBucket": null}));
+    assert_eq!(h.app.session.visible_cloned().len(), 2);
+}
