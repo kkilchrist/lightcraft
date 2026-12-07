@@ -209,6 +209,8 @@ fn start(_app: &mut LightcraftApp, _reference: &str, _paths: Vec<String>, _smart
 /// The import ended: show its photos, build their Smart Previews in the background when asked, and say what happened.
 #[cfg(not(target_arch = "wasm32"))]
 fn finished(app: &mut LightcraftApp, ctx: &egui::Context, v: &Value, smart: bool) {
+    // their grid thumbnails kept from the files in hand, on a worker
+    crate::bucket_control::keep_thumbnails(app, v);
     let ids = |k: &str| -> Vec<u64> { v[k].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default() };
     let (imported, restored) = (ids("imported"), ids("restored"));
     let len = |k: &str| v[k].as_array().map_or(0, Vec::len);

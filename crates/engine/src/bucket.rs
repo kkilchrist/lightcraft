@@ -33,18 +33,20 @@ mod object_store;
 pub mod pending;
 #[cfg(not(target_arch = "wasm32"))]
 mod store;
+mod thumbs;
 #[cfg(not(target_arch = "wasm32"))]
 mod uploads;
 
 /// `bucket.import` in steps, for a window that reads the files off its UI thread.
 #[cfg(not(target_arch = "wasm32"))]
-pub use crate::cmd::bucket::{BucketAdd, BucketFetch, UploadImport, import_waited};
+pub use crate::cmd::bucket::{BucketAdd, BucketFetch, UploadImport, import_waited, keep_thumbnails};
 #[cfg(not(target_arch = "wasm32"))]
 pub use cache::{Destination, Pin};
 #[cfg(not(target_arch = "wasm32"))]
 pub use object_store::{CREDENTIALS_ENV, Connector, ObjectStore, check_against_profile, connector_with_file, credentials_path, default_connector};
-#[cfg(not(target_arch = "wasm32"))]
 pub use store::{BucketState, BucketStore, CacheReport, Lease, OFFLINE_BACKOFF, ObjectInfo, ProbeRoute, RangedTally, UploadQueue};
+#[cfg(not(target_arch = "wasm32"))]
+pub use thumbs::{KeepThumbnails, merge_thumbnails};
 #[cfg(not(target_arch = "wasm32"))]
 pub use uploads::{BatchReport, JobState, PARALLEL as UPLOAD_PARALLEL, Uploads};
 
@@ -89,6 +91,13 @@ pub fn cache_root() -> Option<std::path::PathBuf> {
 /// not inside [`without_downloads`].
 pub fn downloads_allowed() -> bool {
     !crate::memory::is_background() && !NO_DOWNLOADS.with(|b| b.get())
+}
+
+/// Whether a grid thumbnail on this thread may download a small original whole ([`BucketStore::thumbnail_original`]):
+/// not in automatic work run [`without_downloads`] (the background preparation, the face scan), which would otherwise
+/// download every small original of a library.
+pub fn thumbnail_downloads_allowed() -> bool {
+    !NO_DOWNLOADS.with(|b| b.get())
 }
 
 /// The refusal for a feature that needs a local file: `"<what> isn't available for a photo in a bucket"`.

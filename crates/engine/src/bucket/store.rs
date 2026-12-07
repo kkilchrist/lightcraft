@@ -620,7 +620,8 @@ impl BucketStore {
     /// `path`'s original for a grid thumbnail that has no stored thumbnail and no ranged route: as [`Self::original`],
     /// and in the background too when the object is at most the thumbnail download limit
     /// ([`Self::set_thumbnail_download_limit`]): downloaded whole into the cache of originals (counted as
-    /// `thumbnail:whole`), [`THUMBNAIL_DOWNLOADS`] at a time. A larger one, or with the limit 0, is [`BUCKET_REMOTE`].
+    /// `thumbnail:whole`), [`THUMBNAIL_DOWNLOADS`] at a time. A larger one, with the limit 0, or in automatic work
+    /// ([`super::thumbnail_downloads_allowed`]) is [`BUCKET_REMOTE`].
     pub fn thumbnail_original(self: &Arc<Self>, path: &str) -> Result<(PathBuf, Lease), String> {
         if let Some(local) = self.local_file(path) {
             return Ok(local);
@@ -629,7 +630,7 @@ impl BucketStore {
             return self.fetch(path);
         }
         let limit = self.thumbnail_download_limit();
-        if limit == 0 {
+        if limit == 0 || !super::thumbnail_downloads_allowed() {
             return Err(BUCKET_REMOTE.to_string());
         }
         let l = Location::parse(path).ok_or_else(|| format!("{path}: not a bucket location"))?;

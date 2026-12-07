@@ -742,3 +742,30 @@ fn thumbnail_downloads_wait_their_turn() {
     }
     assert_eq!(started(), 3, "then it runs");
 }
+
+/// `bucket.add` keeps each photo's grid thumbnail while the bytes are in hand (an original downloaded whole, or the
+/// ranged reads of a raw's embedded preview), and says so per file: after the originals leave the cache, the grid's
+/// thumbnails come from the thumbnail cache with no request (measurement A1).
+#[test]
+fn an_added_photo_keeps_its_grid_thumbnail() {
+    let mut r = rig("keep-thumbs");
+    r.fake.put("shoot/a.jpg", jpeg(96, 64, 3));
+    let fixture = crate::files::tests::Fixture { dng: true, sony: true, ..Default::default() };
+    r.fake.put("shoot/b.dng", crate::files::tests::tiff_with_preview_strip(&jpeg(512, 342, 1), 3_000_000, fixture));
+    let added = add(&mut r.s, &["shoot/a.jpg", "shoot/b.dng"]);
+    for f in added["files"].as_array().unwrap() {
+        assert_eq!(f["thumbnail"]["stored"], true, "{f}");
+        assert!(f["thumbnail"]["bytesDown"].is_u64(), "{f}");
+    }
+    r.s.execute("bucket.evict", &json!({})).unwrap();
+    r.s.execute("bucket.cache", &json!({"thumbnailDownloadMb": 0})).unwrap();
+    r.fake.clear_calls();
+    for id in added["imported"].as_array().unwrap() {
+        for edge in [128, 256] {
+            // (nothing can be read from the bucket now: an answer is a kept thumbnail)
+            let t = r.s.execute("photo.gridThumbnail", &json!({"id": id, "edge": edge})).unwrap();
+            assert_eq!(t["ok"], true, "{t}");
+        }
+    }
+    assert!(r.fake.calls().is_empty(), "{:?}", r.fake.calls());
+}

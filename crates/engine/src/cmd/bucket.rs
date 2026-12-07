@@ -262,7 +262,19 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let mut job = BucketAdd::new(s, p)?;
     job.prepare();
-    job.finish(s)
+    let mut v = job.finish(s)?;
+    keep_thumbnails(s, &mut v);
+    Ok(v)
+}
+
+/// Make and keep the grid thumbnails of the photos `result` (of `bucket.add` or `bucket.import`) added, each file
+/// with its `thumbnail` report ([`crate::bucket::KeepThumbnails`]). A window runs the two steps itself, the second
+/// off its UI thread.
+pub fn keep_thumbnails(s: &mut Session, result: &mut Value) {
+    let ids: Vec<u64> = result["imported"].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
+    if let Some(k) = crate::bucket::KeepThumbnails::new(s, &ids) {
+        crate::bucket::merge_thumbnails(result, &k.run());
+    }
 }
 
 /// `bucket.add` in three steps, so a window can do the requests off its UI thread: [`BucketAdd::new`] checks the
@@ -567,7 +579,9 @@ fn upload_json(store: &BucketStore, path: &str, item: &crate::bucket::pending::I
 fn import_upload(s: &mut Session, p: &Value) -> Result<Value> {
     let mut job = UploadImport::new(s, p)?;
     job.prepare();
-    job.finish(s)
+    let mut v = job.finish(s)?;
+    keep_thumbnails(s, &mut v);
+    Ok(v)
 }
 
 /// What [`UploadImport::prepare`] found and did: the files read, where each goes, what it staged, and what the import

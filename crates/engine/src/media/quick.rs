@@ -142,7 +142,7 @@ impl QuickJob {
 }
 
 /// The thumbnail cache's key for the camera JPEG standing for the thumbnail of cache key `k`.
-pub(super) fn embedded_thumb_key(k: Hash128) -> Hash128 {
+pub(crate) fn embedded_thumb_key(k: Hash128) -> Hash128 {
     Hasher128::new().str("embedded-thumb").u64((k.0 >> 64) as u64).u64(k.0 as u64).finish()
 }
 

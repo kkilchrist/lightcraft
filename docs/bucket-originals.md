@@ -119,8 +119,13 @@ download limit, and then rendered from the cache of originals like any cached or
 - A DNG with no preview at all (one uncompressed CFA image, as in some converted files) has no small picture to
   read: its thumbnail needs the sensor data, so the whole original, within the limit.
 
-Thumbnails made from the bytes in hand are kept when a photo is added or imported (see `bucket.add` and
-`bucket.import`). The thumbnail cache is the library's (`thumbs/` in its cache folder): kept across restarts, at
+When photos are added (`bucket.add`) or imported (`bucket.import`), each one's grid thumbnail is made while the
+bytes are in hand and kept at every grid size: from the original when it is on this computer (an import, an add
+that downloaded it whole), else from ranged reads only (a raw's embedded preview, a HEIF's thumbnail; never a whole
+download). Each file of the answer says so: `"thumbnail": {"stored": true, "source": "embedded", "bytesDown": 0}`
+(`source`: `cached`, `embedded`, `rendered`; `stored: false` with `error` when it couldn't be made). The window does
+the same off its UI thread for those commands and for Import into Bucket; its sidebar's Add to My Photos is the
+ordinary import, whose grid and background preparation keep thumbnails while the originals are cached. The thumbnail cache is the library's (`thumbs/` in its cache folder): kept across restarts, at
 most the library's preview cache size (Settings, default the larger of 2 GB and 1.5 MB a photo), least recently
 used removed first when it is over, and emptied by clearing the preview cache.
 

@@ -72,6 +72,9 @@ fn rig(tag: &str, keys: &[&str], added: &[&str], offline: bool) -> Rig {
     }];
     s.bucket_cache_dir = Some(dir.join("cache"));
     s.reload_buckets();
+    // (the grid's thumbnails never download an original here, so a photo stays only in the bucket: see
+    // `a_grid_thumbnail_downloads_a_small_original_within_the_limit` for what they do by default)
+    s.execute("bucket.cache", &json!({"thumbnailDownloadMb": 0})).unwrap();
     if !added.is_empty() {
         s.execute("bucket.add", &json!({"ref": "main", "keys": added})).unwrap();
     }
@@ -335,4 +338,25 @@ fn requests_to_a_bucket_never_hold_the_window() {
     r.h.app.ui.dialog = None;
 
     // (Connect's single listing is the engine's: `bucket.connect` after a check takes it, see the engine's tests)
+}
+
+/// By default the grid's thumbnail of a photo only in its bucket, with nothing kept and no ranged route (a PNG's
+/// pixels), downloads its small original once, in the background, and shows; with the limit 0 the cell keeps the
+/// in-the-bucket failure and nothing is downloaded.
+#[test]
+fn a_grid_thumbnail_downloads_a_small_original_within_the_limit() {
+    let mut r = rig("thumb-whole", &["a.png"], &["a.png"], false);
+    let id = photos(&r.h)[0];
+    run(&mut r.h, "library.clearPreviews", json!({}));
+    assert!(r.h.settle(T));
+    r.h.app.renderer.retry_bucket(None);
+    assert!(r.h.settle(T));
+    assert_eq!(r.h.app.renderer.thumb_failure(id), Some(lightcraft_engine::bucket::BUCKET_REMOTE), "limit 0: none");
+    assert_eq!(r.fake.whole_downloads(), 1, "only the add's: {:?}", r.fake.calls());
+
+    run(&mut r.h, "bucket.cache", json!({"thumbnailDownloadMb": null}));
+    r.h.app.renderer.retry_bucket(None);
+    assert!(r.h.step_until(T, |h| h.app.renderer.thumb(id).is_some() && h.app.renderer.thumb_failure(id).is_none() && !h.busy()), "shown");
+    assert_eq!(r.fake.whole_downloads(), 2, "downloaded once for it: {:?}", r.fake.calls());
+    assert_eq!(state(&r, id), BucketState::Local, "into the cache of originals");
 }

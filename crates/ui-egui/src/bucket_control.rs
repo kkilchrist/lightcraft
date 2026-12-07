@@ -53,7 +53,10 @@ pub fn ask(app: &mut LightcraftApp, id: &str, p: &Value, reply: Sender<Value>) -
                 }
                 let r = app.session.execute_fn("bucket.add", |s| job.finish(s)).map_err(|e| e.to_string());
                 crate::bucket::originals_changed(app);
-                answer(r);
+                match r {
+                    Ok(v) => with_thumbnails(app, v, Box::new(move |_, v| answer(Ok(v)))),
+                    Err(e) => answer(Err(e)),
+                }
             };
             crate::tasks::spawn(app, crate::i18n::tr("Adding photos from a bucket"), None, work, done)
         }),
@@ -81,29 +84,18 @@ pub fn ask(app: &mut LightcraftApp, id: &str, p: &Value, reply: Sender<Value>) -
                     job.prepare();
                     job
                 };
-                let done = move |app: &mut LightcraftApp, ctx: &egui::Context, job: UploadImport| {
+                let done = move |app: &mut LightcraftApp, _: &egui::Context, job: UploadImport| {
                     if app.session.library_generation() != generation {
                         job.abandon(&mut app.session);
                         return answer(Err(format!("bucket.import: {moved}")));
                     }
                     let r = app.session.execute_fn("bucket.import", |s| job.finish(s)).map_err(|e| e.to_string());
                     crate::bucket::originals_changed(app);
-                    match (r, wait, app.session.bucket_uploads.clone()) {
-                        (Ok(v), true, Some(uploads)) => {
-                            let paths: Vec<String> =
-                                v["files"].as_array().into_iter().flatten().filter_map(|f| f["path"].as_str().map(str::to_string)).collect();
-                            let work = move || uploads.wait(Some(&paths), limit);
-                            let done = move |app: &mut LightcraftApp, _: &egui::Context, finished: bool| {
-                                let mut v = v;
-                                lightcraft_engine::bucket::import_waited(&app.session, &mut v, finished);
-                                answer(Ok(v));
-                            };
-                            if let Err(e) = crate::tasks::spawn(app, crate::i18n::tr("Uploading originals"), None, work, done) {
-                                app.toast(ctx, e);
-                            }
-                        }
-                        (r, _, _) => answer(r),
-                    }
+                    let v = match r {
+                        Ok(v) => v,
+                        Err(e) => return answer(Err(e)),
+                    };
+                    with_thumbnails(app, v, Box::new(move |app, v| waited(app, v, wait, limit, answer)));
                 };
                 crate::tasks::spawn(app, crate::i18n::tr("Importing photos into a bucket"), None, work, done)
             })
@@ -141,6 +133,60 @@ pub fn ask(app: &mut LightcraftApp, id: &str, p: &Value, reply: Sender<Value>) -
     match started {
         Ok(()) => Outcome::Later,
         Err(e) => Outcome::Done(control::failure(e)),
+    }
+}
+
+/// What to do with an answer once its thumbnails are kept.
+#[cfg(not(target_arch = "wasm32"))]
+type Then = Box<dyn FnOnce(&mut LightcraftApp, Value) + Send>;
+
+/// Keep the grid thumbnails of the photos `v` (bucket.add's or bucket.import's answer) added, on a worker, as the
+/// engine's commands do ([`lightcraft_engine::bucket::KeepThumbnails`]), then `then` with `v` and each file's report.
+#[cfg(not(target_arch = "wasm32"))]
+fn with_thumbnails(app: &mut LightcraftApp, v: Value, then: Then) {
+    let ids: Vec<u64> = v["imported"].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
+    let Some(keep) = lightcraft_engine::bucket::KeepThumbnails::new(&mut app.session, &ids) else { return then(app, v) };
+    // (the answer is shared between the worker's end and a refusal to start one)
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(Some((v, then))));
+    let back = slot.clone();
+    let work = move || keep.run();
+    let done = move |app: &mut LightcraftApp, _: &egui::Context, thumbs: std::collections::BTreeMap<u64, Value>| {
+        if let Some((mut v, then)) = back.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+            lightcraft_engine::bucket::merge_thumbnails(&mut v, &thumbs);
+            then(app, v);
+        }
+    };
+    if crate::tasks::spawn(app, crate::i18n::tr("Making thumbnails"), None, work, done).is_err()
+        && let Some((v, then)) = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+    {
+        then(app, v);
+    }
+}
+
+/// [`with_thumbnails`] with nothing after: the Import into Bucket dialog's import.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn keep_thumbnails(app: &mut LightcraftApp, v: &Value) {
+    with_thumbnails(app, v.clone(), Box::new(|_, _| {}));
+}
+
+/// bucket.import's answer `v`, after its uploads when `wait` asks (on a worker, at most `limit`).
+#[cfg(not(target_arch = "wasm32"))]
+fn waited(app: &mut LightcraftApp, v: Value, wait: bool, limit: std::time::Duration, answer: impl FnOnce(Result<Value, String>) + Send + 'static) {
+    let Some(uploads) = app.session.bucket_uploads.clone().filter(|_| wait) else { return answer(Ok(v)) };
+    let paths: Vec<String> = v["files"].as_array().into_iter().flatten().filter_map(|f| f["path"].as_str().map(str::to_string)).collect();
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(Some((v, answer))));
+    let back = slot.clone();
+    let work = move || uploads.wait(Some(&paths), limit);
+    let done = move |app: &mut LightcraftApp, _: &egui::Context, finished: bool| {
+        if let Some((mut v, answer)) = back.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+            lightcraft_engine::bucket::import_waited(&app.session, &mut v, finished);
+            answer(Ok(v));
+        }
+    };
+    if let Err(e) = crate::tasks::spawn(app, crate::i18n::tr("Uploading originals"), None, work, done)
+        && let Some((_, answer)) = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+    {
+        answer(Err(e));
     }
 }
 
