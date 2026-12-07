@@ -190,6 +190,17 @@ connected.
    "profiles": ["s3-read", "s3-upload"]}
 ```
 
+### `cmd:bucket.profile`
+
+What a credentials profile on this computer points at, read from the credentials file (no request), never a key or
+a secret: the Connect Bucket dialog shows it read-only once a profile is picked.
+
+```json
+→ {"name": "s3-read"}
+← {"name": "s3-read", "provider": "s3", "bucket": "my-photos", "region": "us-west-2", "endpoint": null,
+   "display": "s3://my-photos/"}
+```
+
 ### `cmd:bucket.list`
 
 One level by default (folders by `/`); `recursive: true` for everything under the prefix. At most `max` (10000)
@@ -310,10 +321,46 @@ what the grid would show and what it cost.
 - A UI reads `bucket.status` for badges (no request), matches the three sentinels for its own text and icons, and
   shows activity rows `bucketDownload` (Unit bytes), `bucketFetch` and `bucketAdd`.
 
+## In the window
+
+The desktop app (and `lightcraft-cli snapshot`) shows buckets wherever the session has a bucket store; the web build
+has none, so none of this shows there.
+
+- **Sidebar ▸ Buckets**: one row per reference (its name and bucket; the `s3://` address on hover), its folders
+  listed with `bucket.list`'s store call on a worker thread (`Headless::busy` waits for them), each with the number
+  of library photos under it. A folder with photos not in the library offers **Add N Photos**: they are added
+  where they are by the background import (activity row `import`, which counts and stops it), as `bucket.add`
+  reads them. Choosing a folder that holds library photos shows them (`library.source {kind: "libraryFolder",
+  path: "bucket://<ref>/<prefix>"}`). While a reference can't be reached its rows say so and offer **Try Again**.
+  The context menu has Add to My Photos, Refresh and Disconnect… (a confirmation that says nothing in the bucket
+  is deleted). The header's + and the last row open Connect Bucket.
+- **File ▸ Connect Bucket…** (`dialog.connectBucket {name?, readProfile?, writeProfile?, prefix?}`): a name, the
+  credentials profile (the profiles found; with none, the file it reads and a section to add, without values),
+  an optional upload profile and folder. The profile's service, bucket, region and endpoint show read-only
+  (`bucket.profile`). Connect lists the bucket on a worker thread, then runs `bucket.connect`; a refusal stays under
+  the field it is about.
+- **Badges** on grid cells and the filmstrip: only in the bucket (cloud), downloading or uploading (a ring that
+  fills), waiting to upload (clock), unreachable (warning); downloaded shows a check only with Badges ▸ Always.
+  Read from the store's memory (`BucketStore::state`), as `bucket.status`.
+- **Info**: the original's `s3://` address (selectable), its state ("Original in the bucket · editing the Smart
+  Preview", "Original downloaded", "Bucket can't be reached · no Smart Preview"…), its size, and Download Original
+  (or Remove Download) and Build Smart Preview. No reveal or rename.
+- **Loupe**: a pill while the original downloads ("Downloading original… 3.1 of 20.0 MB"), or, with no picture to
+  show, why and what to do: "Bucket can't be reached · Try Again", "Download cancelled · Download Original",
+  "Original in the bucket · Download Original". A photo with a Smart Preview renders from it meanwhile.
+- **Settings ▸ Performance ▸ Bucket originals**: the cache's size limit (`bucket.cache {limitMb}`), what is in it,
+  Clear Downloads (`bucket.evict`), the folder (read-only: it is this computer's), `bucket.cache`'s `error`, and this
+  session's request counts (`bucket.stats`) with Reset Counts.
+- **Filter**: `library.filter {inBucket: true | false}` and the filter bar's "In a bucket" picker. Whether an
+  original is *downloaded* is not a filter: it changes outside the catalog (the cache on this computer, emptied by
+  its size limit at any time), so a view or a smart album built on it would go stale without a catalog change.
+  `bucket.status` answers it.
+- The features that need a file on this computer (above) are off in the photo menu with the reason as their
+  tooltip, and off in the menu bar.
+
 ## Not yet
 
 - Importing local files with an upload (`bucket.import`), the upload queue, manifests.
-- A user interface: a sidebar section, a connect dialog, badges, settings. Everything is reachable by command.
 - An export from the smart preview when the bucket can't be reached (there is no proxy-size export option yet).
 - Writing XMP sidecars into the bucket.
 - The object index is kept in memory only: after a restart the first read of each object asks for its size.
