@@ -42,6 +42,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("fetch", Class::Layer(0)),
     // S3-compatible object storage client; no workspace deps so it can move out of the repo
     ("bucket", Class::Standalone),
+    // the uploader: content-hash names, verify, manifests (over the bucket client only)
+    ("bucket-upload", Class::Layer(1)),
     ("denoise-core", Class::Layer(1)),
     ("denoise", Class::Layer(1)),
     ("raw", Class::Layer(1)),

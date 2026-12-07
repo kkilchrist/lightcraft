@@ -1,0 +1,287 @@
+//! The uploader against the in-memory S3-compatible server of `lightcraft-bucket`'s tests (the same file, so both
+//! crates test against one server).
+
+#[path = "../../../bucket/tests/it/server.rs"]
+mod server;
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use lightcraft_bucket::{Client, Config, Counters, Credentials, OpKind, Profile, Provider, Secret};
+use lightcraft_bucket_upload::{
+    LABEL, MANIFESTS, Options, Outcome, Progress, Source, UploadError, Uploader, VERIFY_LABEL, hash_file, object_key, percent_encode,
+};
+use md5::Digest;
+use server::{BUCKET, FORBIDDEN, Server};
+
+const SECRET: &str = "UploadSecret/with+chars=EXAMPLE";
+
+fn md5_hex(data: &[u8]) -> String {
+    md5::Md5::digest(data).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A server whose ETags are the MD5 of the bytes, as S3's are for a simple upload.
+fn server() -> Server {
+    let s = Server::start();
+    *s.state.etag_of.lock().unwrap() = Some(md5_hex);
+    s
+}
+
+fn client(s: &Server) -> Client {
+    let credentials = Credentials { key_id: "UPLOADKEYID".into(), secret: Secret::new(SECRET) };
+    let profile = Profile::new(Provider::Other, Some(s.endpoint()), "us-east-1", BUCKET, credentials);
+    let config = Config { retries: 1, backoff: std::time::Duration::from_millis(5), ..Config::default() };
+    Client::with_config(profile, config, Arc::new(Counters::new())).unwrap()
+}
+
+fn opts(conditional_put: bool) -> Options {
+    Options { prefix: "lib/".into(), conditional_put, parallel: 3, work_dir: None }
+}
+
+fn tmp(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("lc-upload-it-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// Three files of their own content, one with a name outside ASCII.
+fn files(dir: &Path) -> Vec<Source> {
+    let names = ["DSC0001.ARW", "DSC0001.HIF", "Été 写真.jpg"];
+    names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            let p = dir.join(n);
+            let data: Vec<u8> = (0..(50_000 + i * 1000)).map(|j| ((j * (i + 3)) % 251) as u8).collect();
+            std::fs::write(&p, data).unwrap();
+            Source { path: p, name: n.to_string(), captured: Some(format!("2026-12-0{}T10:00:00", i + 1)) }
+        })
+        .collect()
+}
+
+fn none(_: Progress) {}
+
+fn keys_under(s: &Server, prefix: &str) -> Vec<String> {
+    s.state.objects.lock().unwrap().keys().filter(|k| k.starts_with(prefix)).cloned().collect()
+}
+
+fn puts(s: &Server) -> usize {
+    s.requests().iter().filter(|r| r.method == "PUT").count()
+}
+
+/// Each file goes to `originals/<2 hex>/<sha256>.<ext>` under the prefix with its name, capture date and hash as
+/// metadata, verified; then one manifest lists them all.
+#[test]
+fn files_are_named_by_content_with_metadata_and_a_manifest() {
+    let s = server();
+    let c = client(&s);
+    let dir = tmp("names");
+    let sources = files(&dir);
+    let up = Uploader::new(&c, Some(&c), opts(true)).unwrap().with_counters(c.counters().clone());
+    let r = up.run(&sources, &none, &AtomicBool::new(false));
+    assert_eq!(r.count(Outcome::Uploaded), 3, "{:?}", r.files);
+    for (src, done) in sources.iter().zip(&r.files) {
+        let done = done.as_ref().unwrap();
+        let h = hash_file(&src.path, &AtomicBool::new(false)).unwrap();
+        let ext = src.name.rsplit('.').next().unwrap().to_lowercase();
+        assert_eq!(done.key, format!("lib/originals/{}/{}.{ext}", &h.sha256[..2], h.sha256));
+        assert_eq!(done.key, object_key("lib/", &h.sha256, &src.name));
+        assert!(done.verified && done.md5_checked, "{done:?}");
+        let obj = s.object(&done.key).unwrap();
+        assert_eq!(obj.data, std::fs::read(&src.path).unwrap());
+        let meta = |k: &str| obj.meta.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        assert_eq!(meta("original-name"), Some(percent_encode(&src.name)));
+        assert_eq!(meta("capture-date"), src.captured);
+        assert_eq!(meta("content-sha256"), Some(h.sha256.clone()));
+    }
+    // the non-ASCII name went as percent escapes
+    let odd = s.object(&r.files[2].as_ref().unwrap().key).unwrap();
+    assert!(odd.meta.iter().any(|(k, v)| k == "original-name" && v.contains("%C3%89t%C3%A9")), "{:?}", odd.meta);
+    // the manifest: written once, after the files, listing them
+    let manifest = r.manifest.clone().unwrap();
+    assert!(manifest.starts_with(&format!("lib/{MANIFESTS}")) && manifest.ends_with(".json"), "{manifest}");
+    let last_put = s.requests().into_iter().rfind(|q| q.method == "PUT").unwrap();
+    assert!(last_put.target.contains("manifests"), "the manifest is written last");
+    let m: serde_json::Value = serde_json::from_slice(&s.object(&manifest).unwrap().data).unwrap();
+    let listed: Vec<&str> = m["files"].as_array().unwrap().iter().map(|f| f["key"].as_str().unwrap()).collect();
+    let keys: Vec<&str> = r.files.iter().map(|f| f.as_ref().unwrap().key.as_str()).collect();
+    assert_eq!(listed, keys);
+    assert_eq!(m["files"][2]["name"], "Été 写真.jpg");
+    assert_eq!(m["files"][0]["size"], 50_000);
+    // requests are counted under the upload labels
+    let snap = c.counters().snapshot();
+    let under =
+        |op, label: &str| snap.by_op.iter().filter(|x| x.op == Some(op) && x.label.as_deref() == Some(label)).map(|x| x.requests).sum::<u64>();
+    assert_eq!(under(OpKind::Put, LABEL), 4);
+    assert!(under(OpKind::Head, VERIFY_LABEL) >= 6);
+    assert_eq!(snap.by_op.iter().filter(|x| x.label.is_none()).count(), 0, "{snap:?}");
+}
+
+/// Running the same files again sends nothing and writes no manifest: every file is `skipped`.
+#[test]
+fn a_rerun_uploads_nothing() {
+    let s = server();
+    let c = client(&s);
+    let dir = tmp("rerun");
+    let sources = files(&dir);
+    let up = Uploader::new(&c, Some(&c), opts(true)).unwrap();
+    let first = up.run(&sources, &none, &AtomicBool::new(false));
+    assert_eq!(first.count(Outcome::Uploaded), 3);
+    let (puts_before, manifests) = (puts(&s), keys_under(&s, "lib/manifests/"));
+    let again = up.run(&sources, &none, &AtomicBool::new(false));
+    assert_eq!(again.count(Outcome::Skipped), 3, "{:?}", again.files);
+    assert!(again.files.iter().all(|f| f.as_ref().is_ok_and(|d| d.verified && d.md5_checked)));
+    assert_eq!(puts(&s), puts_before, "nothing sent");
+    assert!(again.manifest.is_none());
+    assert_eq!(keys_under(&s, "lib/manifests/"), manifests);
+}
+
+/// An object already at a file's name with another size (or MD5) is never replaced: the file fails with a conflict.
+#[test]
+fn an_object_of_the_same_name_that_differs_is_a_conflict_and_kept() {
+    let s = server();
+    let c = client(&s);
+    let dir = tmp("conflict");
+    let sources = files(&dir);
+    let h = hash_file(&sources[0].path, &AtomicBool::new(false)).unwrap();
+    let key = object_key("lib/", &h.sha256, &sources[0].name);
+    s.put(&key, b"something else");
+    let up = Uploader::new(&c, Some(&c), opts(true)).unwrap();
+    let r = up.upload_file(&sources[0], &|_, _| {}, &AtomicBool::new(false));
+    assert!(matches!(r, Err(UploadError::Conflict { .. })), "{r:?}");
+    assert_eq!(s.object(&key).unwrap().data, b"something else");
+    assert_eq!(puts(&s), 0);
+    // the same size but another MD5
+    let same_size = vec![0u8; h.size as usize];
+    s.put(&key, &same_size);
+    assert!(matches!(up.upload_file(&sources[0], &|_, _| {}, &AtomicBool::new(false)), Err(UploadError::Conflict { .. })));
+    assert_eq!(puts(&s), 0);
+}
+
+/// A bucket that stored one byte short, or reports another MD5, fails the file's verification.
+#[test]
+fn a_bucket_that_reports_another_size_or_md5_fails_verification() {
+    let s = server();
+    let c = client(&s);
+    let dir = tmp("verify");
+    let sources = files(&dir);
+    let up = Uploader::new(&c, Some(&c), opts(true)).unwrap();
+    s.state.truncate_puts.store(true, Ordering::SeqCst);
+    let r = up.upload_file(&sources[0], &|_, _| {}, &AtomicBool::new(false));
+    assert!(matches!(&r, Err(UploadError::Verify { what, .. }) if what.contains("bytes")), "{r:?}");
+    s.state.truncate_puts.store(false, Ordering::SeqCst);
+    *s.state.lie_etag.lock().unwrap() = Some("0123456789abcdef0123456789abcdef".into());
+    let r = up.upload_file(&sources[1], &|_, _| {}, &AtomicBool::new(false));
+    assert!(matches!(&r, Err(UploadError::Verify { what, .. }) if what.contains("MD5")), "{r:?}");
+    // a run with failed files still lists what is in the bucket, and reports the failures
+    *s.state.lie_etag.lock().unwrap() = None;
+    let r = up.run(&sources, &none, &AtomicBool::new(false));
+    assert_eq!(r.failed(), 1, "the truncated object stays a conflict: {:?}", r.files);
+    assert!(r.manifest.is_some());
+}
+
+/// Cancelling in the middle of a run stops the upload in flight and writes no manifest.
+#[test]
+fn a_cancel_mid_upload_leaves_no_manifest() {
+    let s = server();
+    s.state.slow_puts.store(true, Ordering::SeqCst);
+    let c = client(&s);
+    let dir = tmp("cancel");
+    let big = dir.join("BIG.ARW");
+    std::fs::write(&big, vec![7u8; 3_000_000]).unwrap();
+    let mut sources = vec![Source::new(&big)];
+    sources.extend(files(&dir));
+    let cancel = AtomicBool::new(false);
+    let seen = Mutex::new(Vec::<String>::new());
+    let progress = |p: Progress| {
+        seen.lock().unwrap().push(format!("{} {} {}/{}", p.index, p.key, p.done, p.total));
+        if p.index == 0 && p.done >= 256 * 1024 && p.done < p.total {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    };
+    let up = Uploader::new(&c, Some(&c), Options { parallel: 1, ..opts(true) }).unwrap();
+    let r = up.run(&sources, &progress, &cancel);
+    assert!(r.cancelled);
+    assert!(matches!(r.files[0], Err(UploadError::Cancelled)), "{:?}", r.files[0]);
+    assert!(r.files[1..].iter().all(|f| matches!(f, Err(UploadError::Cancelled))), "nothing after the cancel starts");
+    assert!(r.manifest.is_none());
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(keys_under(&s, "lib/").is_empty(), "{:?}", keys_under(&s, "lib/"));
+    assert!(!seen.lock().unwrap().is_empty());
+}
+
+/// On a provider without conditional writes (B2) `If-None-Match` is never sent: existence is checked with the read
+/// client instead. Without a read client there, the uploader refuses to start.
+#[test]
+fn a_provider_without_conditional_writes_never_gets_if_none_match() {
+    let s = server();
+    s.state.no_conditional_put.store(true, Ordering::SeqCst);
+    let c = client(&s);
+    let dir = tmp("b2");
+    let sources = files(&dir);
+    let mut b2 = Options::new(Provider::B2, "lib/");
+    assert!(!b2.conditional_put);
+    b2.parallel = 2;
+    let up = Uploader::new(&c, Some(&c), b2.clone()).unwrap();
+    let r = up.run(&sources, &none, &AtomicBool::new(false));
+    assert_eq!(r.count(Outcome::Uploaded), 3, "{:?}", r.files);
+    assert!(r.manifest.is_some());
+    assert_eq!(up.run(&sources, &none, &AtomicBool::new(false)).count(Outcome::Skipped), 3);
+    assert!(s.requests().iter().all(|q| q.header("if-none-match").is_none()));
+    assert!(matches!(Uploader::new(&c, None, b2), Err(UploadError::Config(_))));
+    // (S3 and R2 do send it)
+    assert!(Options::new(Provider::S3, "").conditional_put && Options::new(Provider::R2, "").conditional_put);
+}
+
+/// Without a read client (an upload-only key) a provider's conditional write still keeps an existing object: the
+/// file counts as skipped, unverified.
+#[test]
+fn without_a_reader_a_conditional_write_keeps_an_existing_object() {
+    let s = server();
+    let c = client(&s);
+    let dir = tmp("noreader");
+    let sources = files(&dir);
+    let up = Uploader::new(&c, None, opts(true)).unwrap();
+    let first = up.upload_file(&sources[0], &|_, _| {}, &AtomicBool::new(false)).unwrap();
+    assert_eq!((first.outcome, first.verified, first.md5_checked), (Outcome::Uploaded, false, true), "the PUT's ETag is checked");
+    let again = up.upload_file(&sources[0], &|_, _| {}, &AtomicBool::new(false)).unwrap();
+    assert_eq!((again.outcome, again.verified), (Outcome::Skipped, false));
+    assert!(s.requests().iter().all(|q| q.method == "PUT"), "no lookups without a reader");
+}
+
+/// The secret never shows in an error or a progress report, whatever fails.
+#[test]
+fn the_secret_never_appears_in_errors_or_progress() {
+    let s = server();
+    let c = client(&s);
+    let dir = tmp("secret");
+    let sources = files(&dir);
+    let seen = Mutex::new(Vec::<String>::new());
+    let progress = |p: Progress| seen.lock().unwrap().push(format!("{p:?}"));
+    let mut texts = Vec::new();
+    // refused by the bucket (403 everywhere under the prefix), unreachable, and a verification failure
+    let up = Uploader::new(&c, Some(&c), Options { prefix: FORBIDDEN.into(), ..opts(true) }).unwrap();
+    let r = up.run(&sources, &progress, &AtomicBool::new(false));
+    assert_eq!(r.failed(), 3);
+    texts.extend(r.files.iter().map(|f| format!("{:?} {}", f, f.as_ref().err().map(ToString::to_string).unwrap_or_default())));
+    let dead = {
+        let credentials = Credentials { key_id: "UPLOADKEYID".into(), secret: Secret::new(SECRET) };
+        let profile = Profile::new(Provider::Other, Some("http://127.0.0.1:9".into()), "us-east-1", BUCKET, credentials);
+        Client::with_config(profile, Config { retries: 0, ..Config::default() }, Arc::new(Counters::new())).unwrap()
+    };
+    let up = Uploader::new(&dead, Some(&dead), opts(true)).unwrap();
+    let r = up.run(&sources[..1], &progress, &AtomicBool::new(false));
+    assert_eq!(r.failed(), 1);
+    texts.extend(r.files.iter().map(|f| format!("{f:?} {}", f.as_ref().err().map(ToString::to_string).unwrap_or_default())));
+    s.state.truncate_puts.store(true, Ordering::SeqCst);
+    let up = Uploader::new(&c, Some(&c), opts(true)).unwrap();
+    let r = up.run(&sources, &progress, &AtomicBool::new(false));
+    texts.extend(r.files.iter().map(|f| format!("{f:?}")));
+    texts.extend(seen.lock().unwrap().iter().cloned());
+    assert!(texts.len() > 6);
+    for t in &texts {
+        assert!(!t.contains(SECRET) && !t.contains("UploadSecret"), "{t}");
+    }
+}

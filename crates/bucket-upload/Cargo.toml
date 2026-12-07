@@ -1,0 +1,23 @@
+[package]
+name = "lightcraft-bucket-upload"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Uploads local originals into an S3-compatible bucket under content-hash names, verified, never overwriting (L1)"
+
+[lints]
+workspace = true
+
+# built on lightcraft-bucket's blocking client: native only (on wasm32 the crate is empty)
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+chrono = { workspace = true }
+lightcraft-bucket = { workspace = true }
+log = { workspace = true }
+# (already in the lockfile through craft-libs) the ETag of a simple upload is the MD5 of its bytes
+md-5 = "0.10.6"
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+md-5 = "0.10.6"
+serde_json = { workspace = true }

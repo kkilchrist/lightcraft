@@ -5735,6 +5735,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "lightcraft-bucket-upload"
+version = "0.22.0"
+dependencies = [
+ "chrono",
+ "lightcraft-bucket",
+ "log",
+ "md-5",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "lightcraft-catalog"
 version = "0.22.0"
 dependencies = [
