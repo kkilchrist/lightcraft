@@ -51,8 +51,8 @@ pub use cache::{Destination, Pin};
 pub use object_store::{CREDENTIALS_ENV, Connector, ObjectStore, check_against_profile, connector_with_file, credentials_path, default_connector};
 #[cfg(not(target_arch = "wasm32"))]
 pub use store::{
-    BucketState, BucketStore, CacheReport, DownloadNeed, DownloadsAllowed, Lease, MAX_UNPROMPTED_DOWNLOAD, OFFLINE_BACKOFF, ObjectInfo, ProbeRoute,
-    RangedTally, UploadQueue,
+    BucketState, BucketStore, CacheReport, DownloadNeed, DownloadsAllowed, Lease, MAX_UNPROMPTED_DOWNLOAD_PER_FILE,
+    MAX_UNPROMPTED_DOWNLOAD_PER_FOLDER, OFFLINE_BACKOFF, ObjectInfo, ProbeRoute, RangedTally, UploadQueue,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use thumbs::{KeepThumbnails, merge_thumbnails};
@@ -155,24 +155,54 @@ pub fn thumbnail_downloads_allowed() -> bool {
     GRID_THUMBNAIL.with(|b| b.get()) && !NO_DOWNLOADS.with(|b| b.get()) && !on_window_thread()
 }
 
-/// The refusal of an action that would download `files` whole originals, `bytes` in all, more than this computer
-/// allows without the person agreeing first: [`BUCKET_CONFIRM`] and the two numbers.
-pub fn confirm_text(files: usize, bytes: u64) -> String {
-    format!("{BUCKET_CONFIRM} ({files} original{}, {bytes} bytes)", if files == 1 { "" } else { "s" })
+/// Which of this computer's two limits on whole downloads an action is over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DownloadLimit {
+    /// One original is larger than the largest downloaded whole without asking
+    /// (`MAX_UNPROMPTED_DOWNLOAD_PER_FILE`, `bucket.cache {maxUnpromptedDownloadPerFileMb}`).
+    PerFile,
+    /// The action's originals add up to more than one action of several files downloads without asking
+    /// (`MAX_UNPROMPTED_DOWNLOAD_PER_FOLDER`, `bucket.cache {maxUnpromptedDownloadPerFolderMb}`).
+    PerFolder,
 }
 
-/// The originals and bytes a [`BUCKET_CONFIRM`] refusal names, when `error` is one (or carries one: a command's
-/// error has its name in front).
-pub fn confirm_of(error: &str) -> Option<(usize, u64)> {
+impl DownloadLimit {
+    /// `perFile` or `perFolder`, as results and refusals name it.
+    pub fn name(self) -> &'static str {
+        match self {
+            DownloadLimit::PerFile => "perFile",
+            DownloadLimit::PerFolder => "perFolder",
+        }
+    }
+
+    fn named(name: &str) -> Option<DownloadLimit> {
+        [DownloadLimit::PerFile, DownloadLimit::PerFolder].into_iter().find(|l| l.name() == name)
+    }
+}
+
+/// The refusal of an action that would download `files` whole originals, `bytes` in all, past the `limit` this
+/// computer allows without the person agreeing first: [`BUCKET_CONFIRM`], the two numbers and the limit's name
+/// (`… (3 originals, 1288490188 bytes, limit perFolder)`).
+pub fn confirm_text(files: usize, bytes: u64, limit: DownloadLimit) -> String {
+    format!("{BUCKET_CONFIRM} ({files} original{}, {bytes} bytes, limit {})", if files == 1 { "" } else { "s" }, limit.name())
+}
+
+/// The originals, the bytes and the limit a [`BUCKET_CONFIRM`] refusal names, when `error` is one (or carries one: a
+/// command's error has its name in front).
+pub fn confirm_of(error: &str) -> Option<(usize, u64, DownloadLimit)> {
     let rest = error.get(error.find(BUCKET_CONFIRM)? + BUCKET_CONFIRM.len()..)?;
     let inner = rest.strip_prefix(" (")?.split(')').next()?;
-    let (files, bytes) = inner.split_once(", ")?;
-    Some((files.split(' ').next()?.parse().ok()?, bytes.split(' ').next()?.parse().ok()?))
+    let mut parts = inner.split(", ");
+    let files = parts.next()?.split(' ').next()?.parse().ok()?;
+    let bytes = parts.next()?.split(' ').next()?.parse().ok()?;
+    let limit = DownloadLimit::named(parts.next()?.strip_prefix("limit ")?)?;
+    Some((files, bytes, limit))
 }
 
 /// The rule for an action that reads the originals of photos `ids`: when those in a bucket and not on this computer
-/// add up to more than this computer downloads without asking ([`BucketStore::max_unprompted_download`]), it is
-/// refused ([`confirm_text`]: how many and how many bytes) unless the person `agreed` (the action's
+/// are past one of this computer's two limits ([`BucketStore::limit_hit`]), it is
+/// refused ([`confirm_text`]: how many, how many bytes and which limit) unless the person `agreed` (the action's
 /// `allowDownloads: true`). The answer is kept while the action's work runs: with it, the originals agreed to
 /// download whatever their size.
 #[cfg(not(target_arch = "wasm32"))]

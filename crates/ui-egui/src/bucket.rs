@@ -158,8 +158,30 @@ pub(crate) fn mb(n: u64) -> String {
 
 /// `n` bytes for people: "850 MB", "1.2 GB".
 pub(crate) fn size_text(n: u64) -> String {
-    let mb = n as f64 / 1_048_576.0;
-    if mb >= 1000.0 { format!("{:.1} GB", mb / 1024.0) } else { format!("{} MB", mb.round().max(1.0)) }
+    crate::panels::notices::size_words(n)
+}
+
+/// Why the window asks before a download: which of this computer's limits it is past, with the limit when the
+/// session reads buckets.
+pub(crate) fn limit_text(app: &LightcraftApp, limit: lightcraft_engine::bucket::DownloadLimit) -> String {
+    use lightcraft_engine::bucket::DownloadLimit;
+    #[cfg(not(target_arch = "wasm32"))]
+    let limits = app.session.bucket.as_ref().map(|s| s.max_unprompted_download());
+    #[cfg(target_arch = "wasm32")]
+    let limits: Option<(u64, u64)> = {
+        let _ = app;
+        None
+    };
+    match (limit, limits) {
+        (DownloadLimit::PerFile, Some((per_file, _))) => {
+            crate::i18n::tr_format!("LightCraft asks before downloading a file larger than {size}.", size = size_text(per_file))
+        }
+        (DownloadLimit::PerFile, None) => crate::i18n::tr("LightCraft asks before downloading a file this large.").to_string(),
+        (DownloadLimit::PerFolder, Some((_, per_folder))) => {
+            crate::i18n::tr_format!("LightCraft asks before an action downloads more than {size}.", size = size_text(per_folder))
+        }
+        (DownloadLimit::PerFolder, None) => crate::i18n::tr("LightCraft asks before an action downloads this much.").to_string(),
+    }
 }
 
 /// What the window asks before a download past this computer's limit: "3 originals need to be downloaded in full
@@ -280,7 +302,7 @@ pub(crate) enum Sentinel {
     /// The download was cancelled.
     Cancelled,
     /// More than this computer downloads without asking: how many originals and bytes.
-    Confirm { files: usize, bytes: u64 },
+    Confirm { files: usize, bytes: u64, limit: lightcraft_engine::bucket::DownloadLimit },
 }
 
 pub(crate) fn sentinel(error: &str) -> Option<Sentinel> {
@@ -292,7 +314,7 @@ pub(crate) fn sentinel(error: &str) -> Option<Sentinel> {
     } else if error == BUCKET_CANCELLED {
         Some(Sentinel::Cancelled)
     } else {
-        lightcraft_engine::bucket::confirm_of(error).map(|(files, bytes)| Sentinel::Confirm { files, bytes })
+        lightcraft_engine::bucket::confirm_of(error).map(|(files, bytes, limit)| Sentinel::Confirm { files, bytes, limit })
     }
 }
 
@@ -302,7 +324,7 @@ pub(crate) fn error_text(error: &str) -> String {
         Some(Sentinel::Remote) => crate::i18n::tr("The original is in the bucket").to_string(),
         Some(Sentinel::Offline) => crate::i18n::tr("The bucket can't be reached").to_string(),
         Some(Sentinel::Cancelled) => crate::i18n::tr("Download cancelled").to_string(),
-        Some(Sentinel::Confirm { files, bytes }) => downloads_question(files, bytes),
+        Some(Sentinel::Confirm { files, bytes, .. }) => downloads_question(files, bytes),
         None => error.to_string(),
     }
 }
@@ -335,9 +357,9 @@ fn start_downloads(app: &mut LightcraftApp, ids: &[PhotoId], then_smart: bool, a
         let paths: Vec<String> = todo.iter().map(|(_, path)| path.clone()).collect();
         // (sized from what is known of the objects: no request on this thread)
         let need = store.download_need(&paths);
-        if !agreed && need.bytes > store.max_unprompted_download() {
+        if let Some(limit) = store.limit_hit(&need).filter(|_| !agreed) {
             let then = crate::state::DownloadsThen::Download { ids: todo.iter().map(|(id, _)| id.0).collect(), smart: then_smart };
-            app.ui.dialog = Some(crate::state::Dialog::ConfirmDownloads { files: need.files.len(), bytes: need.bytes, then });
+            app.ui.dialog = Some(crate::state::Dialog::ConfirmDownloads { files: need.files.len(), bytes: need.bytes, limit, then });
             return Ok(());
         }
         let allowed = agreed.then(|| store.allow_downloads(&paths));
@@ -418,8 +440,12 @@ pub(crate) fn add_keys(app: &mut LightcraftApp, reference: &str, keys: Vec<Strin
                         v["needsDownload"]["files"].as_array().into_iter().flatten().filter_map(|f| f["key"].as_str().map(str::to_string)).collect();
                     if !held.is_empty() {
                         let bytes = v["needsDownload"]["bytes"].as_u64().unwrap_or(0);
+                        let limit = match v["needsDownload"]["limit"].as_str() {
+                            Some("perFile") => lightcraft_engine::bucket::DownloadLimit::PerFile,
+                            _ => lightcraft_engine::bucket::DownloadLimit::PerFolder,
+                        };
                         let then = crate::state::DownloadsThen::Add { reference: reference.clone(), keys: held.clone() };
-                        app.ui.dialog = Some(crate::state::Dialog::ConfirmDownloads { files: held.len(), bytes, then });
+                        app.ui.dialog = Some(crate::state::Dialog::ConfirmDownloads { files: held.len(), bytes, limit, then });
                     }
                     if v["cancelled"] == true {
                         app.toast(ctx, crate::i18n::tr("Adding photos was stopped"));
@@ -458,9 +484,9 @@ pub(crate) fn download_then(app: &mut LightcraftApp, _ctx: &egui::Context, p: &s
         }
         let agreed = lightcraft_engine::bucket::downloads_agreed(p);
         let need = store.download_need(std::slice::from_ref(&path));
-        if !agreed && need.bytes > store.max_unprompted_download() {
+        if let Some(limit) = store.limit_hit(&need).filter(|_| !agreed) {
             let then = crate::state::DownloadsThen::Command { id: then.to_string(), params: p.clone() };
-            app.ui.dialog = Some(crate::state::Dialog::ConfirmDownloads { files: need.files.len(), bytes: need.bytes, then });
+            app.ui.dialog = Some(crate::state::Dialog::ConfirmDownloads { files: need.files.len(), bytes: need.bytes, limit, then });
             return true;
         }
         let allowed = agreed.then(|| store.allow_downloads(std::slice::from_ref(&path)));

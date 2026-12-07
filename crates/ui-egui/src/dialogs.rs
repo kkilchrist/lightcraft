@@ -2180,18 +2180,18 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
         d @ Dialog::ConnectBucket { .. } => connect_bucket::body(app, ui, t, confirm, d),
         d @ Dialog::ImportToBucket { .. } => import_to_bucket::body(app, ui, t, confirm, d),
         Dialog::BucketUploads => bucket_uploads::body(app, ui, t),
-        Dialog::ConfirmDownloads { files, bytes, then } => {
+        Dialog::ConfirmDownloads { files, bytes, limit, then } => {
             ui.label(crate::bucket::downloads_question(*files, *bytes));
+            ui.label(crate::bucket::limit_text(app, *limit));
             let why = match then {
                 crate::state::DownloadsThen::Add { .. } => crate::i18n::tr(
-                    "These photos can't be described from part of the file, so adding them downloads each one whole. The others were added.",
+                    "These photos can't be described from part of the file, so adding them downloads each one whole. The other photos were added.",
                 ),
                 _ => crate::i18n::tr("They are kept on this computer in the downloaded originals, which Settings ▸ Performance limits."),
             };
             ui.label(egui::RichText::new(why).color(t.text_dim));
             ui.label(
-                egui::RichText::new(crate::i18n::tr("How much is downloaded without asking is set in Settings ▸ Performance ▸ Bucket originals."))
-                    .color(t.text_dim),
+                egui::RichText::new(crate::i18n::tr("When LightCraft asks is set in Settings ▸ Performance ▸ Bucket originals.")).color(t.text_dim),
             );
         }
         Dialog::DisconnectBucket { id, display, photos, uploads } => {

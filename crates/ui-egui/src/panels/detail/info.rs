@@ -395,7 +395,7 @@ pub(crate) fn bucket_pill(
         }
         // (larger than this computer downloads without asking: Download Original asks)
         (_, Some(Sentinel::Confirm { bytes, .. })) => (
-            crate::i18n::tr_format!("Original in the bucket ({size}) · Download Original", size = crate::bucket::size_text(bytes)),
+            crate::i18n::tr_format!("Original in the bucket ({size}) · Download Original", size = crate::panels::notices::size_words(bytes)),
             Some(crate::i18n::tr("Download Original")),
         ),
         _ => return false,

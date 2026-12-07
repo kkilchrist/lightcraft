@@ -66,12 +66,12 @@ fn bucket_paths(s: &Session, ids: &[PhotoId]) -> Vec<String> {
 }
 
 /// What reading the originals of photos `ids` would download whole now (those in a bucket and not on this computer):
-/// how many and how many bytes, and whether that is more than this computer downloads without asking. For a window,
-/// which asks before it starts such an action; on its thread a size not known yet counts as 0 (no request there).
-pub fn download_need_of(s: &Session, ids: &[PhotoId]) -> (usize, u64, bool) {
-    let Some(store) = s.bucket.as_ref() else { return (0, 0, false) };
+/// how many and how many bytes, and which of this computer's limits that is over, if any. For a window, which asks
+/// before it starts such an action; on its thread a size not known yet counts as 0 (no request there).
+pub fn download_need_of(s: &Session, ids: &[PhotoId]) -> (usize, u64, Option<crate::bucket::DownloadLimit>) {
+    let Some(store) = s.bucket.as_ref() else { return (0, 0, None) };
     let need = store.download_need(&bucket_paths(s, ids));
-    (need.files.len(), need.bytes, need.bytes > store.max_unprompted_download())
+    (need.files.len(), need.bytes, store.limit_hit(&need))
 }
 
 /// The photos of the library whose original is under reference `id`.
@@ -374,6 +374,8 @@ pub struct BucketAdd {
     known: std::collections::HashSet<String>,
     /// The objects left out because they need a whole download nobody agreed to: key and size.
     needs_download: Vec<(String, u64)>,
+    /// The limit that left them out.
+    limit_hit: Option<crate::bucket::DownloadLimit>,
     /// The objects whose blocks are kept between this add's readers.
     shared: SharedRanges,
 }
@@ -448,6 +450,7 @@ impl BucketAdd {
             agreed: downloads_agreed(p),
             known,
             needs_download: Vec::new(),
+            limit_hit: None,
         })
     }
 
@@ -481,15 +484,29 @@ impl BucketAdd {
             // (each object's blocks are read once for the add: its description, then its thumbnail)
             self.store.share_ranges(&fresh);
             self.shared.paths = fresh.clone();
-            let whole = self.store.probe_ahead(&fresh, &self.cancel, &|done| handle.progress(done as u64, total));
+            // (the row counts the files and says how much was read for them so far, ranged reads and downloads)
+            let read0 = self.store.bytes_read();
+            let read = || handle.bytes_read(self.store.bytes_read().saturating_sub(read0));
+            let whole = self.store.probe_ahead(&fresh, &self.cancel, &|done| {
+                handle.progress(done as u64, total);
+                read();
+            });
             let need = self.store.download_need(&whole);
             let mut held: std::collections::HashSet<&str> = std::collections::HashSet::new();
             let _agreed = if self.agreed {
                 Some(self.store.allow_downloads(&whole))
             } else {
-                if need.bytes > self.store.max_unprompted_download() {
-                    held = need.files.iter().map(|(p, _)| p.as_str()).collect();
-                }
+                let (per_file, _) = self.store.max_unprompted_download();
+                self.limit_hit = self.store.limit_hit(&need);
+                held = match self.limit_hit {
+                    // (more in all than one action downloads: every whole download waits for the answer)
+                    Some(crate::bucket::DownloadLimit::PerFolder) => need.files.iter().map(|(p, _)| p.as_str()).collect(),
+                    // (only the files larger than one file may be: the others are added)
+                    Some(crate::bucket::DownloadLimit::PerFile) => {
+                        need.files.iter().filter(|(_, size)| *size > per_file).map(|(p, _)| p.as_str()).collect()
+                    }
+                    None => std::collections::HashSet::new(),
+                };
                 None
             };
             let (mut kept_keys, mut kept_paths) = (Vec::new(), Vec::new());
@@ -504,6 +521,7 @@ impl BucketAdd {
             }
             if !kept_paths.is_empty() {
                 self.import = Some(crate::import::prepare_watched(&mut self.job, &kept_paths, &self.cancel, &handle));
+                read();
             }
             // (what the import didn't take: a cancelled add's)
             self.store.forget_probed(&paths);
@@ -526,6 +544,7 @@ impl BucketAdd {
         let needs_download = json!({
             "files": self.needs_download.iter().map(|(key, size)| json!({"key": key, "size": size})).collect::<Vec<_>>(),
             "bytes": self.needs_download.iter().map(|(_, size)| *size).sum::<u64>(),
+            "limit": self.limit_hit.filter(|_| !self.needs_download.is_empty()).map(crate::bucket::DownloadLimit::name),
         });
         let Some(prepared) = self.import.take() else {
             self.task = None;
@@ -1287,23 +1306,27 @@ fn cache(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("reset").and_then(Value::as_bool) == Some(true) {
         changed = Some(None);
     }
-    let mut unprompted: Option<Option<u64>> = None;
-    if let Some(v) = p.get("maxUnpromptedDownloadMb") {
-        unprompted = Some(if v.is_null() {
-            None
-        } else {
-            Some(v.as_u64().ok_or_else(|| bad(C, "`maxUnpromptedDownloadMb` must be a whole number of MB, or null"))?)
-        });
-    }
-    if changed.is_some() || unprompted.is_some() {
+    let limit_param = |key: &str| -> Result<Option<Option<u64>>> {
+        match p.get(key) {
+            None => Ok(None),
+            Some(v) if v.is_null() => Ok(Some(None)),
+            Some(v) => Ok(Some(Some(v.as_u64().ok_or_else(|| bad(C, format!("`{key}` must be a whole number of MB, or null")))?))),
+        }
+    };
+    let per_file = limit_param("maxUnpromptedDownloadPerFileMb")?;
+    let per_folder = limit_param("maxUnpromptedDownloadPerFolderMb")?;
+    if changed.is_some() || per_file.is_some() || per_folder.is_some() {
         // this computer's setting, never the library's (a shared library must not empty other libraries' downloads)
         let dir = machine.as_deref().ok_or_else(|| bad(C, "no settings folder on this computer to keep the limit in"))?;
         let mut settings = crate::bucket::machine::read_settings(dir);
         if let Some(mb) = changed {
             settings.cache_mb = mb;
         }
-        if let Some(mb) = unprompted {
-            settings.max_unprompted_download_mb = mb;
+        if let Some(mb) = per_file {
+            settings.max_unprompted_download_per_file_mb = mb;
+        }
+        if let Some(mb) = per_folder {
+            settings.max_unprompted_download_per_folder_mb = mb;
         }
         crate::bucket::machine::write_settings(dir, &settings).map_err(|e| EngineError::Other(format!("{C}: {e}")))?;
         s.reload_buckets();
@@ -1313,9 +1336,11 @@ fn cache(s: &mut Session, p: &Value) -> Result<Value> {
     v["limitMb"] = json!(r.limit_bytes / (1 << 20));
     v["limitFrom"] = json!(crate::bucket::machine::cache_limit_mb(machine.as_deref(), host).1);
     v["usedMb"] = json!(mb(r.used_bytes));
-    let (unprompted_mb, unprompted_from) = crate::bucket::machine::max_unprompted_download_mb(machine.as_deref());
-    v["maxUnpromptedDownloadMb"] = json!(unprompted_mb);
-    v["maxUnpromptedDownloadFrom"] = json!(unprompted_from);
+    let (per_file, per_folder) = crate::bucket::machine::max_unprompted_download_mb(machine.as_deref());
+    v["maxUnpromptedDownloadPerFileMb"] = json!(per_file.0);
+    v["maxUnpromptedDownloadPerFileFrom"] = json!(per_file.1);
+    v["maxUnpromptedDownloadPerFolderMb"] = json!(per_folder.0);
+    v["maxUnpromptedDownloadPerFolderFrom"] = json!(per_folder.1);
     Ok(v)
 }
 
@@ -1414,7 +1439,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Photos from a Bucket",
             [],
             None,
-            "{ref, keys?: [object key], prefix?: default the reference's prefix, recursive?: false, preset?: presetId, keywords?: [..], allowDownloads?: bool} — adds the named objects (else the photo objects under prefix, one level unless recursive, at most 10000) as photos at bucket://<ref>/<key>, in place (import mode add: duplicates by path skipped, presets and keywords applied, one undo step), each described from part of it where possible (ranged reads, done first for every object): `header` (HEIF boxes) or `planned` (a raw's headers), else `whole` (the original downloaded into the cache). When the objects that need a whole download add up to more than this computer downloads without asking (bucket.cache maxUnpromptedDownloadMb, default 500 MB) and allowDownloads isn't true, they are neither downloaded nor added: they come back in needsDownload and the rest is added; activity row bucketAdd (count, cancellable) → {imported: [id], duplicates: [{path, existing, reason}], restored: [id], failed: [{path, location, error}], files: [{key, path, location, id | null, route: header|planned|whole|null, bytes: fetched | null, size | null}], routes: {header|planned|whole: {files, bytes, objectBytes}}, needsDownload: {files: [{key, size}], bytes} (left out: call again with these keys and allowDownloads: true), cancelled: bool}",
+            "{ref, keys?: [object key], prefix?: default the reference's prefix, recursive?: false, preset?: presetId, keywords?: [..], allowDownloads?: bool} — adds the named objects (else the photo objects under prefix, one level unless recursive, at most 10000) as photos at bucket://<ref>/<key>, in place (import mode add: duplicates by path skipped, presets and keywords applied, one undo step), each described from part of it where possible (ranged reads, done first for every object): `header` (HEIF boxes) or `planned` (a raw's headers), else `whole` (the original downloaded into the cache). Without allowDownloads: true, when the objects that need a whole download add up to more than one action downloads without asking (bucket.cache maxUnpromptedDownloadPerFolderMb, default 1024 MB) none of them is downloaded or added; else the ones larger than a single file may be (maxUnpromptedDownloadPerFileMb, default 250 MB) aren't: they come back in needsDownload and the rest is added; activity row bucketAdd (count and bytes read so far, cancellable) → {imported: [id], duplicates: [{path, existing, reason}], restored: [id], failed: [{path, location, error}], files: [{key, path, location, id | null, route: header|planned|whole|null, bytes: fetched | null, size | null}], routes: {header|planned|whole: {files, bytes, objectBytes}}, needsDownload: {files: [{key, size}], bytes, limit: perFile|perFolder|null} (left out, and the limit that did it: call again with these keys and allowDownloads: true), cancelled: bool}",
             has_bucket,
             add
         ),
@@ -1450,7 +1475,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Download Originals",
             [],
             None,
-            "{ids?: default the selection, allowDownloads?: bool} — downloads the originals of the photos in a bucket into the local cache now, one after another (each with an activity row bucketDownload in bytes, cancellable; an outer row bucketFetch counts photos); waits until done. When those not on this computer add up to more than this computer downloads without asking (bucket.cache maxUnpromptedDownloadMb, default 500 MB) and allowDownloads isn't true, nothing is downloaded and the error is `bucket.fetch: the originals need to be downloaded in full first: confirm the download (N originals, B bytes)` → {fetched: [{id, bytes, ms}], alreadyLocal: [id], failed: [{id, error}], notInBucket: [id]}",
+            "{ids?: default the selection, allowDownloads?: bool} — downloads the originals of the photos in a bucket into the local cache now, one after another (each with an activity row bucketDownload in bytes, cancellable; an outer row bucketFetch counts photos); waits until done. When one of those not on this computer is larger than a single file downloaded without asking (bucket.cache maxUnpromptedDownloadPerFileMb, default 250 MB), or several add up to more than one action downloads so (maxUnpromptedDownloadPerFolderMb, default 1024 MB), and allowDownloads isn't true, nothing is downloaded and the error is `bucket.fetch: the originals need to be downloaded in full first: confirm the download (N originals, B bytes, limit perFile|perFolder)` → {fetched: [{id, bytes, ms}], alreadyLocal: [id], failed: [{id, error}], notInBucket: [id]}",
             has_bucket,
             fetch
         ),
@@ -1468,7 +1493,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Originals Cache",
             [],
             None,
-            "{limitMb?: whole MB (default 20000), reset?: bool (the default limit), maxUnpromptedDownloadMb?: whole MB | null (the most bytes of whole originals one action may start downloading without the person agreeing first: bucket.add, bucket.fetch, an export, a build, opening a photo; a grid thumbnail with no stored thumbnail and no ranged route downloads its original in the background only when it is no larger; ranged reads never count; default 500, 0 = always ask, null = the default)} — with any, saved as this computer's setting (bucket-settings.json in its settings folder; never in a library: $LIGHTCRAFT_BUCKET_CACHE_MB overrides limitMb) and applied (downloaded originals over the limit are evicted, least recently used first). The folder is this machine's ($LIGHTCRAFT_BUCKET_CACHE_DIR, else bucket-originals in its cache folder), never a library's; one with other files in it is refused (error) → {dir: path | null, limitBytes, usedBytes, files, pinned, limitMb, usedMb, limitFrom: env|settings|default, maxUnpromptedDownloadMb, maxUnpromptedDownloadFrom: settings|default, error?: why the folder is not in use}",
+            "{limitMb?: whole MB (default 20000), reset?: bool (the default limit), maxUnpromptedDownloadPerFileMb?: whole MB | null (the largest single original downloaded whole without the person agreeing first, in any action: opening a photo, bucket.fetch, each file of bucket.add, an export or a build; a grid thumbnail with no stored thumbnail and no ranged route downloads its original in the background only when it is no larger; default 250, 0 = always ask, null = the default), maxUnpromptedDownloadPerFolderMb?: whole MB | null (the most bytes of whole originals one action on several files may start downloading without agreement: bucket.add of a prefix or keys, bucket.fetch, an export or a build over several photos; default 1024, 0 = always ask, null = the default; ranged reads count for neither)} — with any, saved as this computer's setting (bucket-settings.json in its settings folder; never in a library: $LIGHTCRAFT_BUCKET_CACHE_MB overrides limitMb) and applied (downloaded originals over the limit are evicted, least recently used first). The folder is this machine's ($LIGHTCRAFT_BUCKET_CACHE_DIR, else bucket-originals in its cache folder), never a library's; one with other files in it is refused (error) → {dir: path | null, limitBytes, usedBytes, files, pinned, limitMb, usedMb, limitFrom: env|settings|default, maxUnpromptedDownloadPerFileMb, maxUnpromptedDownloadPerFileFrom: settings|default, maxUnpromptedDownloadPerFolderMb, maxUnpromptedDownloadPerFolderFrom: settings|default, error?: why the folder is not in use}",
             has_bucket,
             cache
         ),

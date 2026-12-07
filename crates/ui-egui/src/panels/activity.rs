@@ -53,16 +53,14 @@ fn megabytes(bytes: u64) -> String {
 }
 
 /// The row's second line: "Stopping…" once cancelled, else the count and what is being worked on.
-fn detail_line(t: &TaskInfo) -> String {
+pub(crate) fn detail_line(t: &TaskInfo) -> String {
     if t.cancelling {
         return tr("Stopping…").to_string();
     }
-    let count = count_text(t);
-    match (count.is_empty(), t.detail.is_empty()) {
-        (false, false) => format!("{count} · {}", t.detail),
-        (false, true) => count,
-        (true, _) => t.detail.clone(),
-    }
+    // (a task counted in files that says how much it has read: "312 of 1000 · 1.4 GB read")
+    let read = (t.bytes_read > 0).then(|| tr_format!("{size} read", size = crate::panels::notices::size_words(t.bytes_read)));
+    let parts: Vec<String> = [count_text(t), read.unwrap_or_default(), t.detail.clone()].into_iter().filter(|p| !p.is_empty()).collect();
+    parts.join(" · ")
 }
 
 /// Draw the stack (called every frame, after the panels and dialogs).

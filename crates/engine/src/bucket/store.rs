@@ -42,11 +42,18 @@ const PROBES_AHEAD: usize = 8;
 /// The most pages [`BucketStore::list_all`] follows (a page holds up to 1000 entries).
 pub const MAX_LIST_PAGES: usize = 200;
 
-/// The most bytes of whole originals one action may start downloading without the person agreeing first, by default
-/// (`bucket.cache {maxUnpromptedDownloadMb}` sets it per machine, in MB; 0: always ask). An action is one command or
-/// one thing asked for in the window: adding a folder, an export, a download, one grid cell's thumbnail. Ranged reads
-/// never count.
-pub const MAX_UNPROMPTED_DOWNLOAD: u64 = 500 << 20;
+/// The largest single original downloaded whole without the person agreeing first, by default
+/// (`bucket.cache {maxUnpromptedDownloadPerFileMb}` sets it per machine, in MB; 0: always ask). It holds for every
+/// whole download: one photo opened at full size, one photo fetched, each file of a larger action, and a grid cell's
+/// thumbnail (which is never asked about: a larger original is not downloaded for it). Ranged reads never count.
+pub const MAX_UNPROMPTED_DOWNLOAD_PER_FILE: u64 = 250 << 20;
+
+/// The most bytes of whole originals one action of several files may start downloading without the person agreeing
+/// first, by default (`bucket.cache {maxUnpromptedDownloadPerFolderMb}` sets it per machine, in MB; 0: always ask).
+/// "Per folder" is the name it was given, for adding a folder; it holds for any action on several files: `bucket.add`
+/// of a prefix or a list of keys, and `bucket.fetch`, an export, a Smart Preview build or any other command over
+/// several photos. Ranged reads never count.
+pub const MAX_UNPROMPTED_DOWNLOAD_PER_FOLDER: u64 = 1024 << 20;
 
 /// Whole downloads for grid thumbnails at once, at most: a grid scrolled through a folder doesn't fill the link.
 pub const THUMBNAIL_DOWNLOADS: usize = 2;
@@ -310,14 +317,17 @@ pub struct BucketStore {
     pending: RwLock<PendingState>,
     /// References checked lately ([`Self::take_recent_check`]).
     checked: Mutex<HashMap<String, (Instant, usize, usize)>>,
-    /// The most whole-original bytes one action may start downloading without asking ([`MAX_UNPROMPTED_DOWNLOAD`]).
-    unprompted_limit: AtomicU64,
+    /// The largest original downloaded whole without asking ([`MAX_UNPROMPTED_DOWNLOAD_PER_FILE`]), and the most one
+    /// action of several files downloads so ([`MAX_UNPROMPTED_DOWNLOAD_PER_FOLDER`]).
+    unprompted_limits: (AtomicU64, AtomicU64),
     /// Whole downloads for grid thumbnails running now, and their turn ([`THUMBNAIL_DOWNLOADS`]).
     thumbnail_slots: (Mutex<usize>, std::sync::Condvar),
     /// The originals whose whole download was agreed to ([`DownloadsAllowed`]), by catalog path: how many hold each.
     allowed: Mutex<HashMap<String, usize>>,
     /// Descriptions read ahead of an import ([`BucketStore::probe_ahead`]), by catalog path, until it takes them.
     probed: Mutex<HashMap<String, ProbeInfo>>,
+    /// The bytes of objects read in this session, by ranges and whole ([`BucketStore::bytes_read`]).
+    read_bytes: AtomicU64,
     /// The blocks read of the objects an add is reading, by catalog path, between its readers
     /// ([`BucketStore::share_ranges`]).
     shared: Mutex<HashMap<String, SharedBlocks>>,
@@ -353,6 +363,20 @@ pub struct DownloadNeed {
     /// Catalog path and object size (0 when the size isn't known without a request that can't be made now).
     pub files: Vec<(String, u64)>,
     pub bytes: u64,
+}
+
+impl DownloadNeed {
+    /// The limit these downloads are over, of `per_file` and `per_folder` bytes: the total of an action on several
+    /// files first (then every file waits for the answer), else one file larger than a single file may be.
+    pub fn over(&self, per_file: u64, per_folder: u64) -> Option<super::DownloadLimit> {
+        if self.files.len() > 1 && self.bytes > per_folder {
+            Some(super::DownloadLimit::PerFolder)
+        } else if self.files.iter().any(|(_, size)| *size > per_file) {
+            Some(super::DownloadLimit::PerFile)
+        } else {
+            None
+        }
+    }
 }
 
 /// The whole downloads a person agreed to ([`BucketStore::allow_downloads`]): while this lives, these originals
@@ -451,10 +475,11 @@ impl BucketStore {
             unapproved: RwLock::new(Vec::new()),
             pending: RwLock::new(PendingState::default()),
             checked: Mutex::new(HashMap::new()),
-            unprompted_limit: AtomicU64::new(MAX_UNPROMPTED_DOWNLOAD),
+            unprompted_limits: (AtomicU64::new(MAX_UNPROMPTED_DOWNLOAD_PER_FILE), AtomicU64::new(MAX_UNPROMPTED_DOWNLOAD_PER_FOLDER)),
             thumbnail_slots: (Mutex::new(0), std::sync::Condvar::new()),
             allowed: Mutex::new(HashMap::new()),
             probed: Mutex::new(HashMap::new()),
+            read_bytes: AtomicU64::new(0),
             shared: Mutex::new(HashMap::new()),
             index: Mutex::new(super::objects::ObjectIndex::default()),
             refreshed: Mutex::new(std::collections::HashSet::new()),
@@ -567,6 +592,12 @@ impl BucketStore {
         if !super::on_window_thread() && lock(&self.index).due() {
             self.flush_objects();
         }
+    }
+
+    /// The bytes of objects this store has read so far, by ranged reads and whole downloads: an activity row takes the
+    /// difference over its work (`bucketAdd`'s "… read"). Counted here, for any object store.
+    pub fn bytes_read(&self) -> u64 {
+        self.read_bytes.load(Ordering::Relaxed)
     }
 
     /// Whether a read of `path` failed because the entry kept of it was of an older version, which has been replaced
@@ -786,14 +817,22 @@ impl BucketStore {
         self.fetch(path)
     }
 
-    /// The most whole-original bytes one action may start downloading without the person agreeing first (0: always
-    /// ask).
-    pub fn set_max_unprompted_download(&self, bytes: u64) {
-        self.unprompted_limit.store(bytes, Ordering::Relaxed);
+    /// The largest single original downloaded whole without the person agreeing first, and the most bytes one action
+    /// of several files downloads so (0: always ask).
+    pub fn set_max_unprompted_download(&self, per_file: u64, per_folder: u64) {
+        self.unprompted_limits.0.store(per_file, Ordering::Relaxed);
+        self.unprompted_limits.1.store(per_folder, Ordering::Relaxed);
     }
 
-    pub fn max_unprompted_download(&self) -> u64 {
-        self.unprompted_limit.load(Ordering::Relaxed)
+    /// The limits in bytes: per file, per action of several files.
+    pub fn max_unprompted_download(&self) -> (u64, u64) {
+        (self.unprompted_limits.0.load(Ordering::Relaxed), self.unprompted_limits.1.load(Ordering::Relaxed))
+    }
+
+    /// Which of this computer's limits the downloads `need` are over, if any: the person is asked first.
+    pub fn limit_hit(&self, need: &DownloadNeed) -> Option<super::DownloadLimit> {
+        let (per_file, per_folder) = self.max_unprompted_download();
+        need.over(per_file, per_folder)
     }
 
     /// A person agreed to download the originals at `paths` whole: until the answer is dropped they download whatever
@@ -833,36 +872,37 @@ impl BucketStore {
         need
     }
 
-    /// The rule for an action that downloads the originals at `paths` whole: more than this computer's limit
-    /// ([`Self::max_unprompted_download`]) in all needs the person's agreement first. `agreed` (the action's
-    /// `allowDownloads`): they download whatever their size while the answer lives. Otherwise, over the limit, the
-    /// refusal ([`super::confirm_text`]: how many and how many bytes), and nothing is downloaded.
+    /// The rule for an action that downloads the originals at `paths` whole: one of them larger than a single file may
+    /// be, or (several files) more in all than one action may download ([`Self::limit_hit`]), needs the person's
+    /// agreement first. `agreed` (the action's `allowDownloads`): they download whatever their size while the answer
+    /// lives. Otherwise, over a limit, the refusal ([`super::confirm_text`]: how many, how many bytes and which
+    /// limit), and nothing is downloaded.
     pub fn confirm_downloads(self: &Arc<Self>, paths: &[String], agreed: bool) -> Result<Option<DownloadsAllowed>, String> {
         let need = self.download_need(paths);
         if agreed {
             let paths: Vec<String> = need.files.into_iter().map(|(p, _)| p).collect();
             return Ok(Some(self.allow_downloads(&paths)));
         }
-        if need.bytes > self.max_unprompted_download() {
-            return Err(super::confirm_text(need.files.len(), need.bytes));
+        if let Some(limit) = self.limit_hit(&need) {
+            return Err(super::confirm_text(need.files.len(), need.bytes, limit));
         }
         Ok(None)
     }
 
-    /// The bound of a whole download of `path` nobody agreed to: at most this computer's limit; the refusal
+    /// The bound of a whole download of `path` nobody agreed to: at most this computer's limit for one file; the refusal
     /// ([`super::confirm_text`]) when the object is larger. `None`: agreed to ([`Self::allow_downloads`]), no bound.
     fn unprompted_bound(&self, path: &str) -> Result<Option<Bound>, String> {
         if self.download_allowed(path) {
             return Ok(None);
         }
-        let limit = self.max_unprompted_download();
+        let limit = self.max_unprompted_download().0;
         let l = Location::parse(path).ok_or_else(|| format!("{path}: not a bucket location"))?;
         let remote = self.remote(&l.reference)?;
         let info = self
             .labelled(&format!("original:{}", l.extension()), || self.object(&remote, &l))
             .map_err(|f| f.text(&remote.reference.display(&l.key)))?;
         if info.size > limit {
-            return Err(super::confirm_text(1, info.size));
+            return Err(super::confirm_text(1, info.size, super::DownloadLimit::PerFile));
         }
         Ok(Some(Bound { max_bytes: limit, etag: None }))
     }
@@ -871,7 +911,7 @@ impl BucketStore {
     /// job: as [`Self::original`] (never on the window's thread). In a grid thumbnail's job
     /// ([`super::for_grid_thumbnail`]) each cell is an action of its own: the original is downloaded whole into the
     /// cache of originals (counted as `thumbnail:whole`) only when it is no larger than this computer allows without
-    /// asking ([`Self::max_unprompted_download`]), [`THUMBNAIL_DOWNLOADS`] at a time, only the object version that was
+    /// asking (the limit for one file, [`Self::max_unprompted_download`]), [`THUMBNAIL_DOWNLOADS`] at a time, only the object version that was
     /// sized (`If-Match`) and never more bytes than that. Otherwise [`BUCKET_REMOTE`] (not downloaded).
     pub fn thumbnail_original(self: &Arc<Self>, path: &str) -> Result<(PathBuf, Lease), String> {
         if let Some(local) = self.local_file(path) {
@@ -884,7 +924,7 @@ impl BucketStore {
             }
             return Err(BUCKET_REMOTE.to_string());
         }
-        let limit = self.max_unprompted_download();
+        let limit = self.max_unprompted_download().0;
         let l = Location::parse(path).ok_or_else(|| format!("{path}: not a bucket location"))?;
         let remote = self.remote(&l.reference)?;
         // (the size and version: listed when the photo was added, else one HEAD)
@@ -999,6 +1039,7 @@ impl BucketStore {
             let _ = std::fs::remove_file(&tmp);
             return Err(format!("{shown}: {}: {e}", dest.display()));
         }
+        self.read_bytes.fetch_add(meta.size, Ordering::Relaxed);
         self.learn(&remote, &l.key, ObjectInfo { size: meta.size, etag: meta.etag.clone(), last_modified: meta.last_modified });
         self.flush_objects_if_due();
         // recorded and held in one step: no other download can evict it between the two
@@ -1658,8 +1699,9 @@ impl BucketStore {
         if matches!(r, Err(Failure::Changed) | Err(Failure::Missing)) {
             // a later open asks the bucket afresh
             self.forget(remote, &l.key);
-        } else if r.is_ok() {
+        } else if let Ok(data) = &r {
             remote.confirm(&l.key);
+            self.read_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
         }
         r
     }

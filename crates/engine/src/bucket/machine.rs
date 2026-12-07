@@ -36,19 +36,29 @@ pub struct Settings {
     /// The cache of originals' limit, in MB (`None`: the default).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_mb: Option<u64>,
-    /// The most bytes of whole originals one action may start downloading without the person agreeing first, in MB
-    /// (`None`: the default; 0: always ask).
+    /// The largest single original downloaded whole without the person agreeing first, in MB (`None`: the default;
+    /// 0: always ask).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_unprompted_download_mb: Option<u64>,
+    pub max_unprompted_download_per_file_mb: Option<u64>,
+    /// The most bytes of whole originals one action of several files may start downloading without the person agreeing
+    /// first, in MB (`None`: the default; 0: always ask).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_unprompted_download_per_folder_mb: Option<u64>,
 }
 
-/// The most whole-original bytes one action may start downloading without asking on this machine, in MB: the settings
-/// file's, else [`super::store::MAX_UNPROMPTED_DOWNLOAD`].
-pub fn max_unprompted_download_mb(dir: Option<&Path>) -> (u64, LimitFrom) {
-    match dir.map(read_settings).and_then(|s| s.max_unprompted_download_mb) {
+/// This machine's two limits on whole downloads nobody agreed to, in MB (per file, then per action of several files):
+/// the settings file's, else [`super::store::MAX_UNPROMPTED_DOWNLOAD_PER_FILE`] and
+/// [`super::store::MAX_UNPROMPTED_DOWNLOAD_PER_FOLDER`].
+pub fn max_unprompted_download_mb(dir: Option<&Path>) -> ((u64, LimitFrom), (u64, LimitFrom)) {
+    let settings = dir.map(read_settings).unwrap_or_default();
+    let of = |set: Option<u64>, default: u64| match set {
         Some(mb) => (mb, LimitFrom::Settings),
-        None => (super::store::MAX_UNPROMPTED_DOWNLOAD >> 20, LimitFrom::Default),
-    }
+        None => (default >> 20, LimitFrom::Default),
+    };
+    (
+        of(settings.max_unprompted_download_per_file_mb, super::store::MAX_UNPROMPTED_DOWNLOAD_PER_FILE),
+        of(settings.max_unprompted_download_per_folder_mb, super::store::MAX_UNPROMPTED_DOWNLOAD_PER_FOLDER),
+    )
 }
 
 /// The settings in `dir` (a missing or unreadable file reads as none, logged). Keys this version doesn't have (an

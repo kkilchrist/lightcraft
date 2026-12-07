@@ -11,8 +11,8 @@ use crate::media::{FileLoader, FileProbe, HeaderProbe, PairLoader, PreviewLoader
 /// `e` with the cache file's path put back as the photo's location, and a sentinel the error carries as the sentinel
 /// alone (frontends match on the whole string).
 fn worded(e: String, file: &Path, path: &str) -> String {
-    if let Some((files, bytes)) = super::confirm_of(&e) {
-        return super::confirm_text(files, bytes);
+    if let Some((files, bytes, limit)) = super::confirm_of(&e) {
+        return super::confirm_text(files, bytes, limit);
     }
     for sentinel in [BUCKET_OFFLINE, BUCKET_REMOTE, super::BUCKET_CANCELLED] {
         if e.contains(sentinel) {
@@ -228,7 +228,8 @@ impl crate::Session {
         let dir = self.bucket_cache_dir.clone().or_else(super::cache_root);
         let (machine, host) = self.bucket_machine();
         store.configure_cache(dir, super::machine::cache_limit_mb(machine.as_deref(), host).0);
-        store.set_max_unprompted_download(super::machine::max_unprompted_download_mb(machine.as_deref()).0.saturating_mul(1 << 20));
+        let (per_file, per_folder) = super::machine::max_unprompted_download_mb(machine.as_deref());
+        store.set_max_unprompted_download(per_file.0.saturating_mul(1 << 20), per_folder.0.saturating_mul(1 << 20));
         store.configure_pending_in(
             super::pending::pending_root(machine.as_deref(), host),
             machine.as_deref().map(|m| m.join(super::pending::MADE_LIST)),

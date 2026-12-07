@@ -38,7 +38,7 @@ A library keeps its bucket references in its `prefs.json` (`buckets`):
 ```
 
 What belongs to this computer is never in a library (a library is copied and shared): the cache of originals' size
-limit and how much is downloaded without asking (`bucket-settings.json`), the references this computer approved
+limit and the two limits on downloads nobody was asked about (`bucket-settings.json`), the references this computer approved
 (`bucket-approvals.json`), and the originals waiting for their upload (the folder `bucket-pending`), all in this
 computer's LightCraft settings folder. A `bucketCacheMb` an older library has in its `prefs.json` is ignored.
 
@@ -117,7 +117,7 @@ A cache folder (or upload folder) on a drive that isn't connected (`/Volumes/<na
 | Grid thumbnail of a raw with a smart preview | the cache file | the smart preview: no request |
 | Grid thumbnail of a raw (its embedded preview) | the cache file | ranged reads of the header and the preview |
 | Grid thumbnail of a HEIF | the cache file | ranged reads of its own thumbnail |
-| Other grid thumbnails (no ranged route) | the cache file | the whole original when it is no larger than this computer downloads without asking (default 500 MB); else `BUCKET_REMOTE` |
+| Other grid thumbnails (no ranged route) | the cache file | the whole original when it is no larger than a single file downloaded without asking (default 250 MB); else `BUCKET_REMOTE` |
 | Full decodes in the background | the cache file | `BUCKET_REMOTE`: no download |
 | Opening, editing at 1:1, export, Convert to DNG, Photo Merge, AI Denoise, All Metadata (asked for) | the cache file | the original is downloaded first, with a `bucketDownload` row (bytes, cancellable); past what this computer downloads without asking, only once agreed to (`BUCKET_CONFIRM`, below) |
 | `bucket.add` (import in place) | the cache file | HEIF: ranged (`header`); raw: ranged headers (`planned`); else downloaded (`whole`), past the limit only once agreed to (`needsDownload`) |
@@ -153,38 +153,51 @@ and key, never in a library. A later session reads a photo's ranges without aski
 
 ### Downloads that are asked about first
 
-One rule covers every download of a whole original: `MAX_UNPROMPTED_DOWNLOAD`, the most bytes of whole originals one
-action may start without the person agreeing first. It is this computer's setting,
-`bucket.cache {"maxUnpromptedDownloadMb": N}` (default 500; `0` always asks; `null` goes back to the default), saved
-in `bucket-settings.json` in this computer's settings folder, never in a library. Ranged reads never count, and
-neither does an original already on this computer.
+Two limits, both this computer's (`bucket-settings.json` in its settings folder, never in a library), say when a
+download of whole originals needs the person's agreement first:
 
-- `bucket.add` describes every object by ranged reads first, then adds up the ones that can only be described from
-  the whole file. Over the limit, and without `"allowDownloads": true`, those are neither downloaded nor added: the
-  answer lists them in `needsDownload` (`{"files": [{"key", "size"}], "bytes"}`) and the rest is added as usual.
+| Constant | `bucket.cache` setting | Default | What it bounds |
+|---|---|---|---|
+| `MAX_UNPROMPTED_DOWNLOAD_PER_FILE` | `maxUnpromptedDownloadPerFileMb` | 250 | the largest single original downloaded whole: in every action, one photo or many, and a grid cell's thumbnail |
+| `MAX_UNPROMPTED_DOWNLOAD_PER_FOLDER` | `maxUnpromptedDownloadPerFolderMb` | 1024 | what one action on several files downloads whole in all |
+
+"Per folder" is the name the second was given, for adding a folder; it holds for **any action on several files**:
+`bucket.add` of a prefix or of a list of keys, and `bucket.fetch`, an export, a Smart Preview build or another
+command over several photos. For both, `0` always asks and `null` goes back to the default. Ranged reads count for
+neither, and neither does an original already on this computer.
+
+An action needs agreement when any one of its files is over the per-file limit, or (several files) its total is over
+the per-folder limit. What it is told names the limit: `perFolder` when the total is over, else `perFile`.
+
+- `bucket.add` describes every object by ranged reads first, then looks at the ones that can only be described from
+  the whole file. Without `"allowDownloads": true`: when they add up to more than the per-folder limit, none of
+  them is downloaded or added; else the ones larger than the per-file limit aren't, and the smaller ones are added.
+  The answer lists what was left out in `needsDownload` (`{"files": [{"key", "size"}], "bytes", "limit":
+  "perFile" | "perFolder" | null}`), and the rest is added as usual.
 - `bucket.fetch`, `app.export`, `library.smartPreviews`, `library.previews` (for photos with no Smart Preview),
-  `photo.convertToDng`, the Photo Merge commands and `photo.allMetadata` add up the originals of their photos that
-  are not on this computer. Over the limit they are refused before anything is downloaded, with `BUCKET_CONFIRM` and
-  the count and bytes (`…: the originals need to be downloaded in full first: confirm the download (3 originals,
-  1288490188 bytes)`); the same call with `"allowDownloads": true` runs. `lightcraft_engine::bucket::confirm_of`
-  reads the count and bytes back out of the error.
+  `photo.convertToDng`, the Photo Merge commands and `photo.allMetadata` look at the originals of their photos that
+  are not on this computer. Over a limit they are refused before anything is downloaded, with `BUCKET_CONFIRM`,
+  everything they would download (count and bytes) and the limit (`…: the originals need to be downloaded in full
+  first: confirm the download (3 originals, 1288490188 bytes, limit perFolder)`); the same call with
+  `"allowDownloads": true` runs. `lightcraft_engine::bucket::confirm_of` reads the three back out of the error.
 - Any other load that downloads an original for the asking (opening a photo, AI Denoise, a develop tool at 1:1)
-  is one photo: it downloads when that original is no larger than the limit, and is refused with `BUCKET_CONFIRM`
-  (1 original, its bytes) when it is larger. `bucket.fetch {"ids", "allowDownloads": true}` first is the way on for
-  a script. A download that wasn't agreed to also stops once it has taken as many bytes as the limit.
+  is one photo: it downloads when that original is no larger than the per-file limit, and is refused with
+  `BUCKET_CONFIRM` (`1 original, <bytes> bytes, limit perFile`) when it is larger. `bucket.fetch {"ids",
+  "allowDownloads": true}` first is the way on for a script. A download that wasn't agreed to also stops once it
+  has taken as many bytes as the per-file limit.
 - On the window's thread, where no request is sent, an object whose size isn't known (neither said in this session
-  nor kept in the object index) counts as 0 in the sum; the per-original rule above still holds when it is
-  downloaded.
-- In the window each of these opens a question, "N originals need to be downloaded in full (X GB)." with Download
-  and Cancel; Download runs the same action with the agreement. A command from the control channel gets the
-  refusal as its answer instead, and no dialog.
+  nor kept in the object index) counts as 0; the per-file rule still holds when it is downloaded.
+- In the window each of these opens a question, "N originals need to be downloaded in full (X GB)." and which
+  limit it is past ("LightCraft asks before downloading a file larger than 250 MB." / "… before an action downloads
+  more than 1.0 GB."), with Download and Cancel; Download runs the same action with the agreement. A command from
+  the control channel gets the refusal as its answer instead, and no dialog.
 
 ### Grid thumbnails
 
 A grid thumbnail is looked for in this order: the library's thumbnail cache; the smart preview, when the photo has
 one (no request); the original's own small picture by ranged reads (a raw's embedded preview, a HEIF's thumbnail);
-else the whole original, downloaded in the background only when its object is no larger than this computer
-downloads without asking (each cell is an action of its own), and then rendered from the cache of originals like
+else the whole original, downloaded in the background only when its object is no larger than the per-file limit
+(each cell is an action of its own, and is never asked about), and then rendered from the cache of originals like
 any cached original. A larger one is not downloaded, and the cell shows the photo as in the bucket.
 
 - Only a grid thumbnail's job downloads so (the grid's thumbnail and its stand-in, `photo.gridThumbnail`); any
@@ -402,8 +415,8 @@ The whole error string is one of these when it is about the bucket (`crates/engi
 | `BUCKET_CANCELLED` | `the download of the original was cancelled` |
 | `BUCKET_CONFIRM` | `the originals need to be downloaded in full first: confirm the download` |
 
-`BUCKET_CONFIRM` is followed by what would be downloaded, ` (N originals, B bytes)` (` (1 original, B bytes)` for
-one): match it as a prefix, or with `lightcraft_engine::bucket::confirm_of`. The same call with
+`BUCKET_CONFIRM` is followed by what would be downloaded, ` (N originals, B bytes, limit perFile|perFolder)`
+(` (1 original, B bytes, limit perFile)` for one): match it as a prefix, or with `lightcraft_engine::bucket::confirm_of`. The same call with
 `"allowDownloads": true` is the agreement ([Downloads that are asked about first](#downloads-that-are-asked-about-first)).
 
 A failure of the bucket itself (unreachable, refused, no such object) is never `invalid parameters`: `bucket.list`,
@@ -510,7 +523,8 @@ objects.
 
 Adds objects as photos in place (import mode add: duplicates by path skipped, `preset` and `keywords` applied, one
 undo step). `keys` names objects; without it, the photo objects under `prefix` (one level unless `recursive`). A
-`bucketAdd` row on the activity stack counts the files and can stop the import.
+`bucketAdd` row on the activity stack counts the files, says how many bytes were read for them so far (ranged reads
+and downloads: `bytesRead` in `activity.list`, "312 of 1000 · 1.4 GB read" in the window) and can stop the import.
 
 ```json
 → {"ref": "main", "prefix": "adopt/test-shots/01-arw-compressed-hq-a/"}
@@ -520,13 +534,14 @@ undo step). `keys` names objects; without it, the photo objects under `prefix` (
               "location": "s3://my-photos/adopt/test-shots/01-arw-compressed-hq-a/DSC00001.ARW",
               "id": 41, "route": "planned", "bytes": 262144, "size": 41323520}],
    "routes": {"planned": {"files": 2, "bytes": 524288, "objectBytes": 82647040}},
-   "needsDownload": {"files": [], "bytes": 0}, "cancelled": false}
+   "needsDownload": {"files": [], "bytes": 0, "limit": null}, "cancelled": false}
 ```
 
-Every object is described by ranged reads first. The ones that need their whole original are downloaded when they
-add up to no more than this computer downloads without asking; otherwise they are left out, listed in
-`needsDownload` (`files`: `{key, size}` each, and `bytes` in all), and added by the same call with those keys and
-`"allowDownloads": true`.
+Every object is described by ranged reads first. The ones that need their whole original are downloaded within
+this computer's two limits ([Downloads that are asked about first](#downloads-that-are-asked-about-first)): over the
+per-folder limit in all, none of them; else all but the ones over the per-file limit. What is left out is listed in
+`needsDownload` (`files`: `{key, size}` each, `bytes` in all, and `limit`: `perFile` or `perFolder`), and added by the
+same call with those keys and `"allowDownloads": true`.
 
 `route` is how the file was described: `header` (a HEIF's boxes, ranged), `planned` (a raw's headers, ranged),
 `whole` (downloaded into the cache), `null` when it was not read (a duplicate). `bytes` is what was read for it.
@@ -606,9 +621,9 @@ Downloads the originals now, one after another, and returns when done. Each has 
 ← {"fetched": [{"id": 41, "bytes": 41323520, "ms": 3120}], "alreadyLocal": [42], "failed": [], "notInBucket": []}
 ```
 
-`failed` entries carry `error`, often one of the sentinels. When the originals not on this computer add up to more
-than it downloads without asking, the command is refused with `BUCKET_CONFIRM` and nothing is downloaded;
-`"allowDownloads": true` is the agreement.
+`failed` entries carry `error`, often one of the sentinels. When one of the originals not on this computer is over
+the per-file limit, or several add up to more than the per-folder limit, the command is refused with
+`BUCKET_CONFIRM` and nothing is downloaded; `"allowDownloads": true` is the agreement.
 
 ### `cmd:bucket.evict`
 
@@ -624,14 +639,15 @@ Removes cached originals (of `ids`, else all). The originals stay in the bucket.
 ### `cmd:bucket.cache`
 
 Reports the cache and the folder of originals waiting to upload; with `limitMb` or `reset` (the default limit),
-or `maxUnpromptedDownloadMb` (or `null` for its default), saves this computer's setting in `bucket-settings.json` and
+`maxUnpromptedDownloadPerFileMb` or `maxUnpromptedDownloadPerFolderMb` (or `null` for their defaults), saves this computer's setting in `bucket-settings.json` and
 applies it. The folder is not a library setting (`dir` is refused): set `LIGHTCRAFT_BUCKET_CACHE_DIR`.
 
 ```json
 → {"limitMb": 5000}
 ← {"dir": "/Volumes/Big/LightCraft originals", "limitBytes": 5242880000, "usedBytes": 41323520, "files": 1,
    "pinned": 2, "limitMb": 5000, "usedMb": 39.4, "limitFrom": "settings",
-   "maxUnpromptedDownloadMb": 500, "maxUnpromptedDownloadFrom": "default",
+   "maxUnpromptedDownloadPerFileMb": 250, "maxUnpromptedDownloadPerFileFrom": "default",
+   "maxUnpromptedDownloadPerFolderMb": 1024, "maxUnpromptedDownloadPerFolderFrom": "default",
    "pendingDir": "/Users/me/Library/Application Support/LightCraft/bucket-pending", "pendingFiles": 2,
    "pendingBytes": 47114240, "pendingMissing": 0, "pendingOrphans": 0}
 ```
@@ -738,15 +754,16 @@ has none, so none of this shows there.
   (the engine's full reason on hover) with Try Again and Bucket Uploads…; Remove Download shows off, saying why.
 - **Loupe**: a pill while the original downloads ("Downloading original… 3.1 of 20.0 MB"), or, with no picture to
   show, why and what to do: "Bucket can't be reached · Try Again", "Download cancelled · Download Original",
-  "Original in the bucket · Download Original", and for an original larger than this computer downloads without
-  asking "Original in the bucket (1.2 GB) · Download Original", which asks first. A photo with a Smart Preview
+  "Original in the bucket · Download Original", and for an original over the per-file limit
+  "Original in the bucket (1.2 GB) · Download Original", which asks first. A photo with a Smart Preview
   renders from it meanwhile.
-- **Download Originals question**: "N originals need to be downloaded in full (X GB)." with Download and Cancel,
-  wherever the window would download more than this computer does without asking: Add N Photos in Buckets (the
+- **Download Originals question**: "N originals need to be downloaded in full (X GB).", the limit it is past, Download
+  and Cancel, wherever the window would download past one of this computer's two limits: Add N Photos in Buckets (the
   photos that could be described by ranged reads are added first), Download Original, export, building Smart
   Previews and previews, Convert to DNG, Photo Merge and All Metadata.
-- **Settings ▸ Performance ▸ Bucket originals**: the cache's size limit (`bucket.cache {limitMb}`), Download
-  without asking (`bucket.cache {maxUnpromptedDownloadMb}`: Always ask, 100 MB to 5 GB), what is in it,
+- **Settings ▸ Performance ▸ Bucket originals**: the cache's size limit (`bucket.cache {limitMb}`), "Ask
+  before downloading a file larger than" and "Ask before an action downloads more than" (`bucket.cache
+  {maxUnpromptedDownloadPerFileMb, maxUnpromptedDownloadPerFolderMb}`; Always, or a size), what is in it,
   Clear Downloads (`bucket.evict`, which never removes an original waiting to upload: the section says how many it
   keeps and why), the folder (read-only: it is this computer's), `bucket.cache`'s `error`, and this
   session's request counts (`bucket.stats`) with Reset Counts.

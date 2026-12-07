@@ -277,6 +277,7 @@ fn an_activity_bar_is_named_after_its_task() {
         total: 25,
         unit: lightcraft_engine::activity::Unit::Count,
         detail: String::new(),
+        bytes_read: 0,
         cancellable: true,
         cancelling: false,
         age_ms: 600,

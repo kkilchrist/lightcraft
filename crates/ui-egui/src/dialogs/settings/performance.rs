@@ -94,20 +94,25 @@ pub(super) fn performance_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &To
 #[cfg(not(target_arch = "wasm32"))]
 const BUCKET_CACHE_MB: [u64; 6] = [5_000, 10_000, 20_000, 50_000, 100_000, 200_000];
 
-/// What one action may download of whole originals without asking, in MB (`bucket.cache {maxUnpromptedDownloadMb}`;
-/// 0: always ask).
+/// The largest single original downloaded whole without asking, in MB (`bucket.cache
+/// {maxUnpromptedDownloadPerFileMb}`; 0: always ask).
 #[cfg(not(target_arch = "wasm32"))]
-const UNPROMPTED_MB: [u64; 6] = [0, 100, 250, 500, 1000, 5000];
+const UNPROMPTED_FILE_MB: [u64; 6] = [0, 50, 100, 250, 500, 1024];
 
-/// "Always ask" for 0, else "500 MB" or "1 GB".
+/// The most one action on several files downloads of whole originals without asking, in MB (`bucket.cache
+/// {maxUnpromptedDownloadPerFolderMb}`; 0: always ask).
+#[cfg(not(target_arch = "wasm32"))]
+const UNPROMPTED_FOLDER_MB: [u64; 6] = [0, 250, 500, 1024, 5120, 20480];
+
+/// "Always" for 0 (always ask), else "250 MB" or "1 GB" (binary units, as the limits are counted).
 #[cfg(not(target_arch = "wasm32"))]
 fn unprompted_label(mb: u64) -> String {
     if mb == 0 {
-        crate::i18n::tr("Always ask").to_string()
-    } else if mb < 1000 {
-        format!("{mb} MB")
+        crate::i18n::tr("Always").to_string()
+    } else if mb.is_multiple_of(1024) {
+        format!("{} GB", mb / 1024)
     } else {
-        gb_label(mb)
+        format!("{mb} MB")
     }
 }
 
@@ -162,29 +167,46 @@ fn bucket_originals(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             "Originals opened or exported are kept on this computer up to this size; the ones used least recently go first. They stay in the bucket. A size the list doesn't offer is set with bucket.cache.",
         ),
     );
-    // what one action may download of whole originals before the person is asked (bucket.cache)
-    let unprompted_cur = cache["maxUnpromptedDownloadMb"].as_u64().unwrap_or(500);
-    row(ui, t, crate::i18n::tr("Download without asking"), |ui| {
-        let labels: Vec<String> = UNPROMPTED_MB.iter().map(|mb| unprompted_label(*mb)).collect();
-        let mut opts: Vec<(u64, &str)> = UNPROMPTED_MB.iter().zip(&labels).map(|(mb, l)| (*mb, l.as_str())).collect();
-        let custom = unprompted_label(unprompted_cur);
-        if !UNPROMPTED_MB.contains(&unprompted_cur) {
-            opts.push((unprompted_cur, custom.as_str()));
-        }
-        let mut v = unprompted_cur;
-        if choices(ui, "settingsBucketUnprompted", &opts, &mut v) && super::controls::live(ui) {
-            if let Err(e) = app.run("bucket.cache", json!({"maxUnpromptedDownloadMb": v})) {
-                app.toast(ui.ctx(), e);
+    // when the person is asked before whole originals are downloaded (bucket.cache): one file, and one action's total
+    for (label, id, key, choices_mb, fallback) in [
+        (
+            crate::i18n::tr("Ask before downloading a file larger than"),
+            "settingsBucketAskFile",
+            "maxUnpromptedDownloadPerFileMb",
+            UNPROMPTED_FILE_MB,
+            250,
+        ),
+        (
+            crate::i18n::tr("Ask before an action downloads more than"),
+            "settingsBucketAskFolder",
+            "maxUnpromptedDownloadPerFolderMb",
+            UNPROMPTED_FOLDER_MB,
+            1024,
+        ),
+    ] {
+        let cur = cache[key].as_u64().unwrap_or(fallback);
+        row(ui, t, label, |ui| {
+            let labels: Vec<String> = choices_mb.iter().map(|mb| unprompted_label(*mb)).collect();
+            let mut opts: Vec<(u64, &str)> = choices_mb.iter().zip(&labels).map(|(mb, l)| (*mb, l.as_str())).collect();
+            let custom = unprompted_label(cur);
+            if !choices_mb.contains(&cur) {
+                opts.push((cur, custom.as_str()));
             }
-            forget(ui);
-            app.renderer.retry_bucket(None);
-        }
-    });
+            let mut v = cur;
+            if choices(ui, id, &opts, &mut v) && super::controls::live(ui) {
+                if let Err(e) = app.run("bucket.cache", json!({key: v})) {
+                    app.toast(ui.ctx(), e);
+                }
+                forget(ui);
+                app.renderer.retry_bucket(None);
+            }
+        });
+    }
     hint(
         ui,
         t,
         crate::i18n::tr(
-            "Adding, opening, exporting or building previews downloads whole originals up to this much at a time; past it LightCraft asks first. A grid thumbnail that can't be read from part of its original (many raw formats) downloads it only up to this size.",
+            "Adding, opening, exporting or building previews downloads whole originals without asking up to these sizes: one file, and everything one action on several photos needs. A grid thumbnail that can't be read from part of its original (many raw formats) downloads it only up to the size for one file.",
         ),
     );
     let used = cache["usedBytes"].as_u64().unwrap_or(0);

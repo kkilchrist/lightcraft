@@ -239,7 +239,7 @@ fn the_loupe_shows_the_download_and_offers_it_again_once_cancelled() {
     let id = photos(&r.h)[0];
     // (no picture of it kept either: the previews made while it was here go; its grid cell downloads nothing
     // meanwhile, so the original is still only in the bucket when the loupe opens)
-    r.store.set_max_unprompted_download(0);
+    r.store.set_max_unprompted_download(0, 0);
     run(&mut r.h, "library.clearPreviews", json!({}));
     assert!(r.h.settle(T));
     // (and none later: only the loupe's loads download it here, as agreed to)
@@ -363,7 +363,7 @@ fn a_grid_thumbnail_downloads_an_original_within_the_limit() {
     let mut r = rig("thumb-whole", &["a.png"], &["a.png"], false);
     let id = photos(&r.h)[0];
     let size = r.fake.meta_size("a.png");
-    r.store.set_max_unprompted_download(size - 1);
+    r.store.set_max_unprompted_download(size - 1, u64::MAX);
     run(&mut r.h, "library.clearPreviews", json!({}));
     assert!(r.h.settle(T));
     r.h.app.renderer.retry_bucket(None);
@@ -372,7 +372,7 @@ fn a_grid_thumbnail_downloads_an_original_within_the_limit() {
     assert_eq!(r.fake.whole_downloads(), 1, "only the add's: {:?}", r.fake.calls());
     assert!(r.h.app.ui.dialog.is_none(), "a cell never asks");
 
-    r.store.set_max_unprompted_download(size);
+    r.store.set_max_unprompted_download(size, 0);
     r.h.app.renderer.retry_bucket(None);
     assert!(r.h.step_until(T, |h| h.app.renderer.thumb(id).is_some() && h.app.renderer.thumb_failure(id).is_none() && !h.busy()), "shown");
     assert_eq!(r.fake.whole_downloads(), 2, "downloaded once for it: {:?}", r.fake.calls());
@@ -381,7 +381,7 @@ fn a_grid_thumbnail_downloads_an_original_within_the_limit() {
 
 fn asks(h: &Headless) -> Option<(usize, u64, crate::state::DownloadsThen)> {
     match &h.app.ui.dialog {
-        Some(crate::state::Dialog::ConfirmDownloads { files, bytes, then }) => Some((*files, *bytes, then.clone())),
+        Some(crate::state::Dialog::ConfirmDownloads { files, bytes, then, .. }) => Some((*files, *bytes, then.clone())),
         _ => None,
     }
 }
@@ -397,7 +397,7 @@ fn confirm(h: &mut Headless) {
 fn adding_a_folder_asks_before_downloading_past_the_limit() {
     let mut r = rig("add-asks", &["shoots/a.png", "shoots/b.png"], &[], false);
     let (a, b) = (r.fake.meta_size("shoots/a.png"), r.fake.meta_size("shoots/b.png"));
-    r.store.set_max_unprompted_download(a.max(b));
+    r.store.set_max_unprompted_download(u64::MAX, a.max(b));
     click(&mut r.h, "bucketToggle:main:shoots/");
     assert!(r.h.settle(T));
     click(&mut r.h, "source:bucketAdd:main:shoots/");
@@ -409,6 +409,7 @@ fn adding_a_folder_asks_before_downloading_past_the_limit() {
     r.h.step();
     let painted = r.h.painted_text();
     assert!(painted.iter().any(|t| t.contains("2 originals need to be downloaded in full")), "{painted:?}");
+    assert!(painted.iter().any(|t| t.contains("before an action downloads more than")), "the limit it is past is named: {painted:?}");
     assert!(has(&r.h, "button:dialogOk") && has(&r.h, "button:dialogCancel"));
 
     confirm(&mut r.h);
@@ -425,13 +426,17 @@ fn the_window_asks_before_downloads_past_the_limit() {
     let mut r = rig("asks", &["a.png", "b.png"], &["a.png", "b.png"], false);
     let ids: Vec<u64> = photos(&r.h).iter().map(|p| p.0).collect();
     let (a, b) = (r.fake.meta_size("a.png"), r.fake.meta_size("b.png"));
-    r.store.set_max_unprompted_download(a.max(b));
+    r.store.set_max_unprompted_download(u64::MAX, a.max(b));
     let before = r.fake.whole_downloads();
 
     // from the control channel: the refusal, with the sentinel, and nothing opened
     let refused = r.h.request("engine.execute", json!({"command": "library.smartPreviews", "params": {"ids": ids}}), T);
     assert_eq!(refused["ok"], false, "{refused}");
-    assert_eq!(lightcraft_engine::bucket::confirm_of(&refused.to_string()), Some((2, a + b)), "{refused}");
+    assert_eq!(
+        lightcraft_engine::bucket::confirm_of(&refused.to_string()),
+        Some((2, a + b, lightcraft_engine::bucket::DownloadLimit::PerFolder)),
+        "{refused}"
+    );
     assert!(r.h.app.ui.dialog.is_none());
 
     // from the window: the question; Cancel leaves everything as it was
@@ -470,7 +475,7 @@ fn the_window_asks_before_downloads_past_the_limit() {
 fn the_loupe_asks_before_downloading_a_large_original() {
     let mut r = rig("loupe-asks", &["a.png"], &["a.png"], false);
     let id = photos(&r.h)[0];
-    r.store.set_max_unprompted_download(r.fake.meta_size("a.png") - 1);
+    r.store.set_max_unprompted_download(r.fake.meta_size("a.png") - 1, u64::MAX);
     run(&mut r.h, "library.clearPreviews", json!({}));
     assert!(r.h.settle(T));
     let before = r.fake.whole_downloads();
@@ -486,6 +491,9 @@ fn the_loupe_asks_before_downloading_a_large_original() {
 
     click(&mut r.h, "loupe:bucket");
     assert!(matches!(asks(&r.h), Some((1, _, _))), "{:?}", r.h.app.ui.dialog);
+    r.h.step();
+    let painted = r.h.painted_text();
+    assert!(painted.iter().any(|t| t.contains("before downloading a file larger than")), "the limit it is past is named: {painted:?}");
     confirm(&mut r.h);
     assert!(r.h.step_until(T, |h| h.app.renderer.failure_of(Slot::Main, id).is_none() && !h.busy()), "rendered");
     assert_eq!(state(&r, id), BucketState::Local);
@@ -514,14 +522,15 @@ fn a_reference_this_computer_hasnt_approved_asks_before_any_request() {
     assert!(!r.fake.calls().is_empty(), "listed once approved");
 }
 
-/// Settings ▸ Performance sets what this computer downloads without asking (`bucket.cache {maxUnpromptedDownloadMb}`).
+/// Settings ▸ Performance sets when this computer asks before whole downloads: the size of one file and what one
+/// action may add up to (`bucket.cache {maxUnpromptedDownloadPerFileMb, maxUnpromptedDownloadPerFolderMb}`).
 #[test]
-fn settings_set_what_is_downloaded_without_asking() {
+fn settings_set_when_downloads_are_asked_about() {
     let mut r = rig("settings-unprompted", &["a.png"], &[], false);
     r.h.app.ui.dialog = Some(crate::state::Dialog::Settings { tab: "performance".into() });
     r.h.step();
     r.h.step();
-    assert!(has(&r.h, "button:settingsBucketUnprompted-0"), "the choice is there");
+    assert!(has(&r.h, "button:settingsBucketAskFile-0") && has(&r.h, "button:settingsBucketAskFolder-0"), "both choices are there");
     assert!(!has(&r.h, "button:settingsBucketThumbs-0") && !has(&r.h, "button:settingsBucketThumbBudget-0"), "the old limits are gone");
     // (scrolled to it: the bucket section is far down the page)
     let window = r.h.app.widgets.iter().find(|(w, _)| w == "dialog:window").map(|(_, r)| *r).unwrap();
@@ -532,14 +541,59 @@ fn settings_set_what_is_downloaded_without_asking() {
     }
     assert!(r.h.settle(T));
     let default = run(&mut r.h, "bucket.cache", json!({}));
-    assert_eq!(default["maxUnpromptedDownloadFrom"], "default", "{default}");
-    click(&mut r.h, "button:settingsBucketUnprompted-1");
-    let report = run(&mut r.h, "bucket.cache", json!({}));
-    let chosen = report["maxUnpromptedDownloadMb"].as_u64().unwrap();
-    assert_eq!(report["maxUnpromptedDownloadFrom"], "settings", "{report}");
-    assert!(chosen > 0 && chosen < default["maxUnpromptedDownloadMb"].as_u64().unwrap(), "{report}");
-    assert_eq!(r.store.max_unprompted_download(), chosen << 20, "the store keeps the rule");
-    click(&mut r.h, "button:settingsBucketUnprompted-0");
-    let report = run(&mut r.h, "bucket.cache", json!({}));
-    assert_eq!(report["maxUnpromptedDownloadMb"], 0, "Always ask: {report}");
+    assert_eq!(
+        (default["maxUnpromptedDownloadPerFileFrom"].as_str(), default["maxUnpromptedDownloadPerFolderFrom"].as_str()),
+        (Some("default"), Some("default"))
+    );
+    for (widget, key, from) in [
+        ("settingsBucketAskFile", "maxUnpromptedDownloadPerFileMb", "maxUnpromptedDownloadPerFileFrom"),
+        ("settingsBucketAskFolder", "maxUnpromptedDownloadPerFolderMb", "maxUnpromptedDownloadPerFolderFrom"),
+    ] {
+        click(&mut r.h, &format!("button:{widget}-1"));
+        let report = run(&mut r.h, "bucket.cache", json!({}));
+        let chosen = report[key].as_u64().unwrap();
+        assert_eq!(report[from], "settings", "{report}");
+        assert!(chosen > 0 && chosen < default[key].as_u64().unwrap(), "{key}: {report}");
+        click(&mut r.h, &format!("button:{widget}-0"));
+        let report = run(&mut r.h, "bucket.cache", json!({}));
+        assert_eq!(report[key], 0, "always ask: {report}");
+    }
+    assert_eq!(r.store.max_unprompted_download(), (0, 0), "the store keeps the rule");
+}
+
+/// The row of an add from a bucket says how much has been read for it so far beside its count, and can be stopped.
+#[test]
+fn the_add_row_says_how_much_was_read() {
+    use lightcraft_engine::activity::{TaskInfo, Unit};
+    let mut r = rig("add-row", &["shoots/a.png", "shoots/b.png"], &[], false);
+    // the row as the engine reports it while the add runs: held at its downloads, after both were looked at
+    r.fake.hold_downloads.store(true, Ordering::Relaxed);
+    click(&mut r.h, "bucketToggle:main:shoots/");
+    assert!(r.h.settle(T));
+    click(&mut r.h, "source:bucketAdd:main:shoots/");
+    let row = |h: &Headless| h.app.session.activity.list().into_iter().find(|t| t.kind == "bucketAdd");
+    assert!(r.h.step_until(T, |h| row(h).is_some_and(|t| t.total == 2)), "the row counts the two: {:?}", row(&r.h));
+    assert!(row(&r.h).unwrap().cancellable, "the row stops the add");
+    r.fake.hold_downloads.store(false, Ordering::Relaxed);
+    assert!(r.h.step_until(T, |h| photos(h).len() == 2 && !h.busy()));
+
+    // what the row says for a count with bytes read
+    let task = TaskInfo {
+        id: 1,
+        kind: "bucketAdd",
+        label: "Adding photos from a bucket".into(),
+        done: 312,
+        total: 1000,
+        unit: Unit::Count,
+        detail: String::new(),
+        bytes_read: 3 << 29,
+        cancellable: true,
+        cancelling: false,
+        age_ms: 0,
+        waiting: false,
+        place: 0,
+        lane: None,
+    };
+    assert_eq!(crate::panels::activity::detail_line(&task), "312 of 1000 · 1.5 GB read");
+    assert_eq!(crate::panels::activity::detail_line(&TaskInfo { bytes_read: 0, ..task }), "312 of 1000", "nothing read: nothing said");
 }

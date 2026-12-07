@@ -72,6 +72,7 @@ impl Waiting {
             total: 0,
             unit: Unit::Count,
             detail: String::new(),
+            bytes_read: 0,
             cancellable: true,
             cancelling: false,
             age_ms: millis(self.queued.elapsed()),
@@ -153,6 +154,9 @@ pub struct TaskInfo {
     pub unit: Unit,
     /// The file, photo or model being worked on, if any.
     pub detail: String,
+    /// Bytes read so far for a task counted in files (an add from a bucket: its ranged reads and downloads); 0 when
+    /// the task doesn't say.
+    pub bytes_read: u64,
     pub cancellable: bool,
     /// Cancel was asked for; the job stops at its next check.
     pub cancelling: bool,
@@ -173,6 +177,7 @@ struct Entry {
     total: AtomicU64,
     unit: AtomicU8,
     detail: Mutex<String>,
+    bytes_read: AtomicU64,
     cancel: Option<Arc<AtomicBool>>,
     cancellable: AtomicBool,
     /// Held while a cancel is decided ([`Activity::cancel`], [`Activity::cancel_all`]) and while
@@ -235,6 +240,7 @@ impl Entry {
             total: self.total.load(Ordering::Relaxed),
             unit: Unit::from_u8(self.unit.load(Ordering::Relaxed)),
             detail: lock(&self.detail).clone(),
+            bytes_read: self.bytes_read.load(Ordering::Relaxed),
             cancellable: self.is_cancellable(),
             cancelling: self.is_cancelled(),
             age_ms: millis(self.started.elapsed()),
@@ -266,6 +272,7 @@ impl Activity {
             total: AtomicU64::new(0),
             unit: AtomicU8::new(Unit::Count.to_u8()),
             detail: Mutex::new(String::new()),
+            bytes_read: AtomicU64::new(0),
             cancellable: AtomicBool::new(cancel.is_some()),
             cancel,
             gate: Mutex::new(()),
@@ -476,6 +483,11 @@ impl TaskHandle {
 
     pub fn detail(&self, text: &str) {
         self.entry.detail(text);
+    }
+
+    /// The bytes read so far, for a task counted in files ([`TaskInfo::bytes_read`]).
+    pub fn bytes_read(&self, bytes: u64) {
+        self.entry.bytes_read.store(bytes, Ordering::Relaxed);
     }
 
     pub fn is_cancelled(&self) -> bool {

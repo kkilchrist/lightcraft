@@ -298,9 +298,9 @@ impl LightcraftApp {
         #[cfg(not(target_arch = "wasm32"))]
         let r = match r {
             Err(e) if !self.ui.bucket.from_control => match lightcraft_engine::bucket::confirm_of(&e.message) {
-                Some((files, bytes)) => {
+                Some((files, bytes, limit)) => {
                     let then = crate::state::DownloadsThen::Command { id: id.to_string(), params: asked };
-                    self.ui.dialog = Some(crate::state::Dialog::ConfirmDownloads { files, bytes, then });
+                    self.ui.dialog = Some(crate::state::Dialog::ConfirmDownloads { files, bytes, limit, then });
                     Err(CommandError { message: crate::bucket::downloads_question(files, bytes), ..e })
                 }
                 None => Err(e),
