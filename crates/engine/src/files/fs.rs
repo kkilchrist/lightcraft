@@ -1,24 +1,70 @@
 use super::load::{load_vec, load_vec_pair, load_vec_reduced};
 use super::preview::{fit_box, fs_preview_loader, preview_orientation};
 use super::probe::probe_bytes;
-use super::{Arc, DenoiseSpec, FileLoader, FileProbe, Filter, HeaderProbe, PairLoader, ReducedLoader, fit};
+use super::{Arc, DenoiseSpec, FileLoader, FileProbe, Filter, HeaderProbe, PairLoader, RangeFile, RangeOpener, ReducedLoader, fit};
 use crate::media::RawDecode;
 
 /// The file's first [`lightcraft_raw::PREVIEW_PREFIX`] bytes (or the whole file when it is shorter),
 /// which is what every format [`lightcraft_raw::bounded_preview`] covers keeps its pointer in.
-pub(super) fn read_prefix(file: &mut std::fs::File, path: &str, total: u64) -> Result<Vec<u8>, String> {
+pub(super) fn read_prefix(file: &mut dyn RangeFile, path: &str, total: u64) -> Result<Vec<u8>, String> {
     let len = lightcraft_raw::PREVIEW_PREFIX.min(usize::try_from(total).unwrap_or(usize::MAX));
     read_prefix_at(file, path, len as u64)
 }
 
 /// The file's first `len` bytes, read from the start.
-pub(super) fn read_prefix_at(file: &mut std::fs::File, path: &str, len: u64) -> Result<Vec<u8>, String> {
-    use std::io::{Read, Seek, SeekFrom};
+pub(super) fn read_prefix_at(file: &mut dyn RangeFile, path: &str, len: u64) -> Result<Vec<u8>, String> {
     let len = usize::try_from(len).map_err(|_| format!("{path}: file too large"))?;
     let mut prefix = vec![0u8; len];
-    file.seek(SeekFrom::Start(0)).map_err(|e| format!("{path}: {e}"))?;
-    file.read_exact(&mut prefix).map_err(|e| format!("{path}: {e}"))?;
+    file.read_at(0, &mut prefix).map_err(|e| format!("{path}: {e}"))?;
     Ok(prefix)
+}
+
+/// The whole of `file`, at most `max` bytes: what [`crate::read_file::read_open`] is to a local file, for a file
+/// opened by a [`RangeOpener`].
+pub fn read_whole(file: &mut dyn RangeFile, max: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind};
+    let len = file.len();
+    if len > max {
+        return Err(Error::new(ErrorKind::InvalidData, format!("{len} bytes is more than the {max} allowed")));
+    }
+    let mut bytes = vec![0u8; usize::try_from(len).map_err(|_| Error::new(ErrorKind::InvalidData, format!("{len} bytes is too large")))?];
+    file.read_at(0, &mut bytes)?;
+    Ok(bytes)
+}
+
+/// A regular file on the local file system, opened for ranged reads ([`fs_range_opener`]).
+struct FsRangeFile {
+    file: std::fs::File,
+    meta: std::fs::Metadata,
+}
+
+impl RangeFile for FsRangeFile {
+    fn len(&self) -> u64 {
+        self.meta.len()
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        use std::io::{Read, Seek, SeekFrom};
+        self.file.seek(SeekFrom::Start(offset))?;
+        self.file.read_exact(buf)
+    }
+
+    fn modified(&self) -> Option<String> {
+        modified_iso(&self.meta)
+    }
+}
+
+/// The local file system's [`RangeOpener`]: one open ([`crate::read_file::open_for_read`], which does not wait on a
+/// FIFO) and its metadata; anything but a regular file is refused, as [`crate::read_file::read_open`] refuses it.
+pub fn fs_range_opener() -> RangeOpener {
+    Arc::new(|path: &str| {
+        let file = crate::read_file::open_for_read(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
+        }
+        Ok(Box::new(FsRangeFile { file, meta }) as Box<dyn RangeFile>)
+    })
 }
 
 /// The end of a Fuji RAF's preview block, from the two big-endian u32s every RAF header carries at
@@ -185,6 +231,7 @@ impl crate::Session {
         self.media.file_probe = Some(p);
         self.media.header_probe = Some(fs_header_probe());
         self.media.preview_loader = Some(fs_preview_loader());
+        self.media.range_opener = Some(fs_range_opener());
         self.media.denoise.loader = Some(fs_pair_loader());
         #[cfg(target_os = "macos")]
         {

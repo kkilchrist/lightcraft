@@ -115,6 +115,26 @@ pub type FileLoader = Arc<dyn Fn(&str, usize, RawDecode<'_>) -> Result<(Rgb32f, 
 /// which must render the full image.
 pub type ReducedLoader = Arc<dyn Fn(&str, usize, RawDecode<'_>) -> Result<(Rgb32f, SourceInfo, bool), String> + Send + Sync>;
 
+/// An open photo file that can be read in ranges: what the readers that take only part of a file (embedded previews,
+/// focus points) read through, so the file need not be on the local file system ([`RangeOpener`]).
+pub trait RangeFile: Send {
+    /// The file's length in bytes.
+    fn len(&self) -> u64;
+    /// Whether the file is empty.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// Fill `buf` from `offset`; an error if the range is not all there.
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> std::io::Result<()>;
+    /// The file's modification time as the catalog stores it ([`ProbeInfo::file_modified`]), when known.
+    fn modified(&self) -> Option<String> {
+        None
+    }
+}
+
+/// Opens a photo by its catalog path for ranged reads (`files::fs_range_opener` on the local file system).
+pub type RangeOpener = Arc<dyn Fn(&str) -> std::io::Result<Box<dyn RangeFile>> + Send + Sync>;
+
 /// A raw file's embedded (camera-rendered) preview as display sRGB, oriented, no larger than
 /// `max_edge` (set by the app). `None`: no usable preview.
 pub type PreviewLoader = Arc<dyn Fn(&str, usize) -> Option<Rgba8> + Send + Sync>;

@@ -1,5 +1,5 @@
-use super::fs::{quick_image_srgb, raf_preview_extent, read_prefix, read_prefix_at};
-use super::{Arc, Filter, Orientation, PreviewLoader, Rgb32f, SourceInfo, fit};
+use super::fs::{fs_range_opener, quick_image_srgb, raf_preview_extent, read_prefix, read_prefix_at, read_whole};
+use super::{Arc, Filter, Orientation, PreviewLoader, RangeFile, RangeOpener, Rgb32f, SourceInfo, fit};
 
 /// Orientation for an embedded preview: its own EXIF orientation when it has one, else the raw file's.
 pub(super) fn preview_orientation(raw_bytes: &[u8], jpeg_orientation: u16) -> Orientation {
@@ -113,30 +113,36 @@ pub(super) fn fit_box(max_edge: usize) -> lightcraft_codecs::DecodeOptions {
     lightcraft_codecs::DecodeOptions::fit(e, e)
 }
 
-/// Filesystem-backed embedded-preview hook (native).
+/// Filesystem-backed embedded-preview hook (native): [`preview_loader_over`] the local file system.
+pub fn fs_preview_loader() -> PreviewLoader {
+    preview_loader_over(fs_range_opener())
+}
+
+/// The embedded-preview hook over files `opener` opens.
 ///
 /// The quick path reads the file's header and its embedded preview and nothing else (see
-/// [`preview_window`]); a container the header cannot point into is planned from its tags
+/// [`preview_window_of`]); a container the header cannot point into is planned from its tags
 /// (`lightcraft_raw::sparse::preview_plan`, the same module the import path probes with), and only a
-/// file the planner cannot describe falls back to the whole-file path. The memory gate still counts
-/// the whole file, which is what the decode of one can hold.
-pub fn fs_preview_loader() -> PreviewLoader {
-    Arc::new(|path: &str, max_edge: usize| {
-        let len = std::fs::metadata(path).map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX)).unwrap_or(0);
+/// file the planner cannot describe falls back to the whole-file path, read through the same open file. The memory
+/// gate still counts the whole file, which is what the decode of one can hold.
+pub fn preview_loader_over(opener: RangeOpener) -> PreviewLoader {
+    Arc::new(move |path: &str, max_edge: usize| {
+        let mut file = opener(path).ok()?;
+        let len = usize::try_from(file.len()).unwrap_or(usize::MAX);
         let gate = crate::memory::work_gate();
         let _permit = if crate::memory::is_background() { gate.acquire(len.saturating_mul(2)) } else { gate.acquire_urgent(len.saturating_mul(2)) };
-        if let Some(image) = preview_window(path, max_edge)
+        if let Some(image) = preview_window_of(&mut *file, path, max_edge)
             .ok()
             .flatten()
             .and_then(|(header, window, read)| quick_image_srgb(&header, &window, read.adobe_rgb, max_edge))
         {
             return Some(image);
         }
-        embedded_preview_srgb(&std::fs::read(path).ok()?, max_edge)
+        embedded_preview_srgb(&read_whole(&mut *file, u64::MAX).ok()?, max_edge)
     })
 }
 
-/// What [`preview_window`] read from a file, so a caller can see what a preview cost.
+/// What [`preview_window_of`] read from a file, so a caller can see what a preview cost.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PreviewRead {
     /// Bytes read.
@@ -165,7 +171,13 @@ impl PreviewRead {
     }
 }
 
-/// The file's header and its embedded preview, read without the rest of the file: `(header bytes,
+/// [`preview_window_of`] the local file at `path`.
+pub fn preview_window(path: &str, max_edge: usize) -> Result<Option<(Vec<u8>, Vec<u8>, PreviewRead)>, String> {
+    let mut file = fs_range_opener()(path).map_err(|e| format!("{path}: {e}"))?;
+    preview_window_of(&mut *file, path, max_edge)
+}
+
+/// The header and embedded preview of `file` (named `path`), read without the rest of the file: `(header bytes,
 /// preview bytes, what was read)`. `None` when the header points at no preview this build can find,
 /// which is the caller's cue to read the file whole. `max_edge` is the size the preview is for: where a file keeps
 /// several JPEGs (the plan route), the window is the one [`embedded_preview_srgb`] decodes for that size, the smallest
@@ -177,12 +189,9 @@ impl PreviewRead {
 /// still needs the whole container, so the header comes back with the window; for a preview taken
 /// out of a container that carries no preview colour space of its own (Nikon's maker note) the
 /// whole-file fallback stays in charge.
-pub fn preview_window(path: &str, max_edge: usize) -> Result<Option<(Vec<u8>, Vec<u8>, PreviewRead)>, String> {
-    use std::io::{Read, Seek, SeekFrom};
-
-    let mut file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
-    let total = file.metadata().map_err(|e| format!("{path}: {e}"))?.len();
-    let mut prefix = read_prefix(&mut file, path, total)?;
+pub fn preview_window_of(file: &mut dyn RangeFile, path: &str, max_edge: usize) -> Result<Option<(Vec<u8>, Vec<u8>, PreviewRead)>, String> {
+    let total = file.len();
+    let mut prefix = read_prefix(file, path, total)?;
 
     // What the header itself declares, before the container reader is asked: it clamps a slice to
     // the buffer it was given, so a prefix that stops inside the declared preview yields a
@@ -192,14 +201,14 @@ pub fn preview_window(path: &str, max_edge: usize) -> Result<Option<(Vec<u8>, Ve
     if let Some(extent) = raf_preview_extent(&prefix)
         && extent > prefix.len() as u64
     {
-        prefix = read_prefix_at(&mut file, path, extent.min(total))?;
+        prefix = read_prefix_at(file, path, extent.min(total))?;
     }
     let Some(range) = lightcraft_raw::bounded_preview(&prefix) else {
         // The header carries no pointer this path reads — a Canon CR3's boxes, a TIFF raw whose
         // preview tag sits past the prefix, the containers whose preview only a scan finds: ask the
         // sparse planner which ranges `embedded_preview` reads before handing the caller the
         // whole-file fallback.
-        return planned_preview(&mut file, path, total, max_edge);
+        return planned_preview(file, path, total, max_edge);
     };
     // A preview at the file's end may have been padded past it: clamp rather than fail.
     let end = range.offset.saturating_add(range.window_len).min(total);
@@ -212,8 +221,7 @@ pub fn preview_window(path: &str, max_edge: usize) -> Result<Option<(Vec<u8>, Ve
         Some(window) => (window, prefix_len),
         None => {
             let mut window = vec![0u8; len];
-            file.seek(SeekFrom::Start(range.offset)).map_err(|e| format!("{path}: {e}"))?;
-            file.read_exact(&mut window).map_err(|e| format!("{path}: {e}"))?;
+            file.read_at(range.offset, &mut window).map_err(|e| format!("{path}: {e}"))?;
             (window, prefix_len + len as u64)
         }
     };
@@ -266,10 +274,8 @@ pub(super) const PLAN_PREFIX: u64 = 64 * 1024;
 /// the quick path could not reproduce what the whole-file path shows (the two container facts
 /// below). The planner's contract is the one its corpus test asserts over real files (what it loaded
 /// gives what the whole file gives), so a window that still fails to decode ends in the same
-/// whole-file fallback in [`fs_preview_loader`], never in a wrong picture.
-fn planned_preview(file: &mut std::fs::File, path: &str, total: u64, max_edge: usize) -> Result<Option<(Vec<u8>, Vec<u8>, PreviewRead)>, String> {
-    use std::io::{Read, Seek, SeekFrom};
-
+/// whole-file fallback in [`preview_loader_over`], never in a wrong picture.
+fn planned_preview(file: &mut dyn RangeFile, path: &str, total: u64, max_edge: usize) -> Result<Option<(Vec<u8>, Vec<u8>, PreviewRead)>, String> {
     if total > MAX_PREVIEW_PLAN_BYTES {
         return Ok(None);
     }
@@ -290,8 +296,7 @@ fn planned_preview(file: &mut std::fs::File, path: &str, total: u64, max_edge: u
                 for &(start, end) in ranges.spans() {
                     let (Ok(a), Ok(b)) = (usize::try_from(start), usize::try_from(end)) else { return Ok(None) };
                     let Some(dst) = buf.get_mut(a..b) else { return Ok(None) };
-                    file.seek(SeekFrom::Start(start)).map_err(|e| format!("{path}: {e}"))?;
-                    file.read_exact(dst).map_err(|e| format!("{path}: {e}"))?;
+                    file.read_at(start, dst).map_err(|e| format!("{path}: {e}"))?;
                     loaded.insert(start, end);
                 }
             }

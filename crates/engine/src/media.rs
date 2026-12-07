@@ -44,8 +44,8 @@ use settings_hash::SETTINGS_HASH_ENTRIES;
 use settings_hash::SettingsHashes;
 pub use source::{
     DISK_CACHE_BYTES, DISK_CACHE_PER_PHOTO, DecodedSource, DenoiseSpec, FACE_EDGE_STEP, FileLoader, FileProbe, HeaderProbe, MakeProduct, PairLoader,
-    PreviewLoader, ProbeInfo, RENDER_CACHE_VERSION, RawDecode, ReducedLoader, SourceLevel, SourceRef, THUMB_SIZES, Twin, default_disk_cache_bytes,
-    face_edge, thumb_bucket,
+    PreviewLoader, ProbeInfo, RENDER_CACHE_VERSION, RangeFile, RangeOpener, RawDecode, ReducedLoader, SourceLevel, SourceRef, THUMB_SIZES, Twin,
+    default_disk_cache_bytes, face_edge, thumb_bucket,
 };
 
 pub struct MediaCache {
@@ -75,6 +75,9 @@ pub struct MediaCache {
     /// file goes to `file_probe`.
     pub header_probe: Option<HeaderProbe>,
     pub preview_loader: Option<PreviewLoader>,
+    /// Opens a photo file for ranged reads (see [`RangeOpener`]; `files::fs_range_opener` on the local file system):
+    /// what a reader that takes only part of a file can read through when the original is not a local file.
+    pub range_opener: Option<RangeOpener>,
     /// Whether a file is online only in a cloud folder ([`crate::cloud_files::path_is_placeholder`]; tests swap it):
     /// grid thumbnails then come only from the thumbnail cache ([`RenderJob::cache_only`]).
     pub online_only: fn(&std::path::Path) -> bool,

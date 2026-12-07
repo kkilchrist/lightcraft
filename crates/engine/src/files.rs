@@ -13,7 +13,7 @@ use lightcraft_raster::resample::{Filter, fit};
 
 use lightcraft_raw::dcp::DcpProfile;
 
-use crate::media::{DenoiseSpec, FileLoader, FileProbe, HeaderProbe, PairLoader, PreviewLoader, ProbeInfo, ReducedLoader};
+use crate::media::{DenoiseSpec, FileLoader, FileProbe, HeaderProbe, PairLoader, PreviewLoader, ProbeInfo, RangeFile, RangeOpener, ReducedLoader};
 
 mod colour;
 mod fs;
@@ -26,7 +26,7 @@ pub use colour::bin_factor;
 pub(crate) use colour::clipped_white;
 #[cfg(test)]
 use fs::quick_image_srgb;
-pub use fs::{fs_header_probe, fs_hooks, fs_pair_loader, fs_reduced_loader};
+pub use fs::{fs_header_probe, fs_hooks, fs_pair_loader, fs_range_opener, fs_reduced_loader, read_whole};
 pub(crate) use heif::is_heif_name;
 #[cfg(test)]
 pub(crate) use heif::{header_probe, reduced};
@@ -35,7 +35,9 @@ pub use load::{load_bytes, load_bytes_decoded, load_bytes_with, load_vec, load_v
 #[cfg(test)]
 use preview::PLAN_PREFIX;
 pub(crate) use preview::decode_raw_preview;
-pub use preview::{PreviewRead, embedded_preview_srgb, fs_preview_loader, load_embedded_preview, preview_window};
+pub use preview::{
+    PreviewRead, embedded_preview_srgb, fs_preview_loader, load_embedded_preview, preview_loader_over, preview_window, preview_window_of,
+};
 pub use probe::{embedded_lens, probe_bytes};
 #[cfg(test)]
 use probe::{meta_of, preview_reason};

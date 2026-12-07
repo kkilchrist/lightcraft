@@ -72,16 +72,16 @@ impl Pace {
     }
 }
 
-/// The focus point in the file at `path`, read from its header only.
+/// The focus point in the local file at `path`, read from its header only ([`read_focus_of`]).
 pub fn read_focus(path: &str) -> std::result::Result<HeaderRead, String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
-    let len = file.metadata().map_err(|e| format!("{path}: {e}"))?.len();
-    lightcraft_meta::focus::read_header(len, &mut |off, buf| {
-        file.seek(SeekFrom::Start(off))?;
-        file.read_exact(buf)
-    })
-    .map_err(|e| format!("{path}: {e}"))
+    let mut file = crate::files::fs_range_opener()(path).map_err(|e| format!("{path}: {e}"))?;
+    read_focus_of(&mut *file, path)
+}
+
+/// The focus point in `file` (named `path`), read from its header only.
+pub fn read_focus_of(file: &mut dyn crate::media::RangeFile, path: &str) -> std::result::Result<HeaderRead, String> {
+    let len = file.len();
+    lightcraft_meta::focus::read_header(len, &mut |off, buf| file.read_at(off, buf)).map_err(|e| format!("{path}: {e}"))
 }
 
 /// What the worker says about one photo.

@@ -66,6 +66,7 @@ impl Default for MediaCache {
             header_probe: None,
             file_probe: None,
             preview_loader: None,
+            range_opener: None,
             online_only: crate::cloud_files::path_is_placeholder,
             file_bytes: None,
             smart_dir: None,

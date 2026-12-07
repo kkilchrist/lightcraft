@@ -457,6 +457,94 @@ fn preview_loading_applies_a_container_colour_space() {
     assert!(window.starts_with(&[0xff, 0xd8]), "and hands on the JPEG");
 }
 
+/// A [`RangeFile`] over bytes in memory that records every `(offset, len)` it is asked for.
+pub(crate) struct MemFile {
+    bytes: Arc<Vec<u8>>,
+    reads: Arc<std::sync::Mutex<Vec<(u64, usize)>>>,
+}
+
+impl RangeFile for MemFile {
+    fn len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        self.reads.lock().unwrap().push((offset, buf.len()));
+        let at = usize::try_from(offset).map_err(std::io::Error::other)?;
+        let src = at.checked_add(buf.len()).and_then(|end| self.bytes.get(at..end));
+        buf.copy_from_slice(src.ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))?);
+        Ok(())
+    }
+}
+
+/// A [`RangeOpener`] that serves `bytes` at `path` alone (nothing on disk) and the reads made of it.
+pub(crate) fn mem_opener(path: &str, bytes: Vec<u8>) -> (RangeOpener, Arc<std::sync::Mutex<Vec<(u64, usize)>>>) {
+    let (path, bytes) = (path.to_string(), Arc::new(bytes));
+    let reads = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = reads.clone();
+    let opener: RangeOpener = Arc::new(move |p: &str| {
+        if p != path {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        }
+        Ok(Box::new(MemFile { bytes: bytes.clone(), reads: log.clone() }) as Box<dyn RangeFile>)
+    });
+    (opener, reads)
+}
+
+/// The bytes the recorded reads covered, each byte once.
+fn bytes_covered(reads: &[(u64, usize)]) -> u64 {
+    let mut ranges = lightcraft_raw::sparse::Ranges::new();
+    for &(offset, len) in reads {
+        ranges.insert(offset, offset + len as u64);
+    }
+    ranges.total()
+}
+
+/// The preview hook reads through whatever opens the file: over a file that is not on disk it gives the picture the
+/// local file system's hook gives for the same bytes, reading the same part of the file (the header route of a RAF,
+/// the planned route of a DNG), and a preview only the whole file shows is read whole through the same opener.
+#[test]
+fn preview_loading_reads_through_any_opener() {
+    let jpeg = |seed: u32| {
+        let (w, h) = (48u32, 32u32);
+        let rgb: Vec<u8> = (0..w * h * 3).map(|i| (i * seed % 241) as u8).collect();
+        encode_jpeg(&EncodeImage::new(w, h, 3, Samples::U8(&rgb)), 90, ChromaSubsampling::S420, &EncodeMeta::default()).unwrap()
+    };
+    let rotated = {
+        let mut strip = jpeg(17);
+        strip.extend(std::iter::repeat_n(0u8, PLAN_PREFIX as usize));
+        tiff_with_preview_strip(&strip, 400_000, Fixture { dng: true, orientation: Some(6), ..Default::default() })
+    };
+    let cases = [
+        ("header.raf", raf_with_embedded_jpeg(&jpeg(13), 200_000), true),
+        ("planned.dng", tiff_with_preview_strip(&jpeg(29), 400_000, Fixture { dng: true, ..Default::default() }), true),
+        ("rotated.dng", rotated, false),
+    ];
+    let dir = crate::tests_xmp::temp_dir("preview-opener");
+    let max_edge = 512;
+    for (name, file, bounded) in cases {
+        let on_disk = dir.join(name);
+        std::fs::write(&on_disk, &file).unwrap();
+        let from_disk = fs_preview_loader()(&on_disk.to_string_lossy(), max_edge).expect("the local file has a preview");
+
+        let path = format!("mem://{name}");
+        let (opener, reads) = mem_opener(&path, file.clone());
+        let served = preview_loader_over(opener)(&path, max_edge).expect("the opener's file has a preview");
+        assert_eq!((served.width, served.height), (from_disk.width, from_disk.height), "{name}: same preview size");
+        assert!(served.data == from_disk.data, "{name}: the same picture");
+
+        let reads = reads.lock().unwrap().clone();
+        assert!(reads.iter().all(|&(offset, len)| offset + len as u64 <= file.len() as u64), "{name}: reads inside the file");
+        let covered = bytes_covered(&reads);
+        if bounded {
+            assert!(covered < file.len() as u64 / 2, "{name}: read {covered} of {} bytes", file.len());
+        } else {
+            assert!(reads.contains(&(0, file.len())), "{name}: the whole file is read through the opener: {reads:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A JPEG with no date in its metadata (an export saved without it) takes the file's date, as
 /// in Lightroom, instead of grouping under "Unknown Date"; a dated one keeps its capture time.
 #[test]
