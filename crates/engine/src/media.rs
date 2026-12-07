@@ -38,7 +38,10 @@ pub use cache::DenoiseIndex;
 #[cfg(test)]
 pub(crate) use cache::rendered_budget;
 pub use quick::{QuickJob, QuickSource, content_key, lens_key, source_info};
-pub use render::{ONLINE_ONLY, RenderJob, RenderResult, ScreenFrame, develop, develop_reporting, fit_cached, fit_for_display};
+pub use render::{
+    BUCKET_CANCELLED, BUCKET_OFFLINE, BUCKET_REMOTE, ONLINE_ONLY, RenderJob, RenderResult, ScreenFrame, develop, develop_reporting, fit_cached,
+    fit_for_display,
+};
 #[cfg(test)]
 use settings_hash::SETTINGS_HASH_ENTRIES;
 use settings_hash::SettingsHashes;

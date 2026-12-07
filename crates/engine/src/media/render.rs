@@ -81,6 +81,18 @@ impl CacheOnly {
 /// Why a [`RenderJob::cache_only`] job without a kept picture has none.
 pub const ONLINE_ONLY: &str = "the original is online only; it isn't downloaded for a thumbnail";
 
+/// The error of a load in the background (a grid thumbnail, the background preparation) of a photo whose original is
+/// in a bucket and not in the local cache: background work never downloads a whole original
+/// ([`crate::bucket::downloads_allowed`]). Frontends match on it, as on [`ONLINE_ONLY`].
+pub const BUCKET_REMOTE: &str = "the original is in the bucket; it isn't downloaded in the background";
+
+/// The error of a load of a photo whose original is in a bucket that can't be reached (no network, the service is
+/// down), or was found unreachable moments ago ([`crate::bucket::BucketStore`]'s backoff). Frontends match on it.
+pub const BUCKET_OFFLINE: &str = "the bucket can't be reached";
+
+/// The error of a load whose download of the original from its bucket was cancelled (the activity stack's cancel).
+pub const BUCKET_CANCELLED: &str = "the download of the original was cancelled";
+
 /// `img` shrunk to fit `max_w × max_h` with a Lanczos filter (see [`RenderJob::display_fit`]).
 pub fn fit_for_display(img: &Rgba8, max_w: usize, max_h: usize) -> Rgba8 {
     use lightcraft_raster::resample::{Filter, fit};

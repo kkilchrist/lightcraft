@@ -22,6 +22,7 @@ pub mod aidefringe;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod apple_photos;
 pub mod availability;
+pub mod bucket;
 pub(crate) mod camera_preview;
 pub mod camera_profiles;
 pub mod cloud_files;
@@ -551,6 +552,17 @@ pub struct Session {
     /// (lightcraft-cli, a script) never ends in the middle of one.
     #[cfg(not(target_arch = "wasm32"))]
     pub apple_photos_background: bool,
+    /// The buckets this library reads originals from (`prefs.json` `buckets`; [`bucket`]). Kept on the web too, so
+    /// a library saved there doesn't lose them.
+    pub bucket_refs: Vec<bucket::BucketRef>,
+    /// The limit of the local cache of bucket originals, in MB (`prefs.json` `bucketCacheMb`; `None`: the default).
+    pub bucket_cache_mb: Option<u64>,
+    /// The folder of that cache (`prefs.json` `bucketCacheDir`; `None`: `bucket-originals` in the machine's cache
+    /// folder).
+    pub bucket_cache_dir: Option<String>,
+    /// Reads originals from buckets: installed by [`Session::with_bucket`], shared with the file hooks it wraps.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub bucket: Option<Arc<bucket::BucketStore>>,
 }
 
 impl Default for Session {
@@ -683,6 +695,11 @@ impl Session {
             apple_photos_imports: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             apple_photos_background: false,
+            bucket_refs: Vec::new(),
+            bucket_cache_mb: None,
+            bucket_cache_dir: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            bucket: None,
         }
     }
 

@@ -5879,6 +5879,7 @@ dependencies = [
  "harfrust 0.13.3",
  "jiff",
  "libc",
+ "lightcraft-bucket",
  "lightcraft-catalog",
  "lightcraft-codecs",
  "lightcraft-color",

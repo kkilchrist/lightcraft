@@ -388,6 +388,31 @@ struct PrefsFile {
     /// that isn't a photo id is skipped, never taking the other preferences with it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     gps_owned: Vec<serde_json::Value>,
+    /// The buckets this library reads originals from (references only: the credentials are the machine's). Read
+    /// leniently: an entry that isn't a reference is skipped with a log line, never taking the rest with it.
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient_buckets")]
+    buckets: Vec<crate::bucket::BucketRef>,
+    /// The limit of the local cache of bucket originals, in MB (missing: the default).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bucket_cache_mb: Option<u64>,
+    /// The folder of that cache (missing: the machine's cache folder).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bucket_cache_dir: Option<String>,
+}
+
+/// [`PrefsFile`]'s `buckets`: the entries that are bucket references with a valid id, each id once.
+fn lenient_buckets<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<crate::bucket::BucketRef>, D::Error> {
+    use serde::Deserialize;
+    let values = Option::<Vec<serde_json::Value>>::deserialize(d)?.unwrap_or_default();
+    let mut out: Vec<crate::bucket::BucketRef> = Vec::new();
+    for v in values {
+        match serde_json::from_value::<crate::bucket::BucketRef>(v) {
+            Ok(r) if crate::bucket::valid_ref_id(&r.id) && !out.iter().any(|o| o.id == r.id) => out.push(r),
+            Ok(r) => log::warn!("prefs.json buckets: skipped a reference with id `{}`", r.id),
+            Err(e) => log::warn!("prefs.json buckets: skipped an entry: {e}"),
+        }
+    }
+    Ok(out)
 }
 
 fn presets_json(s: &Session) -> String {
@@ -905,6 +930,11 @@ impl Session {
             settings.warnings.push(notice);
         }
         self.refresh_view();
+        self.bucket_refs = prefs.buckets;
+        self.bucket_cache_mb = prefs.bucket_cache_mb;
+        self.bucket_cache_dir = prefs.bucket_cache_dir;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.reload_buckets();
         self.smart_previews_dir = prefs.smart_previews_dir.filter(|_| on_disk).map(PathBuf::from);
         if let Some(d) = &self.smart_previews_dir {
             self.media.smart_dir = Some(d.clone());
@@ -1446,6 +1476,9 @@ impl Session {
                 ids.sort_unstable();
                 ids.into_iter().map(serde_json::Value::from).collect()
             },
+            buckets: self.bucket_refs.clone(),
+            bucket_cache_mb: self.bucket_cache_mb,
+            bucket_cache_dir: self.bucket_cache_dir.clone(),
         })
         .unwrap_or_default();
         let Some(lib) = self.library.as_mut() else { return Ok(()) };

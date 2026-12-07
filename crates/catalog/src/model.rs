@@ -674,9 +674,12 @@ impl Photo {
     /// them in the catalog, they never show in library views (Missing Photos included), and a
     /// folder that is gone is simply not browsed again. The sidebar count, the Missing Photos view,
     /// `library.missing` and Find Missing Photos all use this one rule.
+    ///
+    /// A photo whose original is in a bucket ([`REMOTE_PREFIX`]) is never in scope: it is not a file that can go
+    /// missing on a drive, and Relink and Find Missing Photos have nothing to offer it.
     pub fn library_file(&self) -> Option<&str> {
         match &self.source {
-            Source::File { path } if self.in_library() => Some(path),
+            Source::File { path } if self.in_library() && !is_remote_path(path) => Some(path),
             _ => None,
         }
     }
@@ -1047,4 +1050,14 @@ mod camera_name_tests {
         let systems = "ACME CAMERA SYSTEMS ACME CAMERA SYSTEMS 1000";
         assert_eq!(name("ACME CAMERA SYSTEMS", systems).as_deref(), Some("Acme Systems 1000"));
     }
+}
+
+/// What the catalog path of a photo whose original is in a bucket starts with (`bucket://<reference>/<key>`). The
+/// engine's `bucket::location` owns the form (parsing, formatting); this copy only keeps such photos out of Missing
+/// Photos ([`Photo::library_file`]), since this crate cannot depend on the engine.
+pub const REMOTE_PREFIX: &str = "bucket://";
+
+/// Whether `path` is a bucket location ([`REMOTE_PREFIX`]).
+pub fn is_remote_path(path: &str) -> bool {
+    path.starts_with(REMOTE_PREFIX)
 }
