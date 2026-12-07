@@ -372,6 +372,12 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                 ctx.request_repaint();
                 return started;
             }
+            if crate::bucket_control::handles(id, &params) {
+                // requests to a bucket and waits for its uploads: on a worker thread, answered when they end
+                let started = crate::bucket_control::ask(app, id, &params, req.reply.clone());
+                ctx.request_repaint();
+                return started;
+            }
             let r = app.run(id, params);
             ctx.request_repaint();
             wrap(r)

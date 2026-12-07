@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::{CommandSpec, bad, cmd, str_param};
 use crate::bucket::{BucketRef, BucketStore, Location, valid_prefix, valid_ref_id};
-use crate::{Result, Session};
+use crate::{EngineError, Result, Session};
 
 /// The most objects `bucket.list` and `bucket.add` take from one listing.
 const MAX_OBJECTS: usize = 10_000;
@@ -100,7 +100,11 @@ fn connect(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(w) = &r.write_profile {
         lightcraft_bucket::load_profile(Some(&file), w).map_err(|e| bad(C, format!("credentials (writeProfile): {e}")))?;
     }
-    let page = store.check_reference(&r).map_err(|e| bad(C, e))?;
+    // (listed already when a window checked it a moment ago, off its UI thread)
+    let (folders, objects) = match store.take_recent_check(&r) {
+        Some(seen) => seen,
+        None => store.check_reference(&r).map(|page| (page.common_prefixes.len(), page.objects.len())).map_err(|e| bad(C, e))?,
+    };
     let before = s.bucket_refs.clone();
     s.bucket_refs.retain(|o| o.id != r.id);
     s.bucket_refs.push(r.clone());
@@ -112,8 +116,8 @@ fn connect(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({
         "reference": r,
         "display": r.display(&r.prefix),
-        "folders": page.common_prefixes.len(),
-        "objects": page.objects.len(),
+        "folders": folders,
+        "objects": objects,
     }))
 }
 
@@ -249,100 +253,218 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
-    const C: &str = "bucket.add";
-    let store = store(s, C)?;
-    let r = reference(s, p, C)?;
-    let keys: Vec<String> = match p.get("keys") {
-        Some(Value::Array(a)) => a
-            .iter()
-            .map(|k| {
-                k.as_str()
-                    .map(|k| k.trim_start_matches('/').to_string())
-                    .filter(|k| !k.is_empty())
-                    .ok_or_else(|| bad(C, "`keys` must be object keys"))
-            })
-            .collect::<Result<_>>()?,
-        Some(_) => return Err(bad(C, "`keys` must be a list of object keys")),
-        None => {
-            let prefix = str_param(p, "prefix").map(|v| v.trim_start_matches('/').to_string()).unwrap_or_else(|| r.prefix.clone());
-            let recursive = p.get("recursive").and_then(Value::as_bool).unwrap_or(false);
-            let (page, truncated) = store.list_all(&r.id, &prefix, (!recursive).then_some('/'), MAX_OBJECTS).map_err(|e| bad(C, e))?;
-            if truncated {
-                return Err(bad(C, format!("more than {MAX_OBJECTS} objects under {}: add a narrower prefix", r.display(&prefix))));
-            }
-            page.objects.into_iter().map(|o| o.key).filter(|k| is_photo_key(k)).collect()
+    let mut job = BucketAdd::new(s, p)?;
+    job.prepare();
+    job.finish(s)
+}
+
+/// `bucket.add` in three steps, so a window can do the requests off its UI thread: [`BucketAdd::new`] checks the
+/// request and sets the import up (the session's thread, no request), [`BucketAdd::prepare`] lists the prefix when no
+/// keys were given and reads each object's description (any thread: it holds no session), and [`BucketAdd::finish`]
+/// adds the photos (the session's thread), answering what `bucket.add` answers. [`BucketAdd::abandon`]: another
+/// library was opened meanwhile. The `bucketAdd` row on the activity stack lasts from `new` to the end and stops it.
+pub struct BucketAdd {
+    store: Arc<BucketStore>,
+    r: BucketRef,
+    /// The keys asked for, or `None` to list `prefix`.
+    keys: Option<Vec<String>>,
+    prefix: String,
+    recursive: bool,
+    job: crate::import::ImportJob,
+    task: Option<crate::activity::TaskGuard>,
+    cancel: Arc<AtomicBool>,
+    /// The keys to add, once known, and the paths they are at.
+    listed: std::result::Result<Vec<String>, EngineError>,
+    import: Option<crate::import::Prepared>,
+}
+
+impl BucketAdd {
+    /// Check `p` (`bucket.add`'s params) and set the import up: no request yet.
+    pub fn new(s: &mut Session, p: &Value) -> Result<BucketAdd> {
+        const C: &str = "bucket.add";
+        let store = store(s, C)?;
+        let r = reference(s, p, C)?;
+        let keys: Option<Vec<String>> = match p.get("keys") {
+            Some(Value::Array(a)) => Some(
+                a.iter()
+                    .map(|k| {
+                        k.as_str()
+                            .map(|k| k.trim_start_matches('/').to_string())
+                            .filter(|k| !k.is_empty())
+                            .ok_or_else(|| bad(C, "`keys` must be object keys"))
+                    })
+                    .collect::<Result<_>>()?,
+            ),
+            Some(_) => return Err(bad(C, "`keys` must be a list of object keys")),
+            None => None,
+        };
+        let prefix = str_param(p, "prefix").map(|v| v.trim_start_matches('/').to_string()).unwrap_or_else(|| r.prefix.clone());
+        let recursive = p.get("recursive").and_then(Value::as_bool).unwrap_or(false);
+        let preset = match str_param(p, "preset").filter(|x| !x.is_empty()) {
+            Some(id) => Some(s.presets.iter().find(|x| x.id == id).cloned().ok_or_else(|| bad(C, format!("unknown preset `{id}`")))?),
+            None => None,
+        };
+        let keywords: Vec<String> =
+            p.get("keywords").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+        let opts = crate::import::ImportOptions { mode: crate::import::ImportMode::Add, preset, keywords, ..Default::default() };
+        let job = crate::import::ImportJob::new(s, opts)?;
+        let task = s.activity.start("bucketAdd", "Adding photos from a bucket", crate::activity::Cancel::Yes);
+        task.detail(&r.display(&r.prefix));
+        let cancel = task.cancel_flag().unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        Ok(BucketAdd { store, r, keys, prefix, recursive, job, task: Some(task), cancel, listed: Ok(Vec::new()), import: None })
+    }
+
+    /// The requests, on any thread: list the prefix (when no keys were given), then read what the import needs of
+    /// each object.
+    pub fn prepare(&mut self) {
+        const C: &str = "bucket.add";
+        let Some(task) = self.task.as_ref() else { return };
+        let keys = match self.keys.take() {
+            Some(k) => Ok(k),
+            None => self.store.list_all(&self.r.id, &self.prefix, (!self.recursive).then_some('/'), MAX_OBJECTS).map_err(|e| bad(C, e)).and_then(
+                |(page, truncated)| {
+                    if truncated {
+                        Err(bad(C, format!("more than {MAX_OBJECTS} objects under {}: add a narrower prefix", self.r.display(&self.prefix))))
+                    } else {
+                        Ok(page.objects.into_iter().map(|o| o.key).filter(|k| is_photo_key(k)).collect())
+                    }
+                },
+            ),
+        };
+        if let Ok(keys) = &keys
+            && !keys.is_empty()
+        {
+            let paths: Vec<String> = keys.iter().map(|k| Location::new(&self.r.id, k).to_path()).collect();
+            self.import = Some(crate::import::prepare_watched(&mut self.job, &paths, &self.cancel, &task.handle()));
         }
-    };
-    if keys.is_empty() {
-        return Ok(json!({"imported": [], "duplicates": [], "failed": [], "files": [], "routes": {}}));
+        self.listed = keys;
     }
-    let paths: Vec<String> = keys.iter().map(|k| Location::new(&r.id, k).to_path()).collect();
-    let preset = match str_param(p, "preset").filter(|x| !x.is_empty()) {
-        Some(id) => Some(s.presets.iter().find(|x| x.id == id).cloned().ok_or_else(|| bad(C, format!("unknown preset `{id}`")))?),
-        None => None,
-    };
-    let keywords: Vec<String> =
-        p.get("keywords").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
-    let opts = crate::import::ImportOptions { mode: crate::import::ImportMode::Add, preset, keywords, ..Default::default() };
-    let task = s.activity.start("bucketAdd", "Adding photos from a bucket", crate::activity::Cancel::Yes);
-    task.detail(&r.display(&r.prefix));
-    let cancel = task.cancel_flag().unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-    let undo0 = s.undo.len();
-    let report = crate::import::import_watched(s, &paths, &opts, &cancel, &task.handle())?;
-    let cancelled = cancel.load(Ordering::Relaxed);
-    drop(task);
-    let failed: Vec<Value> = report.failed.iter().map(|(path, e)| json!({"path": path, "location": store.display(path), "error": e})).collect();
-    let report_json = super::library::import::import_batch_done(s, report, None, None)?;
-    let imported: Vec<u64> = report_json["imported"].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
-    let n = s.undo.len().saturating_sub(undo0);
-    s.merge_undo(n, &format!("Add {} Photo{}", imported.len(), if imported.len() == 1 { "" } else { "s" }));
-    // as an import: the first new photo is selected
-    if let Some(f) = imported.first() {
-        s.selection = crate::Selection::single(PhotoId(*f));
+
+    /// The import goes no further (another library was opened meanwhile).
+    pub fn abandon(mut self) {
+        self.task = None;
     }
-    let by_path: std::collections::HashMap<String, u64> = s
-        .catalog
-        .photos()
-        .filter(|ph| !ph.deleted)
-        .filter_map(|ph| match &ph.source {
-            Source::File { path } => Some((path.clone(), ph.id.0)),
-            _ => None,
-        })
-        .collect();
-    let mut routes: std::collections::BTreeMap<&'static str, (u64, u64, u64)> = std::collections::BTreeMap::new();
-    let files: Vec<Value> = paths
-        .iter()
-        .zip(&keys)
-        .map(|(path, key)| {
-            let route = store.probe_route(path);
-            if let Some(rt) = &route {
-                let e = routes.entry(rt.route).or_default();
-                e.0 += 1;
-                e.1 += rt.bytes;
-                e.2 += rt.size;
-            }
-            json!({
-                "key": key,
-                "path": path,
-                "location": store.display(path),
-                "id": by_path.get(path),
-                "route": route.as_ref().map(|r| r.route),
-                "bytes": route.as_ref().map(|r| r.bytes),
-                "size": route.as_ref().map(|r| r.size),
+
+    /// Add the photos, on the session's thread: `bucket.add`'s answer.
+    pub fn finish(mut self, s: &mut Session) -> Result<Value> {
+        let store = self.store.clone();
+        let keys = std::mem::replace(&mut self.listed, Ok(Vec::new()))?;
+        let Some(prepared) = self.import.take() else {
+            self.task = None;
+            return Ok(json!({"imported": [], "duplicates": [], "failed": [], "files": [], "routes": {}}));
+        };
+        let paths: Vec<String> = keys.iter().map(|k| Location::new(&self.r.id, k).to_path()).collect();
+        let undo0 = s.undo.len();
+        let report = crate::import::commit_job(s, &mut self.job, prepared);
+        let cancelled = self.cancel.load(Ordering::Relaxed);
+        self.task = None;
+        let report = report?;
+        let failed: Vec<Value> = report.failed.iter().map(|(path, e)| json!({"path": path, "location": store.display(path), "error": e})).collect();
+        let report_json = super::library::import::import_batch_done(s, report, None, None)?;
+        let imported: Vec<u64> = report_json["imported"].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
+        let n = s.undo.len().saturating_sub(undo0);
+        s.merge_undo(n, &format!("Add {} Photo{}", imported.len(), if imported.len() == 1 { "" } else { "s" }));
+        // as an import: the first new photo is selected
+        if let Some(f) = imported.first() {
+            s.selection = crate::Selection::single(PhotoId(*f));
+        }
+        let by_path = photos_by_path(s);
+        let mut routes: std::collections::BTreeMap<&'static str, (u64, u64, u64)> = std::collections::BTreeMap::new();
+        let files: Vec<Value> = paths
+            .iter()
+            .zip(&keys)
+            .map(|(path, key)| {
+                let route = store.probe_route(path);
+                if let Some(rt) = &route {
+                    let e = routes.entry(rt.route).or_default();
+                    e.0 += 1;
+                    e.1 += rt.bytes;
+                    e.2 += rt.size;
+                }
+                json!({
+                    "key": key,
+                    "path": path,
+                    "location": store.display(path),
+                    "id": by_path.get(path).map(|i| i.0),
+                    "route": route.as_ref().map(|r| r.route),
+                    "bytes": route.as_ref().map(|r| r.bytes),
+                    "size": route.as_ref().map(|r| r.size),
+                })
             })
-        })
-        .collect();
-    let routes: serde_json::Map<String, Value> =
-        routes.into_iter().map(|(k, (files, bytes, size))| (k.to_string(), json!({"files": files, "bytes": bytes, "objectBytes": size}))).collect();
-    Ok(json!({
-        "imported": imported,
-        "duplicates": report_json["duplicates"],
-        "restored": report_json.get("restored").cloned().unwrap_or(json!([])),
-        "failed": failed,
-        "files": files,
-        "routes": routes,
-        "cancelled": cancelled,
-    }))
+            .collect();
+        let routes: serde_json::Map<String, Value> = routes
+            .into_iter()
+            .map(|(k, (files, bytes, size))| (k.to_string(), json!({"files": files, "bytes": bytes, "objectBytes": size})))
+            .collect();
+        Ok(json!({
+            "imported": imported,
+            "duplicates": report_json["duplicates"],
+            "restored": report_json.get("restored").cloned().unwrap_or(json!([])),
+            "failed": failed,
+            "files": files,
+            "routes": routes,
+            "cancelled": cancelled,
+        }))
+    }
+}
+
+/// `bucket.fetch` in three steps, so a window can download off its UI thread: [`BucketFetch::new`] picks the photos
+/// (the session's thread), [`BucketFetch::run`] downloads (any thread), [`BucketFetch::finish`] answers (the session's
+/// thread). The `bucketFetch` row on the activity stack stops it.
+pub struct BucketFetch {
+    store: Arc<BucketStore>,
+    inside: Vec<(PhotoId, String)>,
+    outside: Vec<u64>,
+    task: Option<crate::activity::TaskGuard>,
+    cancel: Arc<AtomicBool>,
+    fetched: Vec<Value>,
+    local: Vec<u64>,
+    failed: Vec<Value>,
+}
+
+impl BucketFetch {
+    pub fn new(s: &mut Session, p: &Value) -> Result<BucketFetch> {
+        const C: &str = "bucket.fetch";
+        let store = store(s, C)?;
+        let (inside, outside) = bucket_targets(s, p)?;
+        let task = s.activity.start("bucketFetch", "Downloading originals", crate::activity::Cancel::Yes);
+        let cancel = task.cancel_flag().unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        Ok(BucketFetch { store, inside, outside, task: Some(task), cancel, fetched: Vec::new(), local: Vec::new(), failed: Vec::new() })
+    }
+
+    /// The downloads, on any thread.
+    pub fn run(&mut self) {
+        let Some(task) = self.task.as_ref() else { return };
+        let n = self.inside.len() as u64;
+        for (i, (id, path)) in self.inside.iter().enumerate() {
+            if self.cancel.load(Ordering::Relaxed) {
+                self.failed.push(json!({"id": id.0, "error": crate::bucket::BUCKET_CANCELLED}));
+                continue;
+            }
+            task.progress(i as u64, n);
+            if self.store.is_local(path) {
+                self.local.push(id.0);
+                continue;
+            }
+            let start = web_time::Instant::now();
+            match self.store.fetch(path) {
+                Ok((file, _lease)) => {
+                    let bytes = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+                    self.fetched.push(json!({"id": id.0, "bytes": bytes, "ms": start.elapsed().as_millis() as u64}));
+                }
+                Err(e) => self.failed.push(json!({"id": id.0, "error": e})),
+            }
+        }
+    }
+
+    /// `bucket.fetch`'s answer, on the session's thread.
+    pub fn finish(mut self, s: &mut Session) -> Value {
+        self.task = None;
+        // (what the availability probe answered for them is stale now)
+        let probe = s.media.availability.probe();
+        s.media.availability.set_probe(probe);
+        json!({"fetched": self.fetched, "alreadyLocal": self.local, "failed": self.failed, "notInBucket": self.outside})
+    }
 }
 
 /// What undoing `bucket.import` does, said in its result.
@@ -789,6 +911,24 @@ impl UploadImport {
     }
 }
 
+/// `bucket.import`'s answer once its uploads were waited for elsewhere (a window waits off its UI thread): `finished`,
+/// the import's report, and each file's upload as it is now.
+pub fn import_waited(s: &Session, result: &mut Value, finished: bool) {
+    let Some(uploads) = s.bucket_uploads.as_ref() else { return };
+    let batch = result["uploads"]["batch"].as_str().unwrap_or_default().to_string();
+    result["uploads"]["finished"] = json!(finished);
+    result["uploads"]["report"] = json!(uploads.reports().into_iter().rev().find(|b| b.batch == batch));
+    for f in result["files"].as_array_mut().into_iter().flatten() {
+        let Some(path) = f["path"].as_str().map(str::to_string) else { continue };
+        let was = f["upload"]["state"].as_str().unwrap_or_default().to_string();
+        f["upload"] = match uploads.state_of(&path) {
+            Some(st) => serde_json::to_value(&st).unwrap_or_default(),
+            None if matches!(was.as_str(), "duplicate" | "notImported" | "inBucket") => continue,
+            None => json!({"state": "inBucket"}),
+        };
+    }
+}
+
 fn uploads_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "bucket.uploads";
     let store = store(s, C)?;
@@ -865,37 +1005,9 @@ fn status(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn fetch(s: &mut Session, p: &Value) -> Result<Value> {
-    const C: &str = "bucket.fetch";
-    let store = store(s, C)?;
-    let (inside, outside) = bucket_targets(s, p)?;
-    let task = s.activity.start("bucketFetch", "Downloading originals", crate::activity::Cancel::Yes);
-    let cancel = task.cancel_flag().unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-    let mut fetched = Vec::new();
-    let mut local = Vec::new();
-    let mut failed = Vec::new();
-    for (i, (id, path)) in inside.iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            failed.push(json!({"id": id.0, "error": crate::bucket::BUCKET_CANCELLED}));
-            continue;
-        }
-        task.progress(i as u64, inside.len() as u64);
-        if store.is_local(path) {
-            local.push(id.0);
-            continue;
-        }
-        let start = web_time::Instant::now();
-        match store.fetch(path) {
-            Ok((file, _lease)) => {
-                let bytes = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
-                fetched.push(json!({"id": id.0, "bytes": bytes, "ms": start.elapsed().as_millis() as u64}));
-            }
-            Err(e) => failed.push(json!({"id": id.0, "error": e})),
-        }
-    }
-    // (what the availability probe answered for them is stale now)
-    let probe = s.media.availability.probe();
-    s.media.availability.set_probe(probe);
-    Ok(json!({"fetched": fetched, "alreadyLocal": local, "failed": failed, "notInBucket": outside}))
+    let mut job = BucketFetch::new(s, p)?;
+    job.run();
+    Ok(job.finish(s))
 }
 
 fn evict(s: &mut Session, p: &Value) -> Result<Value> {

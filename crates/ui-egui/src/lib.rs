@@ -19,6 +19,7 @@ pub const UPDATE_APP: craft_update::app::App = craft_update::app::App {
 pub mod agents;
 pub mod brush_live;
 pub mod bucket;
+mod bucket_control;
 pub mod canvas_keys;
 pub mod channel;
 mod command_error;

@@ -1371,6 +1371,11 @@ fn ui_commands_8(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
             Ok(Value::Null)
         }
         "dialog.allMetadata" => {
+            // an original only in its bucket is downloaded first, off the UI thread (with its row on the activity
+            // stack), and the dialog opens when it is here
+            if crate::bucket::download_then(app, _ctx, p, "dialog.allMetadata") {
+                return Some(Ok(json!({"downloading": true})));
+            }
             let r = match app.session.execute("photo.allMetadata", p) {
                 Ok(r) => r,
                 Err(e) => return Some(Err(e.to_string())),

@@ -287,6 +287,44 @@ pub(crate) fn download(app: &mut LightcraftApp, ctx: &egui::Context, ids: &[Phot
     }
 }
 
+/// When the photo `p` names (`id`, else the active one) is in a bucket and its original isn't on this computer:
+/// download it on a worker thread (its `bucketDownload` row on the activity stack cancels it), then run `then` with `p`
+/// again on the UI thread. Whether it did (then `then` must not run now: it would download on the UI thread).
+pub(crate) fn download_then(app: &mut LightcraftApp, _ctx: &egui::Context, p: &serde_json::Value, then: &'static str) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let id = p.get("id").and_then(serde_json::Value::as_u64).map(PhotoId).or_else(|| app.session.active());
+        let Some(path) = id.and_then(|id| app.session.catalog.photo(id)).and_then(|p| path_of(p)).map(str::to_string) else { return false };
+        let Some(store) = app.session.bucket.clone() else { return false };
+        if store.is_local(&path) {
+            return false;
+        }
+        if let Some(r) = ref_of(&path) {
+            store.try_again(r);
+        }
+        let p = p.clone();
+        let work = move || store.fetch(&path).map(|_| ());
+        let done = move |app: &mut LightcraftApp, ctx: &egui::Context, r: Result<(), String>| match r {
+            Ok(()) => {
+                originals_changed(app);
+                if let Err(e) = app.run(then, p) {
+                    app.toast(ctx, e);
+                }
+            }
+            Err(e) => app.toast(ctx, error_text(&e)),
+        };
+        if let Err(e) = crate::tasks::spawn(app, crate::i18n::tr("Downloading originals"), None, work, done) {
+            app.toast(_ctx, e);
+        }
+        true
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (app, p, then);
+        false
+    }
+}
+
 /// The cached originals came or went: what the availability probe answered for them is stale (as `bucket.fetch` and
 /// `bucket.evict` do), so the loupe renders from the original or the Smart Preview as it now should.
 pub(crate) fn originals_changed(app: &mut LightcraftApp) {

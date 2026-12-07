@@ -261,6 +261,13 @@ pub struct BucketStore {
     unapproved: RwLock<Vec<String>>,
     /// Originals waiting for their upload ([`super::pending`]).
     pending: RwLock<PendingState>,
+    /// References checked lately ([`Self::take_recent_check`]).
+    checked: Mutex<HashMap<String, (Instant, usize, usize)>>,
+}
+
+/// What a check of a reference is remembered by: its id, read profile (which names the bucket) and prefix.
+fn check_key(r: &BucketRef) -> String {
+    format!("{}\n{}\n{}", r.id, r.read_profile.trim(), r.prefix)
 }
 
 /// A download's place in [`BucketStore::inflight`]: one download per photo at a time. The entry goes when the last
@@ -324,6 +331,7 @@ impl BucketStore {
             credentials: Mutex::new(None),
             unapproved: RwLock::new(Vec::new()),
             pending: RwLock::new(PendingState::default()),
+            checked: Mutex::new(HashMap::new()),
         }
     }
 
@@ -532,10 +540,21 @@ impl BucketStore {
     pub fn check_reference(&self, r: &BucketRef) -> Result<ListPage, String> {
         let connector = self.connector.read().unwrap_or_else(PoisonError::into_inner).clone();
         let client = connector(r, &self.counters).map_err(|e| sanitize(&e))?;
-        self.labelled("list", || client.list(&r.prefix, Some('/'), None)).map_err(|e| match Failure::of(e) {
+        let page = self.labelled("list", || client.list(&r.prefix, Some('/'), None)).map_err(|e| match Failure::of(e) {
             Failure::Offline => BUCKET_OFFLINE.to_string(),
             f => f.text(&r.display(&r.prefix)),
-        })
+        })?;
+        lock(&self.checked).insert(check_key(r), (Instant::now(), page.common_prefixes.len(), page.objects.len()));
+        Ok(page)
+    }
+
+    /// A check of `r` ([`Self::check_reference`], with its read profile, bucket and prefix) that succeeded in the last
+    /// two minutes, taken (once): its folders and objects. `bucket.connect` uses it instead of listing again, so a
+    /// window that checked off its UI thread doesn't list on it.
+    pub fn take_recent_check(&self, r: &BucketRef) -> Option<(usize, usize)> {
+        let mut c = lock(&self.checked);
+        c.retain(|_, (at, _, _)| at.elapsed() < Duration::from_secs(120));
+        c.remove(&check_key(r)).map(|(_, f, o)| (f, o))
     }
 
     /// Downloads in flight or waited on (tests: none is left behind).

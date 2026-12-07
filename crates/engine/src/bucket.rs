@@ -38,7 +38,7 @@ mod uploads;
 
 /// `bucket.import` in steps, for a window that reads the files off its UI thread.
 #[cfg(not(target_arch = "wasm32"))]
-pub use crate::cmd::bucket::UploadImport;
+pub use crate::cmd::bucket::{BucketAdd, BucketFetch, UploadImport, import_waited};
 #[cfg(not(target_arch = "wasm32"))]
 pub use cache::{Destination, Pin};
 #[cfg(not(target_arch = "wasm32"))]

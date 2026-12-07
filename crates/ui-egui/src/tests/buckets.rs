@@ -285,3 +285,54 @@ fn the_filter_tells_photos_in_a_bucket_from_the_others() {
     run(h, "library.filter", json!({"inBucket": null}));
     assert_eq!(h.app.session.visible_cloned().len(), 2);
 }
+
+/// Requests to a bucket never hold the window (review finding 3): from the control channel `bucket.fetch`,
+/// `bucket.add` and `bucket.uploads {wait}` answer once their work is done on a worker while frames keep running;
+/// and All Metadata of a photo whose original is only in the bucket downloads it off the UI thread first.
+#[test]
+fn requests_to_a_bucket_never_hold_the_window() {
+    let mut r = rig("no-ui-wait", &["a.png", "b.png", "c.png"], &["a.png"], false);
+    let ids = photos(&r.h);
+    // a download held by the bucket: the request is answered later, and frames run meanwhile
+    r.fake.hold_downloads.store(true, Ordering::Relaxed);
+    let rx = r.h.send("engine.execute", json!({"command": "bucket.fetch", "params": {"ids": [ids[0].0]}})).unwrap();
+    let t0 = std::time::Instant::now();
+    let mut frames = 0;
+    while frames < 30 && t0.elapsed() < T {
+        r.h.step();
+        frames += 1;
+        assert!(rx.try_recv().is_err(), "not answered while the bucket holds it");
+    }
+    assert_eq!(frames, 30, "the window kept running frames");
+    r.fake.hold_downloads.store(false, Ordering::Relaxed);
+    let t0 = std::time::Instant::now();
+    let answer = loop {
+        r.h.step();
+        if let Ok(v) = rx.try_recv() {
+            break v;
+        }
+        assert!(t0.elapsed() < T, "answered once the download ends");
+    };
+    assert_eq!(answer["result"]["fetched"].as_array().map(Vec::len), Some(1), "{answer}");
+
+    // bucket.add lists and reads off the UI thread, and answers as the engine does
+    let added = r.h.request("engine.execute", json!({"command": "bucket.add", "params": {"ref": "main", "keys": ["b.png"]}}), T);
+    assert_eq!(added["result"]["imported"].as_array().map(Vec::len), Some(1), "{added}");
+    let waited = r.h.request("engine.execute", json!({"command": "bucket.uploads", "params": {"wait": true, "timeoutS": 5}}), T);
+    assert_eq!(waited["result"]["finished"], true, "{waited}");
+
+    // All Metadata of a photo only in the bucket: downloaded on a worker, then the dialog
+    crate::bucket::originals_changed(&mut r.h.app);
+    run(&mut r.h, "bucket.evict", json!({}));
+    run(&mut r.h, "library.select", json!({"ids": [ids[0].0]}));
+    r.fake.clear_calls();
+    r.fake.hold_downloads.store(true, Ordering::Relaxed);
+    let opened = run(&mut r.h, "dialog.allMetadata", json!({}));
+    assert_eq!(opened["downloading"], true, "{opened}");
+    assert!(r.h.app.ui.dialog.is_none(), "no dialog until the original is here");
+    r.fake.hold_downloads.store(false, Ordering::Relaxed);
+    assert!(r.h.step_until(T, |h| matches!(h.app.ui.dialog, Some(crate::state::Dialog::AllMetadata { .. }))), "the dialog opens once it is here");
+    r.h.app.ui.dialog = None;
+
+    // (Connect's single listing is the engine's: `bucket.connect` after a check takes it, see the engine's tests)
+}

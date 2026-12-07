@@ -604,3 +604,22 @@ fn a_reference_from_a_library_waits_for_this_computers_approval() {
     u.open_library(r.lib.join("Library"), false).unwrap();
     assert!(u.bucket_unapproved.is_empty(), "{:?}", u.bucket_unapproved);
 }
+
+/// `bucket.connect` right after a window checked the reference off its UI thread doesn't list the bucket again (on
+/// the window's thread); once the check is used, or two minutes on, it lists.
+#[test]
+fn connect_after_a_check_lists_the_bucket_once() {
+    let mut r = rig("connect-once");
+    let creds = r.lib.join("credentials");
+    std::fs::write(&creds, "[test]\nprovider = s3\nregion = us-east-1\nbucket = photos-1\nkey_id = k\nsecret = s\n").unwrap();
+    r.store.set_credentials_file(creds);
+    r.store.set_connector(r.fake.connector());
+    let checked =
+        BucketRef { id: "second".into(), provider: "s3".into(), bucket: "photos-1".into(), read_profile: "test".into(), ..Default::default() };
+    r.store.check_reference(&checked).unwrap();
+    r.fake.clear_calls();
+    r.s.execute("bucket.connect", &json!({"id": "second", "readProfile": "test"})).unwrap();
+    assert!(r.fake.calls().is_empty(), "{:?}", r.fake.calls());
+    r.s.execute("bucket.connect", &json!({"id": "second", "readProfile": "test"})).unwrap();
+    assert_eq!(r.fake.calls().len(), 1, "a check is used once");
+}
