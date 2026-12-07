@@ -21,6 +21,34 @@ pub fn import_with(s: &mut Session, paths: &[String], opts: &ImportOptions) -> c
     commit_prepared(s, &job.opts, &job.now, prepared)
 }
 
+/// [`import_with`] that stops before the next file once `cancel` is set and reports `(done, total)` files to `task`
+/// while the files are read (every 100 ms, from another thread).
+pub fn import_watched(
+    s: &mut Session,
+    paths: &[String],
+    opts: &ImportOptions,
+    cancel: &std::sync::atomic::AtomicBool,
+    task: &crate::activity::TaskHandle,
+) -> crate::Result<ImportReport> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut job = ImportJob::new(s, opts.clone())?;
+    let (done, total) = (job.done.clone(), job.total.clone());
+    let finished = std::sync::atomic::AtomicBool::new(false);
+    let prepared = std::thread::scope(|sc| {
+        sc.spawn(|| {
+            while !finished.load(Relaxed) {
+                task.progress(done.load(Relaxed) as u64, total.load(Relaxed) as u64);
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        });
+        let r = job.prepare(paths, cancel);
+        finished.store(true, Relaxed);
+        r
+    });
+    s.import_probes.extend(std::mem::take(&mut job.cache));
+    commit_prepared(s, &job.opts, &job.now, prepared)
+}
+
 /// Everything the file-system half of an import needs, detached from the session so it can run
 /// on another thread (a network share or a card can take minutes). Built by [`ImportJob::new`];
 /// [`ImportJob::prepare`] may be called for several batches in turn (renamed copies keep counting,
@@ -237,12 +265,19 @@ impl ImportJob {
         let fresh = opts.on_deleted == OnDeleted::Fresh;
         // browsing (Local, added where it is) may leave a file unhashed; anything that copies, backs up or joins the
         // library reads and hashes every file
-        let probe = match (s.media.header_probe.clone(), s.media.file_probe.clone()) {
-            (Some(header), Some(whole)) if opts.local && mode == ImportMode::Add && backup_root.is_none() => {
-                Some(std::sync::Arc::new(move |path: &str| header(path).unwrap_or_else(|| whole(path))) as crate::media::FileProbe)
-            }
-            (_, whole) => whole,
-        };
+        // An original in a bucket is always described from part of it first when it is added where it is (adopting a
+        // bucket): reading it whole is a download (`bucket::BucketStore::ranged_probe`).
+        let probe =
+            match (s.media.header_probe.clone(), s.media.file_probe.clone()) {
+                (Some(header), Some(whole)) if opts.local && mode == ImportMode::Add && backup_root.is_none() => {
+                    Some(std::sync::Arc::new(move |path: &str| header(path).unwrap_or_else(|| whole(path))) as crate::media::FileProbe)
+                }
+                (Some(header), Some(whole)) if mode == ImportMode::Add && backup_root.is_none() => Some(std::sync::Arc::new(move |path: &str| {
+                    if crate::bucket::is_bucket_path(path) { header(path).unwrap_or_else(|| whole(path)) } else { whole(path) }
+                })
+                    as crate::media::FileProbe),
+                (_, whole) => whole,
+            };
         Ok(ImportJob {
             seq: Some(opts.rename_start.max(1)),
             opts,

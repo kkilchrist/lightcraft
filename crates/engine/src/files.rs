@@ -38,7 +38,7 @@ pub(crate) use preview::decode_raw_preview;
 pub use preview::{
     PreviewRead, embedded_preview_srgb, fs_preview_loader, load_embedded_preview, preview_loader_over, preview_window, preview_window_of,
 };
-pub use probe::{embedded_lens, probe_bytes};
+pub use probe::{embedded_lens, planned_header_probe, probe_bytes};
 #[cfg(test)]
 use probe::{meta_of, preview_reason};
 

@@ -1,0 +1,875 @@
+//! The engine's side of the bucket: the references in use, what is known of their objects (sizes and ETags from
+//! listings and `HEAD`), the local cache of originals, reachability, downloads, ranged reads and the ranged header
+//! probe. One [`BucketStore`] per session, shared (`Arc`) with the file hooks, which run on render and import
+//! threads.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::time::{Duration, Instant};
+
+use lightcraft_bucket::{Counters, Error, ListPage};
+use serde::Serialize;
+
+use super::cache::{Cache, DEFAULT_LIMIT_MB, Pin};
+use super::object_store::{Connector, ObjectStore, default_connector};
+use super::{BUCKET_CANCELLED, BUCKET_OFFLINE, BUCKET_REMOTE, BucketRef, Location};
+use crate::activity::{Activity, Cancel, Unit};
+use crate::media::{ProbeInfo, RangeFile};
+
+/// How long a reference that was found unreachable is not asked again: loads fail at once with [`BUCKET_OFFLINE`]
+/// meanwhile, so a grid of remote photos doesn't wait out one timeout per cell. The next request after it goes out.
+pub const OFFLINE_BACKOFF: Duration = Duration::from_secs(15);
+
+/// Ranged reads of an object not in the cache are made in aligned blocks of this size, kept for the life of the open
+/// file, so the many small reads of a header parser become a few requests.
+pub const BLOCK: u64 = 256 * 1024;
+
+/// A ranged read in the background may fetch at most this share (in percent) of an object: past it the read fails
+/// with [`BUCKET_REMOTE`]. A reader that falls back to the whole file (an embedded preview the header can't locate)
+/// would otherwise download the original block by block.
+const BACKGROUND_SHARE_PCT: u64 = 75;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What is known of an object.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObjectInfo {
+    pub size: u64,
+    /// Without quotes; empty when the service gave none.
+    pub etag: String,
+    pub last_modified: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Where a photo's original is, for the badges and `bucket.status`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub enum BucketState {
+    /// In the local cache.
+    Local,
+    /// In the bucket only.
+    Remote,
+    /// Being downloaded into the cache: bytes done of total (0: not known yet).
+    Downloading { done: u64, total: u64 },
+    /// In the cache only, waiting for the uploader (pinned).
+    PendingUpload,
+    /// Being uploaded by the uploader.
+    Uploading { done: u64, total: u64 },
+    /// Not in the cache, and the last request to its bucket found it unreachable.
+    Unreachable,
+}
+
+/// How the ranged header probe (or the whole-file probe) described a file at import.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeRoute {
+    /// `header` (a HEIF's boxes), `planned` (a raw's headers, ranges named by `lightcraft_raw::sparse::header_plan`) or
+    /// `whole` (the original downloaded into the cache, or read from it).
+    pub route: &'static str,
+    /// Bytes fetched from the bucket for it (0 for a whole-file probe of an original already cached).
+    pub bytes: u64,
+    /// The object's size.
+    pub size: u64,
+}
+
+/// Totals of the ranged reads under one label (`thumbnail:arw`, `preview:raf`, `probe:hif`…).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RangedTally {
+    /// Objects opened for ranged reads.
+    pub opens: u64,
+    /// Range requests made.
+    pub requests: u64,
+    /// Bytes they fetched.
+    pub bytes_fetched: u64,
+    /// The sizes of the objects opened, added up (what reading them whole would have cost).
+    pub object_bytes: u64,
+}
+
+/// The cache as `bucket.cache` reports it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheReport {
+    /// The cache folder (`None`: no cache folder is known on this machine).
+    pub dir: Option<String>,
+    pub limit_bytes: u64,
+    pub used_bytes: u64,
+    pub files: usize,
+    /// Of them, pinned (waiting for their upload: never evicted).
+    pub pinned: usize,
+}
+
+/// The uploader's queue (not part of this module): registered with [`BucketStore::register_upload_queue`], it tells
+/// the store which photos it is uploading, and is handed the pinned originals the cache found waiting
+/// ([`BucketStore::pending_uploads`]) when it registers, so uploads resume after a restart.
+pub trait UploadQueue: Send + Sync {
+    /// Upload progress of the photo at `path` (`bucket://…`), while it is being uploaded: bytes done and total.
+    fn progress(&self, path: &str) -> Option<(u64, u64)>;
+    /// The originals waiting for their upload (pinned [`Pin::PendingUpload`] in the cache), by catalog path.
+    fn resume(&self, pending: Vec<String>);
+}
+
+/// One bucket reference in use.
+struct Remote {
+    reference: BucketRef,
+    client: Mutex<Option<Arc<dyn ObjectStore>>>,
+    objects: RwLock<HashMap<String, ObjectInfo>>,
+    /// Until when requests are not made (see [`OFFLINE_BACKOFF`]).
+    down_until: Mutex<Option<Instant>>,
+    /// The last request found the bucket unreachable (cleared by the next one that reaches it).
+    unreachable: AtomicBool,
+}
+
+impl Remote {
+    fn new(reference: BucketRef) -> Remote {
+        Remote {
+            reference,
+            client: Mutex::new(None),
+            objects: RwLock::new(HashMap::new()),
+            down_until: Mutex::new(None),
+            unreachable: AtomicBool::new(false),
+        }
+    }
+
+    fn known(&self, key: &str) -> Option<ObjectInfo> {
+        self.objects.read().unwrap_or_else(PoisonError::into_inner).get(key).cloned()
+    }
+
+    fn learn(&self, key: &str, info: ObjectInfo) {
+        self.objects.write().unwrap_or_else(PoisonError::into_inner).insert(key.to_string(), info);
+    }
+
+    fn forget(&self, key: &str) {
+        self.objects.write().unwrap_or_else(PoisonError::into_inner).remove(key);
+    }
+}
+
+/// Why a request failed, before it is worded.
+#[derive(Debug)]
+pub(crate) enum Failure {
+    Offline,
+    Missing,
+    /// The object changed (its ETag) while it was being read.
+    Changed,
+    Cancelled,
+    Other(String),
+}
+
+impl Failure {
+    fn of(e: Error) -> Failure {
+        match e {
+            Error::Offline(_) | Error::Connection(_) => Failure::Offline,
+            Error::NotFound { .. } => Failure::Missing,
+            Error::PreconditionFailed { .. } => Failure::Changed,
+            Error::Cancelled => Failure::Cancelled,
+            e => Failure::Other(sanitize(&e.to_string())),
+        }
+    }
+
+    /// For people: the sentinels as they are, anything else with the photo's location as people see it.
+    fn text(&self, shown: &str) -> String {
+        match self {
+            Failure::Offline => BUCKET_OFFLINE.to_string(),
+            Failure::Cancelled => BUCKET_CANCELLED.to_string(),
+            Failure::Missing => format!("{shown}: no such object in the bucket"),
+            Failure::Changed => format!("{shown}: the object changed in the bucket while it was being read"),
+            Failure::Other(e) => format!("{shown}: {e}"),
+        }
+    }
+}
+
+/// `text` cut before anything that could be part of a signature or credential (the client never puts one in an
+/// error, but a service's message is quoted as it came).
+pub(crate) fn sanitize(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let cut = ["authorization", "x-amz-signature", "signature=", "x-amz-credential", "x-amz-security-token", "secret"]
+        .iter()
+        .filter_map(|m| lower.find(m))
+        .min();
+    match cut {
+        Some(at) => format!("{}[…]", text.get(..at).unwrap_or("")),
+        None => text.to_string(),
+    }
+}
+
+thread_local! {
+    /// The label of this thread's bucket requests (see [`BucketStore::labelled`]).
+    static LABEL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+fn current_label() -> String {
+    LABEL.with(|l| l.borrow().clone()).unwrap_or_else(|| "other".into())
+}
+
+/// The session's bucket state. See the module docs.
+pub struct BucketStore {
+    refs: RwLock<HashMap<String, Arc<Remote>>>,
+    connector: RwLock<Connector>,
+    cache: Mutex<Cache>,
+    counters: Arc<Counters>,
+    activity: Activity,
+    /// Downloads in flight: bytes done and total, by catalog path.
+    downloads: Mutex<HashMap<String, (u64, u64)>>,
+    /// One download per photo at a time: a second load waits for the first and then finds the file cached.
+    inflight: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    ranged: Mutex<BTreeMap<String, RangedTally>>,
+    routes: Mutex<HashMap<String, ProbeRoute>>,
+    backoff: Mutex<Duration>,
+    uploads: Mutex<Option<Arc<dyn UploadQueue>>>,
+    /// The credentials file in use instead of [`super::credentials_path`] (tests, scripts that pass one).
+    credentials: Mutex<Option<PathBuf>>,
+}
+
+/// A cached original held open by a load: it is not evicted until this drops.
+pub struct Lease {
+    store: Arc<BucketStore>,
+    path: String,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        lock(&self.store.cache).release(&self.path);
+    }
+}
+
+impl BucketStore {
+    /// A store reporting its downloads on `activity`, reaching buckets through the credentials file.
+    pub fn new(activity: Activity) -> BucketStore {
+        BucketStore::with_connector(activity, default_connector())
+    }
+
+    pub fn with_connector(activity: Activity, connector: Connector) -> BucketStore {
+        let mut cache = Cache::default();
+        cache.set_limit(DEFAULT_LIMIT_MB.saturating_mul(1 << 20));
+        BucketStore {
+            refs: RwLock::new(HashMap::new()),
+            connector: RwLock::new(connector),
+            cache: Mutex::new(cache),
+            counters: Arc::new(Counters::new()),
+            activity,
+            downloads: Mutex::new(HashMap::new()),
+            inflight: Mutex::new(HashMap::new()),
+            ranged: Mutex::new(BTreeMap::new()),
+            routes: Mutex::new(HashMap::new()),
+            backoff: Mutex::new(OFFLINE_BACKOFF),
+            uploads: Mutex::new(None),
+            credentials: Mutex::new(None),
+        }
+    }
+
+    /// Replace how references are reached (tests: an in-memory bucket). Connections made before are dropped.
+    pub fn set_connector(&self, connector: Connector) {
+        *self.connector.write().unwrap_or_else(PoisonError::into_inner) = connector;
+        for r in self.refs.read().unwrap_or_else(PoisonError::into_inner).values() {
+            *lock(&r.client) = None;
+        }
+    }
+
+    /// Read credentials from `file` instead of [`super::credentials_path`]: the connector reaches buckets with its
+    /// profiles from now on (replace it after this to use another).
+    pub fn set_credentials_file(&self, file: PathBuf) {
+        *lock(&self.credentials) = Some(file.clone());
+        self.set_connector(super::object_store::connector_with_file(Some(file)));
+    }
+
+    /// The credentials file the store reads: the one set, else [`super::credentials_path`].
+    pub fn credentials_file(&self) -> Option<PathBuf> {
+        lock(&self.credentials).clone().or_else(super::credentials_path)
+    }
+
+    /// How long an unreachable bucket is left alone ([`OFFLINE_BACKOFF`]; tests shorten it).
+    pub fn set_backoff(&self, d: Duration) {
+        *lock(&self.backoff) = d;
+    }
+
+    pub fn counters(&self) -> &Arc<Counters> {
+        &self.counters
+    }
+
+    /// Use `refs` (a library was opened, a reference added or removed). A reference that did not change keeps what is
+    /// known of its objects and its connection.
+    pub fn set_references(&self, refs: &[BucketRef]) {
+        let mut map = self.refs.write().unwrap_or_else(PoisonError::into_inner);
+        let old = std::mem::take(&mut *map);
+        for r in refs {
+            let kept = old.get(&r.id).filter(|o| o.reference == *r).cloned();
+            map.insert(r.id.clone(), kept.unwrap_or_else(|| Arc::new(Remote::new(r.clone()))));
+        }
+    }
+
+    pub fn references(&self) -> Vec<BucketRef> {
+        let mut v: Vec<BucketRef> = self.refs.read().unwrap_or_else(PoisonError::into_inner).values().map(|r| r.reference.clone()).collect();
+        v.sort_by(|a, b| a.id.cmp(&b.id));
+        v
+    }
+
+    /// Use the cache folder `dir` (`None`: none known; nothing is cached) and a limit of `limit_mb` MB.
+    pub fn configure_cache(&self, dir: Option<PathBuf>, limit_mb: u64) {
+        let mut c = lock(&self.cache);
+        c.set_limit(limit_mb.saturating_mul(1 << 20));
+        if let Some(d) = dir {
+            c.open(d);
+        }
+        let _ = c.evict_to_limit("");
+        c.save();
+    }
+
+    fn remote(&self, id: &str) -> Result<Arc<Remote>, String> {
+        self.refs
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+            .cloned()
+            .ok_or_else(|| format!("this library has no bucket reference `{id}` (bucket.references lists them)"))
+    }
+
+    /// `path` as people see it (`s3://bucket/key`).
+    pub fn display(&self, path: &str) -> String {
+        super::display_path(&self.references(), path)
+    }
+
+    /// Run `f` with this thread's bucket requests labelled `label` (for `bucket.stats`).
+    pub fn labelled<R>(&self, label: &str, f: impl FnOnce() -> R) -> R {
+        let _scope = self.counters.scope(label);
+        let was = LABEL.with(|l| l.replace(Some(label.to_string())));
+        let r = f();
+        LABEL.with(|l| *l.borrow_mut() = was);
+        r
+    }
+
+    /// One request to `remote`'s bucket: refused at once while it is in its backoff; an unreachable answer starts one.
+    fn call<T>(&self, remote: &Remote, f: impl FnOnce(&dyn ObjectStore) -> Result<T, Error>) -> Result<T, Failure> {
+        if lock(&remote.down_until).is_some_and(|t| Instant::now() < t) {
+            return Err(Failure::Offline);
+        }
+        let client = {
+            let mut c = lock(&remote.client);
+            match c.as_ref() {
+                Some(c) => c.clone(),
+                None => {
+                    let connector = self.connector.read().unwrap_or_else(PoisonError::into_inner).clone();
+                    let made = connector(&remote.reference, &self.counters).map_err(|e| Failure::Other(sanitize(&e)))?;
+                    *c = Some(made.clone());
+                    made
+                }
+            }
+        };
+        match f(&*client) {
+            Ok(v) => {
+                remote.unreachable.store(false, Ordering::Relaxed);
+                *lock(&remote.down_until) = None;
+                Ok(v)
+            }
+            Err(e) => {
+                let failure = Failure::of(e);
+                if matches!(failure, Failure::Offline) {
+                    remote.unreachable.store(true, Ordering::Relaxed);
+                    *lock(&remote.down_until) = Some(Instant::now() + *lock(&self.backoff));
+                }
+                Err(failure)
+            }
+        }
+    }
+
+    /// Whether reference `id` is in its offline backoff now.
+    pub fn in_backoff(&self, id: &str) -> bool {
+        self.remote(id).is_ok_and(|r| lock(&r.down_until).is_some_and(|t| Instant::now() < t))
+    }
+
+    /// What is known of `l`'s object: from a listing or an earlier `HEAD`, else a `HEAD` now.
+    fn object(&self, remote: &Remote, l: &Location) -> Result<ObjectInfo, Failure> {
+        if let Some(o) = remote.known(&l.key) {
+            return Ok(o);
+        }
+        let meta = self.call(remote, |c| c.head(&l.key))?.ok_or(Failure::Missing)?;
+        let info = ObjectInfo { size: meta.size, etag: meta.etag, last_modified: meta.last_modified };
+        remote.learn(&l.key, info.clone());
+        Ok(info)
+    }
+
+    /// [`Self::object`] by catalog path, worded for people.
+    pub fn object_info(&self, path: &str) -> Result<ObjectInfo, String> {
+        let l = Location::parse(path).ok_or_else(|| format!("{path}: not a bucket location"))?;
+        let remote = self.remote(&l.reference)?;
+        self.object(&remote, &l).map_err(|f| f.text(&self.display(path)))
+    }
+
+    /// One page of reference `id`'s listing under `prefix` (folders by `/` when `delimiter`); its objects' sizes and
+    /// ETags are kept for the photos' later reads.
+    pub fn list(&self, id: &str, prefix: &str, delimiter: Option<char>, continuation: Option<&str>) -> Result<ListPage, String> {
+        let remote = self.remote(id)?;
+        let page = self
+            .labelled("list", || self.call(&remote, |c| c.list(prefix, delimiter, continuation)))
+            .map_err(|f| f.text(&remote.reference.display(prefix)))?;
+        for o in &page.objects {
+            remote.learn(&o.key, ObjectInfo { size: o.size, etag: o.etag.clone(), last_modified: o.last_modified });
+        }
+        Ok(page)
+    }
+
+    /// Every page of [`Self::list`], up to `max` objects (`truncated` when there were more).
+    pub fn list_all(&self, id: &str, prefix: &str, delimiter: Option<char>, max: usize) -> Result<(ListPage, bool), String> {
+        let mut all = ListPage::default();
+        let mut token: Option<String> = None;
+        loop {
+            let page = self.list(id, prefix, delimiter, token.as_deref())?;
+            all.objects.extend(page.objects);
+            all.common_prefixes.extend(page.common_prefixes);
+            token = page.next_token;
+            if all.objects.len() >= max {
+                all.objects.truncate(max);
+                return Ok((all, token.is_some()));
+            }
+            if token.is_none() {
+                return Ok((all, false));
+            }
+        }
+    }
+
+    /// Check `r` can be reached and read: one page of its listing at its prefix, with a connection of its own (the
+    /// reference need not be in use).
+    pub fn check_reference(&self, r: &BucketRef) -> Result<ListPage, String> {
+        let connector = self.connector.read().unwrap_or_else(PoisonError::into_inner).clone();
+        let client = connector(r, &self.counters).map_err(|e| sanitize(&e))?;
+        self.labelled("list", || client.list(&r.prefix, Some('/'), None)).map_err(|e| match Failure::of(e) {
+            Failure::Offline => BUCKET_OFFLINE.to_string(),
+            f => f.text(&r.display(&r.prefix)),
+        })
+    }
+
+    /// Whether `path`'s original is in the cache (memory only: no file system or network call).
+    pub fn is_local(&self, path: &str) -> bool {
+        lock(&self.cache).contains(path)
+    }
+
+    /// `path`'s cached file, marked used and held while the lease lives.
+    pub fn local_file(self: &Arc<Self>, path: &str) -> Option<(PathBuf, Lease)> {
+        let mut c = lock(&self.cache);
+        let file = c.touch(path)?;
+        c.lease(path);
+        Some((file, Lease { store: self.clone(), path: path.to_string() }))
+    }
+
+    /// `path`'s original as a local file: the cached one, else downloaded now when this thread may
+    /// ([`super::downloads_allowed`]), else [`BUCKET_REMOTE`].
+    pub fn original(self: &Arc<Self>, path: &str) -> Result<(PathBuf, Lease), String> {
+        if let Some(local) = self.local_file(path) {
+            return Ok(local);
+        }
+        if !super::downloads_allowed() {
+            return Err(BUCKET_REMOTE.to_string());
+        }
+        self.fetch(path)
+    }
+
+    /// Download `path`'s original into the cache now (whatever the thread), with a cancellable row on the activity
+    /// stack (`bucketDownload`, in bytes); the cached file when it is there already. A cancelled or failed download
+    /// leaves no file and no cache entry.
+    pub fn fetch(self: &Arc<Self>, path: &str) -> Result<(PathBuf, Lease), String> {
+        let l = Location::parse(path).ok_or_else(|| format!("{path}: not a bucket location"))?;
+        let remote = self.remote(&l.reference)?;
+        let gate = lock(&self.inflight).entry(path.to_string()).or_default().clone();
+        let _one = lock(&gate);
+        if let Some(local) = self.local_file(path) {
+            return Ok(local);
+        }
+        let shown = remote.reference.display(&l.key);
+        let dest = lock(&self.cache).file_for(&l).ok_or("no folder for the bucket cache on this machine (bucket.cache sets one)")?;
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("bucket cache {}: {e}", parent.display()))?;
+        }
+        let task = self.activity.start("bucketDownload", "Downloading original", Cancel::Yes);
+        task.set_unit(Unit::Bytes);
+        task.detail(l.file_name());
+        let cancel = task.cancel_flag().unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        let known_size = remote.known(&l.key).map_or(0, |o| o.size);
+        lock(&self.downloads).insert(path.to_string(), (0, known_size));
+        task.progress(0, known_size);
+        let label = format!("original:{}", l.extension());
+        let got = self.labelled(&label, || {
+            self.call(&remote, |c| {
+                c.get_to_file(
+                    &l.key,
+                    &dest,
+                    &mut |done, total| {
+                        let total = total.unwrap_or(known_size);
+                        task.progress(done, total);
+                        lock(&self.downloads).insert(path.to_string(), (done, total));
+                    },
+                    &cancel,
+                )
+            })
+        });
+        lock(&self.downloads).remove(path);
+        drop(task);
+        let meta = match got {
+            Ok(meta) => meta,
+            Err(f) => {
+                // (the client removes its partial file; a file at the destination is never half-written)
+                return Err(f.text(&shown));
+            }
+        };
+        remote.learn(&l.key, ObjectInfo { size: meta.size, etag: meta.etag.clone(), last_modified: meta.last_modified });
+        {
+            let mut c = lock(&self.cache);
+            c.insert(&l, meta.size, &meta.etag);
+            for gone in c.evict_to_limit(path) {
+                log::info!("bucket cache: evicted {}", super::display_path(&remote_refs(&self.refs), &gone));
+            }
+            c.save();
+        }
+        drop(_one);
+        lock(&self.inflight).remove(path);
+        self.local_file(path).ok_or_else(|| format!("{shown}: the downloaded original left the cache at once (is the cache limit 0?)"))
+    }
+
+    /// Open `path` for ranged reads: the cached file when there is one, else ranges of the object (see
+    /// [`BucketRange`]). Errors carry the sentinels in their text.
+    pub fn open_range(self: &Arc<Self>, path: &str) -> std::io::Result<Box<dyn RangeFile>> {
+        self.open_range_counting(path, None)
+    }
+
+    fn open_range_counting(self: &Arc<Self>, path: &str, sink: Option<Arc<AtomicU64>>) -> std::io::Result<Box<dyn RangeFile>> {
+        if let Some((file, lease)) = self.local_file(path) {
+            let inner = crate::files::fs_range_opener()(&file.to_string_lossy())?;
+            return Ok(Box::new(Leased { inner, _lease: lease }));
+        }
+        let io = |e: String| std::io::Error::other(e);
+        let l = Location::parse(path).ok_or_else(|| io(format!("{path}: not a bucket location")))?;
+        let remote = self.remote(&l.reference).map_err(io)?;
+        let info = self.object(&remote, &l).map_err(|f| io(f.text(&remote.reference.display(&l.key))))?;
+        let background = !super::downloads_allowed();
+        Ok(Box::new(BucketRange {
+            store: self.clone(),
+            remote,
+            path: path.to_string(),
+            location: l,
+            info,
+            blocks: HashMap::new(),
+            fetched: 0,
+            requests: 0,
+            background,
+            label: current_label(),
+            local: None,
+            sink,
+        }))
+    }
+
+    /// Describe `path` from part of it, for an import: a HEIF from its boxes (`header`), a raw from the ranges its
+    /// header readers need (`planned`, [`crate::files::planned_header_probe`]). `None` sends the import to the
+    /// whole-file probe: another format, a raw the planner can't describe, a description that lacks the format, the
+    /// size or both the capture time and the camera, or an original already cached (reading it whole is free).
+    pub fn ranged_probe(self: &Arc<Self>, path: &str) -> Option<Result<ProbeInfo, String>> {
+        let l = Location::parse(path)?;
+        if self.is_local(path) {
+            return None;
+        }
+        let label = format!("probe:{}", l.extension());
+        self.labelled(&label, || {
+            let fetched = Arc::new(AtomicU64::new(0));
+            let mut file = match self.open_range_counting(path, Some(fetched.clone())) {
+                Ok(f) => f,
+                Err(e) if e.to_string() == BUCKET_OFFLINE => return Some(Err(BUCKET_OFFLINE.to_string())),
+                Err(_) => return None,
+            };
+            let size = file.len();
+            let (described, route) = if crate::files::is_heif_name(path) {
+                let opener_file = std::sync::Mutex::new(Some(file));
+                let opener: crate::media::RangeOpener = Arc::new(move |_: &str| {
+                    lock(&opener_file).take().ok_or_else(|| std::io::Error::other("opened once")).map(|f| f as Box<dyn RangeFile>)
+                });
+                (crate::files::header_probe_over(opener)(path), "header")
+            } else {
+                (crate::files::planned_header_probe(&mut *file, path), "planned")
+            };
+            let info = match described {
+                Some(Ok(info)) => info,
+                Some(Err(e)) if e.contains(BUCKET_OFFLINE) => return Some(Err(BUCKET_OFFLINE.to_string())),
+                _ => return None,
+            };
+            let complete =
+                !info.format.is_empty() && info.width > 0 && info.height > 0 && (info.captured.is_some() || !info.meta.camera.trim().is_empty());
+            if !complete {
+                return None;
+            }
+            let bytes = fetched.load(Ordering::Relaxed);
+            lock(&self.routes).insert(path.to_string(), ProbeRoute { route, bytes, size });
+            let mut info = info;
+            info.file_size = size;
+            if info.file_modified.is_none() {
+                info.file_modified = self.modified_of(path);
+            }
+            Some(Ok(info))
+        })
+    }
+
+    /// Record that `path` was described by the whole-file probe, at the cost of `bytes` downloaded.
+    pub(crate) fn note_whole_probe(&self, path: &str, bytes: u64, size: u64) {
+        lock(&self.routes).insert(path.to_string(), ProbeRoute { route: "whole", bytes, size });
+    }
+
+    /// How `path` was described at its import (this session), if it was.
+    pub fn probe_route(&self, path: &str) -> Option<ProbeRoute> {
+        lock(&self.routes).get(path).cloned()
+    }
+
+    /// The object's modification time as the catalog stores file times (local civil time), when known.
+    pub fn modified_of(&self, path: &str) -> Option<String> {
+        let l = Location::parse(path)?;
+        let t = self.remote(&l.reference).ok()?.known(&l.key)?.last_modified?;
+        Some(crate::import::local_civil(t.timestamp()))
+    }
+
+    /// Where `path`'s original is now (see [`BucketState`]).
+    pub fn state(&self, path: &str) -> BucketState {
+        if let Some(&(done, total)) = lock(&self.downloads).get(path) {
+            return BucketState::Downloading { done, total };
+        }
+        if let Some((done, total)) = lock(&self.uploads).as_ref().and_then(|q| q.progress(path)) {
+            return BucketState::Uploading { done, total };
+        }
+        let cached = lock(&self.cache).get(path).map(|e| e.pin);
+        match cached {
+            Some(Some(Pin::PendingUpload)) => BucketState::PendingUpload,
+            Some(None) => BucketState::Local,
+            None => {
+                let down = Location::parse(path).and_then(|l| self.remote(&l.reference).ok()).is_some_and(|r| r.unreachable.load(Ordering::Relaxed));
+                if down { BucketState::Unreachable } else { BucketState::Remote }
+            }
+        }
+    }
+
+    /// Remove `path`'s cached original (not a pinned one, nor one a load holds open): the bytes freed.
+    pub fn evict(&self, path: &str) -> Option<u64> {
+        let mut c = lock(&self.cache);
+        let freed = c.remove(path);
+        if freed.is_some() {
+            c.save();
+        }
+        freed
+    }
+
+    /// The cached originals, by catalog path.
+    pub fn cached_paths(&self) -> Vec<String> {
+        let mut v: Vec<String> = lock(&self.cache).entries().map(|(p, _)| p.clone()).collect();
+        v.sort();
+        v
+    }
+
+    pub fn cache_report(&self) -> CacheReport {
+        let c = lock(&self.cache);
+        CacheReport {
+            dir: c.dir().map(|d| d.to_string_lossy().into_owned()),
+            limit_bytes: c.limit(),
+            used_bytes: c.used(),
+            files: c.len(),
+            pinned: c.entries().filter(|(_, e)| e.pin.is_some()).count(),
+        }
+    }
+
+    /// Put the local file `src` into the cache as `path`'s original, pinned [`Pin::PendingUpload`] (never evicted until
+    /// [`Self::unpin`]): the uploader's first step for a photo imported with upload. Copied, so `src` stays as it was.
+    pub fn pin_pending_upload(&self, path: &str, src: &Path) -> Result<PathBuf, String> {
+        let l = Location::parse(path).ok_or_else(|| format!("{path}: not a bucket location"))?;
+        let mut c = lock(&self.cache);
+        let dest = c.file_for(&l).ok_or("no folder for the bucket cache on this machine")?;
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        let part = dest.with_extension("partial");
+        let size = std::fs::copy(src, &part).map_err(|e| {
+            let _ = std::fs::remove_file(&part);
+            format!("{}: {e}", src.display())
+        })?;
+        std::fs::rename(&part, &dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+        c.insert(&l, size, "");
+        c.set_pin(path, Some(Pin::PendingUpload));
+        c.save();
+        Ok(dest)
+    }
+
+    /// Take `path`'s pin off (its upload was verified): from now on it is a cached original like any other.
+    pub fn unpin(&self, path: &str) -> bool {
+        let mut c = lock(&self.cache);
+        let done = c.set_pin(path, None);
+        c.save();
+        done
+    }
+
+    /// The cached originals waiting for their upload, by catalog path.
+    pub fn pending_uploads(&self) -> Vec<String> {
+        let mut v: Vec<String> = lock(&self.cache).entries().filter(|(_, e)| e.pin == Some(Pin::PendingUpload)).map(|(p, _)| p.clone()).collect();
+        v.sort();
+        v
+    }
+
+    /// Register the uploader's queue: it is handed [`Self::pending_uploads`] at once (uploads resume after a restart).
+    pub fn register_upload_queue(&self, queue: Arc<dyn UploadQueue>) {
+        queue.resume(self.pending_uploads());
+        *lock(&self.uploads) = Some(queue);
+    }
+
+    /// Counters for `bucket.stats`: the client's (requests, bytes, wall time per operation and label; empty for a
+    /// fake store) and the ranged reads' (bytes fetched against the objects' sizes per label).
+    pub fn stats(&self, reset: bool) -> (lightcraft_bucket::Snapshot, BTreeMap<String, RangedTally>) {
+        let snap = if reset { self.counters.take() } else { self.counters.snapshot() };
+        let ranged = if reset { std::mem::take(&mut *lock(&self.ranged)) } else { lock(&self.ranged).clone() };
+        (snap, ranged)
+    }
+
+    fn get_range(&self, remote: &Remote, l: &Location, etag: &str, offset: u64, len: u64) -> Result<Vec<u8>, Failure> {
+        let r =
+            self.call(remote, |c| if etag.is_empty() { c.get_range(&l.key, offset, len) } else { c.get_range_if_match(&l.key, etag, offset, len) });
+        if matches!(r, Err(Failure::Changed) | Err(Failure::Missing)) {
+            // a later open asks the bucket afresh
+            remote.forget(&l.key);
+        }
+        r
+    }
+}
+
+fn remote_refs(refs: &RwLock<HashMap<String, Arc<Remote>>>) -> Vec<BucketRef> {
+    refs.read().unwrap_or_else(PoisonError::into_inner).values().map(|r| r.reference.clone()).collect()
+}
+
+/// A cached original opened for ranged reads, held in the cache while open.
+struct Leased {
+    inner: Box<dyn RangeFile>,
+    _lease: Lease,
+}
+
+impl RangeFile for Leased {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        self.inner.read_at(offset, buf)
+    }
+}
+
+/// An object not in the cache, read in ranges: aligned [`BLOCK`]s fetched with `If-Match` on the ETag it was opened
+/// with (an object replaced meanwhile fails the read rather than mixing two versions), runs of missing blocks in one
+/// request each, and every block kept for the life of the open file.
+///
+/// In the background the reads may fetch at most [`BACKGROUND_SHARE_PCT`] of the object. On an interactive thread a
+/// single read of half the object or more downloads the original into the cache instead and reads that.
+struct BucketRange {
+    store: Arc<BucketStore>,
+    remote: Arc<Remote>,
+    path: String,
+    location: Location,
+    info: ObjectInfo,
+    blocks: HashMap<u64, Vec<u8>>,
+    fetched: u64,
+    requests: u64,
+    background: bool,
+    label: String,
+    local: Option<Box<dyn RangeFile>>,
+    sink: Option<Arc<AtomicU64>>,
+}
+
+impl BucketRange {
+    fn fetch_run(&mut self, first: u64, last: u64) -> std::io::Result<()> {
+        let start = first * BLOCK;
+        let end = ((last + 1) * BLOCK).min(self.info.size);
+        let len = end.saturating_sub(start);
+        if self.background && self.fetched.saturating_add(len).saturating_mul(100) > self.info.size.saturating_mul(BACKGROUND_SHARE_PCT) {
+            return Err(std::io::Error::other(BUCKET_REMOTE));
+        }
+        let data = self
+            .store
+            .get_range(&self.remote, &self.location, &self.info.etag, start, len)
+            .map_err(|f| std::io::Error::other(f.text(&self.remote.reference.display(&self.location.key))))?;
+        if data.len() as u64 != len {
+            return Err(std::io::Error::other(format!("{}: short range ({} of {len} bytes)", self.path, data.len())));
+        }
+        self.requests += 1;
+        self.fetched += len;
+        if let Some(s) = &self.sink {
+            s.fetch_add(len, Ordering::Relaxed);
+        }
+        for (i, chunk) in data.chunks(BLOCK as usize).enumerate() {
+            self.blocks.insert(first + i as u64, chunk.to_vec());
+        }
+        Ok(())
+    }
+}
+
+impl RangeFile for BucketRange {
+    fn len(&self) -> u64 {
+        self.info.size
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        if let Some(local) = self.local.as_mut() {
+            return local.read_at(offset, buf);
+        }
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let end = offset
+            .checked_add(buf.len() as u64)
+            .filter(|e| *e <= self.info.size)
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))?;
+        if !self.background && (buf.len() as u64).saturating_mul(2) >= self.info.size {
+            // most of the object at once: the original, downloaded into the cache (with its activity row)
+            let (file, lease) = self.store.fetch(&self.path).map_err(std::io::Error::other)?;
+            let inner = crate::files::fs_range_opener()(&file.to_string_lossy())?;
+            let mut local: Box<dyn RangeFile> = Box::new(Leased { inner, _lease: lease });
+            let r = local.read_at(offset, buf);
+            self.local = Some(local);
+            return r;
+        }
+        let (first, last) = (offset / BLOCK, (end - 1) / BLOCK);
+        let mut b = first;
+        while b <= last {
+            if self.blocks.contains_key(&b) {
+                b += 1;
+                continue;
+            }
+            let mut run_end = b;
+            while run_end < last && !self.blocks.contains_key(&(run_end + 1)) {
+                run_end += 1;
+            }
+            self.fetch_run(b, run_end)?;
+            b = run_end + 1;
+        }
+        let mut at = offset;
+        let mut out = 0usize;
+        while at < end {
+            let block = at / BLOCK;
+            let within = (at - block * BLOCK) as usize;
+            let data = self.blocks.get(&block).ok_or_else(|| std::io::Error::other("block missing"))?;
+            let take = (data.len().saturating_sub(within)).min(buf.len() - out);
+            if take == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+            }
+            let (Some(dst), Some(src)) = (buf.get_mut(out..out + take), data.get(within..within + take)) else {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+            };
+            dst.copy_from_slice(src);
+            out += take;
+            at += take as u64;
+        }
+        Ok(())
+    }
+
+    fn modified(&self) -> Option<String> {
+        self.info.last_modified.map(|t| crate::import::local_civil(t.timestamp()))
+    }
+}
+
+impl Drop for BucketRange {
+    fn drop(&mut self) {
+        let mut ranged = lock(&self.store.ranged);
+        let t = ranged.entry(self.label.clone()).or_default();
+        t.opens += 1;
+        t.requests += self.requests;
+        t.bytes_fetched += self.fetched;
+        t.object_bytes += self.info.size;
+    }
+}

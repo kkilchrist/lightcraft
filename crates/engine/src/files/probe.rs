@@ -1,6 +1,6 @@
 use super::load::WbScaleOf;
 use super::preview::embedded_preview_size;
-use super::{MediaKind, Meta, Orientation, ProbeInfo};
+use super::{MediaKind, Meta, Orientation, ProbeInfo, RangeFile};
 
 pub(super) fn meta_of(m: &lightcraft_meta::Metadata) -> (Meta, Option<String>) {
     let exposure_time = m.exposure_time.filter(|t| t.is_finite() && *t > 0.0);
@@ -257,6 +257,67 @@ pub(super) fn probe_bytes_hashed(name: &str, bytes: &[u8], content_hash: Option<
         orientation: m.orientation,
         preview_only: None,
     })
+}
+
+/// What [`planned_header_probe`] reads first: IFD0 and a CR3's metadata boxes are there for every raw it describes.
+const PLANNED_PREFIX: u64 = 64 * 1024;
+
+/// The most times [`planned_header_probe`] asks the planner: it never asks for a range twice, so a real file needs a
+/// handful.
+const MAX_PLANNED_ROUNDS: usize = 12;
+
+/// The largest file [`planned_header_probe`] builds its buffer for.
+const MAX_PLANNED_BYTES: u64 = 1 << 30;
+
+/// Describe the raw file `file` (named `path`) from the byte ranges its header readers need
+/// ([`lightcraft_raw::sparse::header_plan`]): asked about a buffer of the file's length in which only the ranges read
+/// so far hold bytes, the planner names more until probing the buffer gives what probing the whole file gives. The
+/// sensor data is never read. The description has no content hash (`None`), as a browsed HEIF's has none.
+///
+/// `None` (read the file whole instead): not a raw, a raw the planner does not describe from part of it (NEF, ORF,
+/// PEF, a structure it does not trust), or one that needs too many rounds. `Some(Err)`: a read failed, or the probe of
+/// the planned bytes did.
+pub fn planned_header_probe(file: &mut dyn RangeFile, path: &str) -> Option<Result<ProbeInfo, String>> {
+    let total = file.len();
+    if total == 0 || total > MAX_PLANNED_BYTES {
+        return None;
+    }
+    let len = usize::try_from(total).ok()?;
+    // the buffer is the file's length (untouched pages are never written, but they count): wait at the gate as the
+    // whole-file probe does
+    let _permit = crate::memory::work_gate().acquire(len);
+    let mut buf = vec![0u8; len];
+    let head = usize::try_from(PLANNED_PREFIX.min(total)).ok()?;
+    if let Err(e) = file.read_at(0, buf.get_mut(..head)?) {
+        return Some(Err(format!("{path}: {e}")));
+    }
+    lightcraft_raw::probe(&buf)?;
+    let mut loaded = lightcraft_raw::sparse::Ranges::new();
+    loaded.insert(0, head as u64);
+    for _ in 0..MAX_PLANNED_ROUNDS {
+        match lightcraft_raw::sparse::header_plan(&buf, &loaded) {
+            lightcraft_raw::sparse::HeaderPlan::Need(ranges) => {
+                for &(start, end) in ranges.spans() {
+                    let (a, b) = (usize::try_from(start).ok()?, usize::try_from(end).ok()?);
+                    if let Err(e) = file.read_at(start, buf.get_mut(a..b)?) {
+                        return Some(Err(format!("{path}: {e}")));
+                    }
+                    loaded.insert(start, end);
+                }
+            }
+            lightcraft_raw::sparse::HeaderPlan::Ready => {
+                let r = probe_bytes_hashed(path, &buf, None).map(|mut info| {
+                    info.file_modified = file.modified();
+                    info
+                });
+                drop(buf);
+                crate::memory::release();
+                return Some(r);
+            }
+            lightcraft_raw::sparse::HeaderPlan::Whole(_) => return None,
+        }
+    }
+    None
 }
 
 /// Why a raw that failed to decode should show its embedded preview instead (`Ok`), or the error

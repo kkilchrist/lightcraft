@@ -670,11 +670,37 @@ impl crate::Session {
         }
         // An export is made from the denoised picture its Denoise amount asks for, made when the job runs if the
         // background queue has not got to it. (A source kept in memory may lack the picture, so the job reads the file.)
-        if let Some(wanted) = self.denoise_for_export(id, &job.settings)? {
+        let denoise_wanted = self.denoise_for_export(id, &job.settings)?;
+        if let Some(wanted) = denoise_wanted.clone() {
             let p = self.catalog.photo(id).ok_or("no such photo")?.clone();
             job.source = self.media.source_ref_uncached(&p, job.level);
             if let SourceRef::File { denoise, .. } = &mut job.source {
                 *denoise = Some(wanted);
+            }
+        }
+        // An original in a bucket: the export is made from it, never from its smart preview. The file loader downloads
+        // it on the thread that runs the job (with its activity row), or fails with `BUCKET_OFFLINE`; no fallback to
+        // the proxy (there is no proxy-size export option to ask for one).
+        let p = self.catalog.photo(id).ok_or("no such photo")?.clone();
+        if let lightcraft_catalog::Source::File { path } = &p.source
+            && crate::bucket::is_bucket_path(path)
+        {
+            let proxy = match &job.source {
+                SourceRef::Smart { .. } => true,
+                SourceRef::Loaded(s) => s.from_proxy,
+                SourceRef::Fit { from, .. } => from.from_proxy,
+                _ => false,
+            };
+            if proxy {
+                let mut r = self.media.origin_ref_of(&p, job.level.max_edge());
+                if let SourceRef::File { camera_profile, denoise, .. } = &mut r {
+                    *camera_profile = self.media.camera_profile_of(&p);
+                    *denoise = denoise_wanted;
+                }
+                job.source = r;
+            }
+            if let SourceRef::File { fallback, .. } = &mut job.source {
+                *fallback = None;
             }
         }
         // …and with AI Defringe's correction, made when the job runs if it isn't yet

@@ -1,0 +1,190 @@
+//! [`crate::Session::with_bucket`]: each file hook is wrapped so a `bucket://` path goes to the session's
+//! [`BucketStore`] and every other path to the hook installed before (the file system's, from
+//! [`crate::Session::with_fs`]). A cached original is read by the file system's own hooks, from its cache file.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use super::{BUCKET_OFFLINE, BUCKET_REMOTE, BucketStore, Location, is_bucket_path};
+use crate::media::{FileLoader, FileProbe, HeaderProbe, PairLoader, PreviewLoader, RangeOpener, ReducedLoader};
+
+/// `e` with the cache file's path put back as the photo's location, and a sentinel the error carries as the sentinel
+/// alone (frontends match on the whole string).
+fn worded(e: String, file: &Path, path: &str) -> String {
+    for sentinel in [BUCKET_OFFLINE, BUCKET_REMOTE, super::BUCKET_CANCELLED] {
+        if e.contains(sentinel) {
+            return sentinel.to_string();
+        }
+    }
+    e.replace(&*file.to_string_lossy(), path)
+}
+
+fn label(kind: &str, path: &str) -> String {
+    format!("{kind}:{}", Location::parse(path).map(|l| l.extension()).unwrap_or_default())
+}
+
+impl crate::Session {
+    /// Read originals from buckets: install a [`BucketStore`] (reaching buckets through the per-machine credentials
+    /// file) and wrap the file hooks for `bucket://` paths. Call after [`crate::Session::with_fs`]. The library's
+    /// references are loaded when a library opens ([`crate::Session::reload_buckets`]).
+    pub fn with_bucket(mut self) -> Self {
+        let store = Arc::new(BucketStore::new(self.activity.clone()));
+        self.install_bucket(store);
+        self
+    }
+
+    /// [`crate::Session::with_bucket`] with a store of the caller's (tests: one over an in-memory bucket).
+    pub fn install_bucket(&mut self, store: Arc<BucketStore>) {
+        let (fs_loader, fs_probe) = crate::files::fs_hooks();
+        let fs_reduced = crate::files::fs_reduced_loader();
+        let fs_preview = crate::files::fs_preview_loader();
+        let fs_pair = crate::files::fs_pair_loader();
+        let media = &mut self.media;
+
+        // availability: a bucket original is "there" when it is in the cache; one in the bucket only reads as offline,
+        // which is what has the renderer use the photo's smart preview
+        let prev = media.availability.probe();
+        let st = store.clone();
+        media.availability.set_probe(Arc::new(move |path: &str| if is_bucket_path(path) { st.is_local(path) } else { prev(path) }));
+
+        let prev = media.range_opener.clone();
+        let st = store.clone();
+        let opener: RangeOpener = Arc::new(move |path: &str| {
+            if is_bucket_path(path) {
+                return st.open_range(path);
+            }
+            match &prev {
+                Some(p) => p(path),
+                None => crate::files::fs_range_opener()(path),
+            }
+        });
+        media.range_opener = Some(opener.clone());
+
+        // embedded previews: ranged (the header and the JPEG), in the background too
+        let prev = media.preview_loader.clone();
+        let st = store.clone();
+        let bucket_preview = crate::files::preview_loader_over(opener.clone());
+        media.preview_loader = Some(Arc::new(move |path: &str, edge: usize| -> Option<lightcraft_raster::Rgba8> {
+            if !is_bucket_path(path) {
+                return prev.as_ref().and_then(|p| p(path, edge));
+            }
+            if let Some((file, _lease)) = st.local_file(path) {
+                return fs_preview(&file.to_string_lossy(), edge);
+            }
+            st.labelled(&label("preview", path), || bucket_preview(path, edge))
+        }) as PreviewLoader);
+
+        // grid thumbnails: a HEIF's own thumbnail by ranges; anything else needs the original
+        let prev = media.reduced_loader.clone();
+        let st = store.clone();
+        let bucket_reduced = crate::files::reduced_loader_over(opener.clone());
+        media.reduced_loader = Some(Arc::new(move |path: &str, edge: usize, with: crate::media::RawDecode<'_>| {
+            if !is_bucket_path(path) {
+                return match &prev {
+                    Some(p) => p(path, edge, with),
+                    None => Err(format!("no decoder available for {path}")),
+                };
+            }
+            if let Some((file, _lease)) = st.local_file(path) {
+                return fs_reduced(&file.to_string_lossy(), edge, with).map_err(|e| worded(e, &file, path));
+            }
+            if crate::files::is_heif_name(path) {
+                return st.labelled(&label("thumbnail", path), || bucket_reduced(path, edge, with)).map_err(|e| worded(e, Path::new(""), path));
+            }
+            let (file, _lease) = st.original(path)?;
+            fs_reduced(&file.to_string_lossy(), edge, with).map_err(|e| worded(e, &file, path))
+        }) as ReducedLoader);
+
+        // full decodes: the cached original, else downloaded on an interactive thread, else BUCKET_REMOTE
+        let prev = media.file_loader.clone();
+        let st = store.clone();
+        let loader = fs_loader.clone();
+        media.file_loader = Some(Arc::new(move |path: &str, edge: usize, with: crate::media::RawDecode<'_>| {
+            if !is_bucket_path(path) {
+                return match &prev {
+                    Some(p) => p(path, edge, with),
+                    None => Err(format!("no decoder available for {path}")),
+                };
+            }
+            let (file, _lease) = st.original(path)?;
+            loader(&file.to_string_lossy(), edge, with).map_err(|e| worded(e, &file, path))
+        }) as FileLoader);
+
+        let prev = media.denoise.loader.clone();
+        let st = store.clone();
+        media.denoise.loader = Some(Arc::new(move |path: &str, edge: usize, spec: &crate::media::DenoiseSpec, with: crate::media::RawDecode<'_>| {
+            if !is_bucket_path(path) {
+                return match &prev {
+                    Some(p) => p(path, edge, spec, with),
+                    None => Err(format!("no decoder available for {path}")),
+                };
+            }
+            let (file, _lease) = st.original(path)?;
+            fs_pair(&file.to_string_lossy(), edge, spec, with).map_err(|e| worded(e, &file, path))
+        }) as PairLoader);
+
+        // bytes of the whole file (export of the original, Convert to DNG, Photo Merge, all metadata): as a full decode
+        let prev = media.file_bytes.clone();
+        let st = store.clone();
+        media.file_bytes = Some(Arc::new(move |path: &str| {
+            if !is_bucket_path(path) {
+                return match &prev {
+                    Some(p) => p(path),
+                    None => crate::read_file::read_regular(path, crate::read_file::MAX_MEDIA_BYTES).map_err(|e| format!("{path}: {e}")),
+                };
+            }
+            let (file, _lease) = st.original(path)?;
+            crate::read_file::read_regular(&file, crate::read_file::MAX_MEDIA_BYTES).map_err(|e| format!("{path}: {e}"))
+        }));
+
+        // import: part of the file when the ranged probe can describe it, else the whole original (downloaded: an
+        // import is asked for, whatever thread probes)
+        let prev = media.header_probe.clone();
+        let st = store.clone();
+        media.header_probe = Some(Arc::new(move |path: &str| {
+            if is_bucket_path(path) {
+                return st.ranged_probe(path);
+            }
+            prev.as_ref().and_then(|p| p(path))
+        }) as HeaderProbe);
+
+        let prev = media.file_probe.clone();
+        let st = store.clone();
+        media.file_probe = Some(Arc::new(move |path: &str| {
+            if !is_bucket_path(path) {
+                return match &prev {
+                    Some(p) => p(path),
+                    None => Err(format!("{path}: no file system")),
+                };
+            }
+            let was_local = st.is_local(path);
+            let (file, _lease) = st.labelled(&label("probe", path), || st.fetch(path))?;
+            let mut info = fs_probe(&file.to_string_lossy()).map_err(|e| worded(e, &file, path))?;
+            // the object's time, not the cache file's
+            info.file_modified = st.modified_of(path);
+            st.note_whole_probe(path, if was_local { 0 } else { info.file_size }, info.file_size);
+            Ok(info)
+        }) as FileProbe);
+
+        self.bucket = Some(store);
+        self.reload_buckets();
+    }
+
+    /// Hand the library's bucket references and cache settings to the session's store (after a library opened, or a
+    /// reference or setting changed). No effect without [`crate::Session::with_bucket`].
+    pub fn reload_buckets(&mut self) {
+        let Some(store) = &self.bucket else { return };
+        store.set_references(&self.bucket_refs);
+        let dir = self
+            .bucket_cache_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| crate::config::cache_dir().map(|d| d.join("bucket-originals")));
+        store.configure_cache(dir, self.bucket_cache_mb.unwrap_or(super::cache::DEFAULT_LIMIT_MB));
+        // what was answered before is stale: ask the probe again
+        let probe = self.media.availability.probe();
+        self.media.availability.set_probe(probe);
+    }
+}

@@ -1,0 +1,165 @@
+//! Originals in a bucket: photos whose original is an object in a user-owned S3-compatible bucket (AWS S3,
+//! Cloudflare R2, Backblaze B2) while the catalog, edits, thumbnails and smart previews stay local
+//! (`docs/bucket-originals.md`).
+//!
+//! - [`location`]: the catalog path of such a photo, `bucket://<reference>/<key>`, and the bucket references a
+//!   library keeps in `prefs.json`. Builds everywhere.
+//! - `store` (native): the object index, the local cache of originals, reachability, downloads with progress and
+//!   cancel, ranged reads ([`crate::media::RangeFile`]) and the ranged header probe.
+//! - `hooks` (native): [`crate::Session::with_bucket`] wraps each file hook so a bucket path goes to the store and
+//!   anything else to the hook installed before.
+//!
+//! The rule the hooks keep: background work ([`crate::memory::is_background`], or [`without_downloads`]) never
+//! downloads a whole original. It reads ranges (embedded previews, a HEIF's thumbnail, headers) or answers
+//! [`BUCKET_REMOTE`]; an interactive load downloads into the cache, with a row on the activity stack.
+
+pub mod location;
+
+pub use location::{BucketRef, Location, SCHEME, display_path, is_bucket_path, valid_ref_id};
+
+pub use crate::media::{BUCKET_CANCELLED, BUCKET_OFFLINE, BUCKET_REMOTE};
+
+#[cfg(not(target_arch = "wasm32"))]
+mod cache;
+#[cfg(not(target_arch = "wasm32"))]
+mod hooks;
+#[cfg(not(target_arch = "wasm32"))]
+mod object_store;
+#[cfg(not(target_arch = "wasm32"))]
+mod store;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use cache::Pin;
+#[cfg(not(target_arch = "wasm32"))]
+pub use object_store::{CREDENTIALS_ENV, Connector, ObjectStore, connector_with_file, credentials_path, default_connector};
+#[cfg(not(target_arch = "wasm32"))]
+pub use store::{BucketState, BucketStore, CacheReport, Lease, OFFLINE_BACKOFF, ObjectInfo, ProbeRoute, RangedTally, UploadQueue};
+
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod fake;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests;
+
+thread_local! {
+    static NO_DOWNLOADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with whole-original downloads refused on this thread, as in [`crate::memory::in_background`] but without
+/// its memory-gate meaning: for automatic work that loads sources on threads of its own (the background
+/// preparation's builds, the smart-preview look refresh, the AI denoise queue, the face scan).
+pub fn without_downloads<R>(f: impl FnOnce() -> R) -> R {
+    let was = NO_DOWNLOADS.with(|b| b.replace(true));
+    let r = f();
+    NO_DOWNLOADS.with(|b| b.set(was));
+    r
+}
+
+/// Whether this thread may download a whole original: not in the background ([`crate::memory::is_background`]) and
+/// not inside [`without_downloads`].
+pub fn downloads_allowed() -> bool {
+    !crate::memory::is_background() && !NO_DOWNLOADS.with(|b| b.get())
+}
+
+/// The refusal for a feature that needs a local file: `"<what> isn't available for a photo in a bucket"`.
+pub fn refusal(what: &str) -> String {
+    format!("{what} isn't available for a photo in a bucket")
+}
+
+/// Whether photo `p`'s original is in a bucket.
+pub fn photo_in_bucket(p: &lightcraft_catalog::Photo) -> bool {
+    matches!(&p.source, lightcraft_catalog::Source::File { path } if is_bucket_path(path))
+}
+
+/// `Err(refusal(what))` when any of `ids` is a photo in a bucket: the early check of a command that would treat its
+/// original as a local file.
+pub fn refuse_bucket_photos(s: &crate::Session, ids: &[lightcraft_catalog::PhotoId], what: &str) -> Result<(), String> {
+    if ids.iter().filter_map(|id| s.catalog.photo(*id)).any(|p| photo_in_bucket(p)) { Err(refusal(what)) } else { Ok(()) }
+}
+
+/// `Err(refusal(what))` when `path` is in a bucket (a location, or a "folder" of one: anything under [`SCHEME`]): the
+/// early check of a command that takes a folder or file path and would act on it on disk.
+pub fn refuse_bucket_place(path: &str, what: &str) -> Result<(), String> {
+    if path.trim_start().starts_with(SCHEME) { Err(refusal(what)) } else { Ok(()) }
+}
+
+/// The path a file made from the original at `path` is named after and written beside: `path` itself for a local
+/// original. Nothing is written to a bucket, so for an original in one it is `Originals/<the key's file name>` in the
+/// open library's folder (created), and an error without a library on disk.
+pub fn output_beside(s: &crate::Session, path: &str) -> Result<String, String> {
+    let Some(l) = Location::parse(path) else { return Ok(path.to_string()) };
+    let dir = s
+        .library
+        .as_ref()
+        .filter(|lib| lib.on_disk)
+        .map(|lib| lib.dir.join("Originals"))
+        .ok_or_else(|| "a photo in a bucket needs a library on disk to write files made from it into".to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let name = l.file_name().replace(['\\', ':'], "_");
+    let name = if name.trim_matches('.').is_empty() { "photo".to_string() } else { name };
+    Ok(dir.join(name).to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod location_tests {
+    use super::*;
+
+    #[test]
+    fn locations_round_trip_whatever_the_key_holds() {
+        let keys = [
+            "adopt/test-shots/01-arw/DSC00001.ARW",
+            "a folder/with spaces/photo 1.jpg",
+            "ünïcødé/写真/фото.HIF",
+            "odd/#hash?query=1&x#y.dng",
+            "s3://other-bucket/looks-like-a-url.jpg",
+            "bucket://nested/path.raf",
+            "/leading/slash.cr3",
+            "trailing/",
+        ];
+        for key in keys {
+            let l = Location::new("main-2", key);
+            let path = l.to_path();
+            assert!(is_bucket_path(&path), "{path}");
+            assert_eq!(Location::parse(&path), Some(l.clone()), "{path}");
+            assert_eq!(Location::parse(&path).map(|l| l.key), Some(key.to_string()));
+        }
+    }
+
+    #[test]
+    fn only_a_reference_and_a_key_make_a_location() {
+        for not in [
+            "",
+            "/Users/me/photo.jpg",
+            "C:\\photos\\a.jpg",
+            "bucket://",
+            "bucket://main",
+            "bucket://main/",
+            "bucket:///key.jpg",
+            "bucket://Main/key.jpg",
+            "bucket://has_underscore/key.jpg",
+            "bucket://a-reference-id-longer-than-32-chars/key.jpg",
+            "s3://bucket/key.jpg",
+            "BUCKET://main/key.jpg",
+        ] {
+            assert!(Location::parse(not).is_none(), "{not}");
+        }
+        assert!(valid_ref_id(&"a".repeat(MAX_REF)));
+    }
+
+    const MAX_REF: usize = location::MAX_REF_ID;
+
+    #[test]
+    fn display_uses_the_providers_scheme_and_never_the_reference() {
+        let r = |provider: &str| BucketRef { id: "main".into(), provider: provider.into(), bucket: "photos-1".into(), ..Default::default() };
+        let path = Location::new("main", "a b/c.ARW").to_path();
+        assert_eq!(display_path(&[r("s3")], &path), "s3://photos-1/a b/c.ARW");
+        assert_eq!(display_path(&[r("r2")], &path), "r2://photos-1/a b/c.ARW");
+        assert_eq!(display_path(&[r("b2")], &path), "b2://photos-1/a b/c.ARW");
+        // a reference the library no longer has, and a local path, show as they are
+        assert_eq!(display_path(&[], &path), path);
+        assert_eq!(display_path(&[r("s3")], "/x/y.jpg"), "/x/y.jpg");
+        assert_eq!(Location::new("m", "dir/IMG.HIF").extension(), "hif");
+        assert_eq!(Location::new("m", "dir/.hidden").extension(), "");
+    }
+}
