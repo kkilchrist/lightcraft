@@ -2361,3 +2361,22 @@ fn raw_loaders_read_the_clock_through_web_time() {
         assert!(!src.contains("std::time::Instant"), "{file}: use web_time::Instant, std's panics on wasm32");
     }
 }
+
+/// A file that claims a length no media file has (a bucket object's size comes from a listing or a header) gets no
+/// preview and no allocation of that size: the process doesn't abort.
+#[test]
+fn a_preview_of_a_file_claiming_an_absurd_length_is_refused() {
+    struct Liar;
+    impl crate::media::RangeFile for Liar {
+        fn len(&self) -> u64 {
+            1 << 62
+        }
+        fn read_at(&mut self, _offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+            buf.fill(0);
+            Ok(())
+        }
+    }
+    let opener: crate::media::RangeOpener = std::sync::Arc::new(|_: &str| Ok(Box::new(Liar) as Box<dyn crate::media::RangeFile>));
+    let loader = super::preview_loader_over(opener);
+    assert!(loader("bucket://main/huge.arw", 256).is_none());
+}

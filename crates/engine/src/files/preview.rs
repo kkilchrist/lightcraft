@@ -128,6 +128,11 @@ pub fn fs_preview_loader() -> PreviewLoader {
 pub fn preview_loader_over(opener: RangeOpener) -> PreviewLoader {
     Arc::new(move |path: &str, max_edge: usize| {
         let mut file = opener(path).ok()?;
+        // (a length past what a media file may be is refused before anything is held or allocated: for a file in a
+        // bucket it comes from a listing or a response header)
+        if file.len() > crate::read_file::MAX_MEDIA_BYTES {
+            return None;
+        }
         let len = usize::try_from(file.len()).unwrap_or(usize::MAX);
         let gate = crate::memory::work_gate();
         let _permit = if crate::memory::is_background() { gate.acquire(len.saturating_mul(2)) } else { gate.acquire_urgent(len.saturating_mul(2)) };
@@ -138,7 +143,7 @@ pub fn preview_loader_over(opener: RangeOpener) -> PreviewLoader {
         {
             return Some(image);
         }
-        embedded_preview_srgb(&read_whole(&mut *file, u64::MAX).ok()?, max_edge)
+        embedded_preview_srgb(&read_whole(&mut *file, crate::read_file::MAX_MEDIA_BYTES).ok()?, max_edge)
     })
 }
 
