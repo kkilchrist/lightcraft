@@ -268,13 +268,46 @@ fn import_is_off_with_the_reason_without_an_upload_profile_on_this_computer() {
     assert!(matches!(r.h.app.ui.dialog, Some(Dialog::ImportToBucket { .. })), "the dialog stays open");
     assert!(photos(&r.h).is_empty(), "nothing imported");
     assert!(r.store.pending_uploads().is_empty(), "nothing pinned");
+    drop(r);
+
+    // an upload profile that reaches another bucket than the one browsed: Import is refused with the reason, before
+    // anything is copied
+    let mut r = rig("otherbucket", 1, Some("upload"));
+    let other = lightcraft_engine::bucket::fake::FakeBucket::new();
+    *other.identity.lock().unwrap() =
+        Some(lightcraft_engine::bucket::Destination { bucket: "photos-2".into(), ..lightcraft_engine::bucket::fake::FakeBucket::default_identity() });
+    let (w, rd) = (other.clone(), r.fake.clone());
+    r.store.set_connector(std::sync::Arc::new(move |b: &lightcraft_engine::bucket::BucketRef, _| {
+        Ok(if b.read_profile == "upload" { w.clone() } else { rd.clone() } as std::sync::Arc<dyn lightcraft_engine::bucket::ObjectStore>)
+    }));
+    let card = r.card.to_string_lossy().into_owned();
+    run(&mut r.h, "dialog.importToBucket", json!({"ref": "main", "paths": [card]}));
+    let refused = r.h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert!(refused.to_string().contains("photos-2"), "{refused}");
+    assert!(matches!(r.h.app.ui.dialog, Some(Dialog::ImportToBucket { .. })), "the dialog stays open with the reason");
+    assert!(r.h.settle(T));
+    assert!(photos(&r.h).is_empty() && r.store.pending_uploads().is_empty(), "nothing imported or copied");
 }
 
 #[test]
 fn an_upload_that_cant_start_waits_with_its_reason_and_disconnect_names_the_uploads_left() {
     let mut r = rig("waiting", 2, Some("upload"));
-    r.write_ok.store(false, Ordering::Relaxed);
+    // imported with the upload profile here; it is gone (the credentials file changed) before the uploads start
+    r.fake.hold_uploads.store(true, Ordering::Relaxed);
     import_folder(&mut r);
+    let activity = r.h.app.session.activity.clone();
+    let row = (0..2000)
+        .find_map(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            activity.list().into_iter().find(|t| t.kind == "bucketUpload")
+        })
+        .expect("an upload row");
+    activity.cancel(row.id).unwrap();
+    assert!(wait_uploads(&r));
+    r.write_ok.store(false, Ordering::Relaxed);
+    r.fake.hold_uploads.store(false, Ordering::Relaxed);
+    run(&mut r.h, "bucket.uploads", json!({"retry": true}));
     assert!(wait_uploads(&r));
     let pending = crate::bucket::pending_originals(&r.h.app);
     assert_eq!(pending.len(), 2);

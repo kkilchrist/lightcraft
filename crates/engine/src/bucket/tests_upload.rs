@@ -78,6 +78,19 @@ fn import(s: &mut Session, paths: &[&Path], extra: Value) -> Value {
     s.execute("bucket.import", &p).unwrap()
 }
 
+/// `bucket.import` of `paths` with this computer's write profile there when the import starts and gone before its
+/// uploads (the credentials file changed meanwhile): an import that can't upload at all is refused up front.
+fn import_then_lose_profile(s: &mut Session, ok: &AtomicBool, paths: &[&Path]) -> Value {
+    ok.store(true, Ordering::Relaxed);
+    let p = json!({"ref": "main", "paths": paths.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>()});
+    let mut job = super::UploadImport::new(s, &p).unwrap();
+    ok.store(false, Ordering::Relaxed);
+    job.prepare();
+    let out = job.finish(s).unwrap();
+    s.persist().unwrap();
+    out
+}
+
 fn uploads(s: &mut Session, p: Value) -> Value {
     s.execute("bucket.uploads", &p).unwrap()
 }
@@ -191,7 +204,7 @@ fn uploads_wait_for_a_write_profile_and_resume_after_a_restart() {
     let (fake, ok) = (FakeBucket::new(), Arc::new(AtomicBool::new(false)));
     let mut r = session(&dir, &fake, &ok);
     let src = photos(&dir, 2);
-    let ids = ids(&import(&mut r.s, &[&src], json!({})));
+    let ids = ids(&import_then_lose_profile(&mut r.s, &ok, &[&src]));
     assert!(until(|| uploads(&mut r.s, json!({}))["uploads"].as_array().unwrap().iter().all(|u| u["state"] == "waiting")));
     let u = uploads(&mut r.s, json!({}));
     assert_eq!(u["pending"], 2);
@@ -356,7 +369,7 @@ fn a_waiting_original_survives_a_bad_index_undo_disconnect_and_another_process()
     let (fake, ok) = (FakeBucket::new(), Arc::new(AtomicBool::new(false)));
     let mut r = session(&dir, &fake, &ok);
     let src = photos(&dir, 2);
-    let ids = ids(&import(&mut r.s, &[&src], json!({})));
+    let ids = ids(&import_then_lose_profile(&mut r.s, &ok, &[&src]));
     let paths: Vec<String> = ids.iter().map(|id| path_of(&r.s, *id)).collect();
     let pending = r.store.pending_dir().unwrap().dir().to_path_buf();
     r.s.execute("edit.undo", &json!({})).unwrap();
@@ -426,7 +439,7 @@ fn an_upload_waits_when_its_reader_is_another_bucket() {
     let (fake, ok) = (FakeBucket::new(), Arc::new(AtomicBool::new(false)));
     let mut r = session(&dir, &fake, &ok);
     let src = photos(&dir, 1);
-    let id = ids(&import(&mut r.s, &[&src], json!({})))[0];
+    let id = ids(&import_then_lose_profile(&mut r.s, &ok, &[&src]))[0];
     drop(r);
     // a session whose read profile reaches another bucket
     let elsewhere = FakeBucket::new();
@@ -545,5 +558,30 @@ fn an_original_uploaded_elsewhere_meanwhile_completes_the_import() {
     let manifests = fake.calls().iter().filter(|c| format!("{c:?}").contains("manifests/")).count();
     assert!(manifests >= 2, "A's manifest too: {:?}", fake.calls());
     drop((a, b));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An import whose originals could never upload from this computer (no write profile here, or one that reaches
+/// another bucket) is refused before anything is copied: "import into a bucket" never quietly becomes "keep here".
+#[test]
+fn an_import_that_could_never_upload_is_refused_up_front() {
+    let dir = crate::tests_xmp::temp_dir("bucket-import-refused");
+    let (fake, ok) = (FakeBucket::new(), Arc::new(AtomicBool::new(false)));
+    let mut r = session(&dir, &fake, &ok);
+    let src = photos(&dir, 1);
+    let p = json!({"ref": "main", "paths": [src.to_string_lossy()]});
+    let e = r.s.execute("bucket.import", &p).unwrap_err().to_string();
+    assert!(e.contains("can't upload"), "{e}");
+    // the write profile reaches another bucket than the read profile
+    let other = FakeBucket::new();
+    *other.identity.lock().unwrap() = Some(super::Destination { bucket: "photos-2".into(), ..FakeBucket::default_identity() });
+    let (w, rd) = (other.clone(), fake.clone());
+    r.store
+        .set_connector(Arc::new(move |b: &BucketRef, _| Ok(if b.read_profile == "upload" { w.clone() } else { rd.clone() } as Arc<dyn ObjectStore>)));
+    let e = r.s.execute("bucket.import", &p).unwrap_err().to_string();
+    assert!(e.contains("photos-2"), "{e}");
+    assert!(r.s.catalog.photos().next().is_none(), "nothing added");
+    assert!(r.store.pending_items().0.is_empty(), "nothing copied");
+    drop(r);
     let _ = std::fs::remove_dir_all(&dir);
 }

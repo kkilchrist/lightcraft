@@ -655,8 +655,9 @@ impl UploadImport {
         let keywords: Vec<String> =
             p.get("keywords").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
         let lib_dir = s.library.as_ref().map(|l| l.dir.clone());
-        // the bucket these originals are for, recorded with each of them: an upload never goes anywhere else
-        let destination = store.destination_for(&r).map_err(|e| bad(C, e))?;
+        // the bucket these originals are for, recorded with each of them: an upload never goes anywhere else; one the
+        // write profile can't reach from here is refused now
+        let destination = store.upload_destination(&r).map_err(|e| bad(C, e))?;
         let opts = crate::import::ImportOptions { mode: crate::import::ImportMode::Add, preset, keywords, ..Default::default() };
         let job = crate::import::ImportJob::new(s, opts)?;
         let claim = store.claim_pending().map_err(|e| bad(C, e))?;

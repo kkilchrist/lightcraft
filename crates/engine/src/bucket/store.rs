@@ -1163,6 +1163,22 @@ impl BucketStore {
         Ok(read)
     }
 
+    /// Where an import into reference `r` uploads, checked now without a request: its write profile must resolve on
+    /// this computer, to the bucket its read profile resolves to. An import that couldn't upload is refused up front
+    /// (it would only keep its originals here, waiting).
+    pub fn upload_destination(&self, r: &BucketRef) -> Result<Destination, String> {
+        let read = self.reader(&r.id)?.destination().map_err(|e| sanitize(&e.to_string()))?;
+        let w = self.writer(r).map_err(|e| format!("bucket reference '{}' can't upload from this computer: {e}", r.id))?;
+        let write = w.destination().map_err(|e| sanitize(&e.to_string()))?;
+        if write != read {
+            return Err(format!(
+                "bucket reference '{}' can't upload from this computer: its write profile is {write}, its read profile {read} (fix the credentials file)",
+                r.id
+            ));
+        }
+        Ok(read)
+    }
+
     /// The reference `id` in use, when there is one.
     pub fn reference(&self, id: &str) -> Option<BucketRef> {
         self.remote(id).ok().map(|r| r.reference.clone())
