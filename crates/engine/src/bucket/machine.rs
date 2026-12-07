@@ -80,3 +80,43 @@ pub fn cache_limit_mb(dir: Option<&Path>, host: bool) -> (u64, LimitFrom) {
         None => (super::cache::DEFAULT_LIMIT_MB, LimitFrom::Default),
     }
 }
+
+/// Why `dir` (a folder this computer keeps bucket files in) must not be made now, when it doesn't exist: it is on a
+/// drive that isn't connected. Making it would put a fresh, empty folder on the system disk at the drive's mount
+/// point, and what the real folder holds would look gone. `None` when `dir` exists or its drive is there.
+pub fn missing_volume(dir: &Path) -> Option<String> {
+    if std::fs::symlink_metadata(dir).is_ok() {
+        return None;
+    }
+    // the nearest folder that exists, and the first missing one under it
+    let mut missing = dir;
+    let mut at = dir.parent();
+    while let Some(p) = at {
+        if std::fs::symlink_metadata(p).is_ok() {
+            break;
+        }
+        missing = p;
+        at = p.parent();
+    }
+    let existing = at?;
+    let mounts_under = |p: &Path| -> bool {
+        let s = p.to_string_lossy();
+        let s = s.trim_end_matches('/');
+        // a folder whose children are drives (`/Volumes`, `/mnt`, `/media` and `/media/<user>`, `/run/media/<user>`)
+        let depth = s.matches('/').count();
+        matches!(s, "/Volumes" | "/media" | "/mnt" | "/run/media")
+            || (s.starts_with("/media/") && depth == 2)
+            || (s.starts_with("/run/media/") && depth == 3)
+    };
+    if mounts_under(existing) {
+        return Some(format!("{}: the drive {} isn't connected", dir.display(), missing.display()));
+    }
+    #[cfg(windows)]
+    {
+        let root: PathBuf = dir.components().take(1).collect();
+        if std::fs::metadata(&root).is_err() {
+            return Some(format!("{}: the drive {} isn't connected", dir.display(), root.display()));
+        }
+    }
+    None
+}

@@ -221,19 +221,24 @@ fn the_cache_keeps_to_its_limit_and_keeps_pinned_files() {
     assert!(r.store.is_local(&path("shoot/c.jpg")), "the newest stays");
     assert!(!r.store.is_local(&path("shoot/a.jpg")), "the least recently used goes first");
 
-    // an original waiting for its upload stays, whatever the limit says
+    // an original waiting for its upload is in a folder of its own, outside the cache: no limit or eviction reaches it
     let src = r.lib.join("new.jpg");
     std::fs::write(&src, mb(9)).unwrap();
-    let pending = path("shoot/new.jpg");
-    r.store.pin_pending_upload(&pending, &src).unwrap();
+    let staged = r
+        .store
+        .stage_pending(&src, &reference(), &super::fake::FakeBucket::default_identity(), "", &std::sync::atomic::AtomicBool::new(false), None)
+        .unwrap();
+    let pending = staged.item.record.path();
     fetch("a");
     fetch("b");
     fetch("d");
-    assert!(r.store.is_local(&pending), "pinned is never evicted");
+    assert!(r.store.is_local(&pending), "waiting is never evicted");
     assert_eq!(r.store.state(&pending), BucketState::PendingUpload);
     assert!(r.store.is_local(&path("shoot/d.jpg")));
-    assert_eq!(r.store.cache_report().pinned, 1);
+    assert!(r.store.cache_report().used_bytes <= limit, "the waiting original doesn't count against the cache");
     assert!(r.store.evict(&pending).is_none(), "nor evicted by hand");
+    assert!(!staged.item.file.starts_with(r.lib.join("cache")), "{}", staged.item.file.display());
+    assert!(staged.item.file.is_file());
 }
 
 /// An unreachable bucket answers `BUCKET_OFFLINE` at once; while it backs off, loads ask nothing of it; once the

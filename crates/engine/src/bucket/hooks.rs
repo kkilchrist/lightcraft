@@ -212,9 +212,10 @@ impl crate::Session {
         let dir = self.bucket_cache_dir.clone().or_else(super::cache_root);
         let (machine, host) = self.bucket_machine();
         store.configure_cache(dir, super::machine::cache_limit_mb(machine.as_deref(), host).0);
+        store.configure_pending(super::pending::pending_root(machine.as_deref(), host));
         // originals pinned for their upload resume (or wait, saying why) with this library's references
         if let Some(u) = &self.bucket_uploads {
-            u.reload();
+            u.reload(true);
         }
         // what was answered before is stale: ask the probe again
         let probe = self.media.availability.probe();

@@ -173,8 +173,9 @@ fn a_pinned_original_outlives_the_cache_limit_until_its_upload() {
     assert!(ids.iter().all(|id| r.store.is_local(&path_of(&r.s, *id))));
     fake.hold_uploads.store(false, Ordering::Relaxed);
     uploads(&mut r.s, json!({"wait": true}));
+    // (verified, each became an ordinary cached original: with a limit of 0 the cache keeps at most the newest)
     let ev = r.s.execute("bucket.evict", &json!({})).unwrap();
-    assert!(ev["evicted"].as_u64().unwrap() >= 2, "{ev}");
+    assert!(ev["kept"].as_array().unwrap().is_empty(), "{ev}");
     assert!(ids.iter().all(|id| !r.store.is_local(&path_of(&r.s, *id))));
     drop(r);
     let _ = std::fs::remove_dir_all(&dir);
@@ -221,34 +222,52 @@ fn uploads_wait_for_a_write_profile_and_resume_after_a_restart() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Where an upload goes is recorded in its pin: with `uploads.json` lost it still resumes to that bucket; a pin with
-/// none recorded never uploads (not on a retry either) until the person confirms the reference.
+/// An original an older version pinned in the cache index is moved, when the cache opens, into the folder of pending
+/// uploads (copied and recorded before it leaves the cache). One pinned with no recorded bucket never uploads (not on a
+/// retry either) until the person confirms the reference; the recorded one goes to its bucket.
 #[test]
-fn an_upload_goes_only_to_the_bucket_recorded_in_its_pin() {
+fn an_original_pinned_by_an_older_version_moves_to_the_pending_folder_and_goes_only_where_recorded() {
     let dir = crate::tests_xmp::temp_dir("bucket-import-destination");
-    let (fake, ok) = (FakeBucket::new(), Arc::new(AtomicBool::new(false)));
+    let (fake, ok) = (FakeBucket::new(), Arc::new(AtomicBool::new(true)));
+    // the cache folder as an older version left it: two pinned originals, one with its bucket recorded
+    let cache = dir.join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(cache.join(super::cache::MARKER), b"x").unwrap();
+    let body = jpeg(96, 64, 1);
+    let sha = lightcraft_bucket::sigv4::sha256_hex(&body);
+    let recorded = super::Location::new("main", &format!("lib/originals/{}/{sha}.jpg", &sha[..2]));
+    let legacy = super::Location::new("main", "lib/originals/aa/legacy.jpg");
+    let mut entries = Vec::new();
+    for (l, dest) in [(&recorded, Some(FakeBucket::default_identity())), (&legacy, None)] {
+        let mut st = super::cache::Cache::default();
+        st.open(cache.clone());
+        let f = st.file_for(l).unwrap();
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(&f, &body).unwrap();
+        entries.push(json!({"reference": "main", "key": l.key, "size": body.len(), "pin": "pendingUpload", "destination": dest}));
+    }
+    std::fs::write(cache.join("index.json"), serde_json::to_vec(&json!({"version": 1, "entries": entries})).unwrap()).unwrap();
+    std::fs::write(cache.join("uploads.json"), serde_json::to_vec(&json!({"jobs": {recorded.to_path(): {"name": "IMG_1.JPG"}}})).unwrap()).unwrap();
     let mut r = session(&dir, &fake, &ok);
-    let src = photos(&dir, 1);
-    let id = ids(&import(&mut r.s, &[&src], json!({})))[0];
-    let recorded = path_of(&r.s, id);
-    // a pin made with no destination (an index written before they were kept)
-    let legacy = super::Location::new("main", "lib/originals/aa/legacy.jpg").to_path();
-    r.store.pin_pending_upload(&legacy, &src.join("IMG_0000.JPG")).unwrap();
-    drop(r);
-    std::fs::remove_file(dir.join("cache").join("uploads.json")).unwrap();
-    ok.store(true, Ordering::Relaxed);
-    let mut r = session(&dir, &fake, &ok);
+    let pending = r.store.pending_dir().unwrap();
+    assert!(!pending.dir().starts_with(&cache));
     let u = uploads(&mut r.s, json!({"retry": true, "wait": true}));
-    assert_eq!(r.store.state(&recorded), BucketState::Local, "{u}");
-    assert!(fake.has(&super::Location::parse(&recorded).unwrap().key));
+    assert_eq!(r.store.state(&recorded.to_path()), BucketState::Local, "{u}");
+    assert!(fake.has(&recorded.key));
+    assert_eq!(fake.metadata_of(&recorded.key).and_then(|m| m.get("original-name").cloned()).as_deref(), Some("IMG_1.JPG"));
     let left = u["uploads"].as_array().unwrap();
     assert_eq!(left.len(), 1, "{u}");
     assert!(left[0]["reason"].as_str().unwrap().contains("isn't recorded"), "{u}");
     assert!(!fake.calls().iter().any(|c| format!("{c:?}").contains("legacy")), "{:?}", fake.calls());
-    // confirming the reference records where it goes; then it uploads (and fails its content check: not a real key)
+    assert_eq!(r.store.state(&legacy.to_path()), BucketState::PendingUpload, "still waiting, never lost");
+    assert_eq!(r.store.cache_report().pinned, 1);
+    // confirming the reference records where it goes; then it is tried (and fails its content check: not a real key)
     let c = uploads(&mut r.s, json!({"confirm": "main", "retry": true, "wait": true}));
     assert_eq!(c["confirmed"], 1, "{c}");
-    assert_eq!(r.store.upload_destination(&legacy), Some(FakeBucket::default_identity()));
+    let item = r.store.pending_item(&legacy.to_path()).unwrap();
+    assert_eq!(item.record.destination, Some(FakeBucket::default_identity()));
+    assert_eq!(c["uploads"][0]["state"], "failed", "{c}");
+    assert!(item.file.is_file(), "a failed upload keeps its original");
     drop(r);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -322,6 +341,76 @@ fn cancelling_the_upload_row_keeps_the_originals_pinned() {
     fake.hold_uploads.store(false, Ordering::Relaxed);
     let u = uploads(&mut r.s, json!({"retry": true, "wait": true}));
     assert_eq!(u["pending"], 0, "{u}");
+    drop(r);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An original waiting for its upload is never lost or forgotten: not when the cache's index is damaged, the import is
+/// undone, the reference disconnected, or another process holds it; a later session with the write profile uploads
+/// it, and only then does it leave the folder of pending uploads (into the cache).
+#[test]
+fn a_waiting_original_survives_a_bad_index_undo_disconnect_and_another_process() {
+    let dir = crate::tests_xmp::temp_dir("bucket-import-survives");
+    let (fake, ok) = (FakeBucket::new(), Arc::new(AtomicBool::new(false)));
+    let mut r = session(&dir, &fake, &ok);
+    let src = photos(&dir, 2);
+    let ids = ids(&import(&mut r.s, &[&src], json!({})));
+    let paths: Vec<String> = ids.iter().map(|id| path_of(&r.s, *id)).collect();
+    let pending = r.store.pending_dir().unwrap().dir().to_path_buf();
+    r.s.execute("edit.undo", &json!({})).unwrap();
+    assert!(r.s.catalog.photo(ids[0]).is_none_or(|p| p.deleted), "the import is undone");
+    r.s.execute("bucket.disconnect", &json!({"ref": "main"})).unwrap();
+    drop(r);
+    std::fs::write(dir.join("cache").join("index.json"), b"{\"entries\": [").unwrap();
+    // another process holds one of them
+    let other = super::pending::PendingDir::open(&pending).unwrap();
+    let scan = other.scan();
+    assert_eq!(scan.items.len(), 2, "{scan:?}");
+    let held = other.lock(&scan.items[0].id).unwrap().unwrap();
+    ok.store(true, Ordering::Relaxed);
+    let mut r = session(&dir, &fake, &ok);
+    assert!(r.store.cache_report().notice.is_some_and(|n| n.contains("set aside")));
+    let u = uploads(&mut r.s, json!({"wait": true, "timeoutS": 1}));
+    assert_eq!(u["finished"], false, "{u}");
+    assert_eq!(u["uploads"].as_array().unwrap().iter().filter(|x| x["state"] == "elsewhere").count(), 1, "{u}");
+    assert_eq!(fake.puts(), 1);
+    drop(held);
+    let u = uploads(&mut r.s, json!({"wait": true}));
+    assert_eq!((u["pending"].as_u64(), u["finished"].as_bool()), (Some(0), Some(true)), "{u}");
+    for p in &paths {
+        assert!(fake.has(&super::Location::parse(p).unwrap().key), "{p}");
+        assert_eq!(r.store.state(p), BucketState::Local, "into the cache once verified");
+    }
+    let left: Vec<_> = std::fs::read_dir(&pending).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().len() > 64).collect();
+    assert!(left.is_empty(), "{left:?}");
+    drop(r);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An import that fails after adding its photos (a commit that applied part of its batch) still queues their uploads,
+/// and a failure after the import (naming the photos) is reported with the result: no photo is left without its
+/// upload, and no original of a photo the library doesn't have is kept.
+#[test]
+fn an_import_that_fails_after_adding_photos_still_uploads_them() {
+    let dir = crate::tests_xmp::temp_dir("bucket-import-tail");
+    let (fake, ok) = (FakeBucket::new(), Arc::new(AtomicBool::new(true)));
+    let mut r = session(&dir, &fake, &ok);
+    let src = photos(&dir, 2);
+    super::IMPORT_FAIL_AT.with(|f| f.set(Some("rename")));
+    let out = import(&mut r.s, &[&src], json!({"wait": true}));
+    assert!(out["errors"][0].as_str().is_some(), "{out}");
+    assert_eq!(out["uploads"]["queued"], 2, "{out}");
+    assert_eq!(out["uploads"]["finished"], true, "{out}");
+    super::IMPORT_FAIL_AT.with(|f| f.set(Some("import")));
+    let more = dir.join("more");
+    std::fs::create_dir_all(&more).unwrap();
+    std::fs::write(more.join("NEW.JPG"), jpeg(96, 64, 77)).unwrap();
+    let e = r.s.execute("bucket.import", &json!({"ref": "main", "paths": [more.to_string_lossy()]})).unwrap_err();
+    super::IMPORT_FAIL_AT.with(|f| f.set(None));
+    assert!(e.to_string().contains("test"), "{e}");
+    let u = uploads(&mut r.s, json!({"wait": true}));
+    assert_eq!(u["pending"], 0, "{u}");
+    assert_eq!(fake.calls().iter().filter(|c| matches!(c, Call::Put(k) if k.contains("/originals/"))).count(), 3, "{:?}", fake.calls());
     drop(r);
     let _ = std::fs::remove_dir_all(&dir);
 }

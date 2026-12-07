@@ -30,6 +30,8 @@ pub mod machine;
 #[cfg(not(target_arch = "wasm32"))]
 mod object_store;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod pending;
+#[cfg(not(target_arch = "wasm32"))]
 mod store;
 #[cfg(not(target_arch = "wasm32"))]
 mod uploads;
@@ -44,7 +46,7 @@ pub use object_store::{CREDENTIALS_ENV, Connector, ObjectStore, check_against_pr
 #[cfg(not(target_arch = "wasm32"))]
 pub use store::{BucketState, BucketStore, CacheReport, Lease, OFFLINE_BACKOFF, ObjectInfo, ProbeRoute, RangedTally, UploadQueue};
 #[cfg(not(target_arch = "wasm32"))]
-pub use uploads::{BatchReport, JobState, PARALLEL as UPLOAD_PARALLEL, UploadInfo, Uploads};
+pub use uploads::{BatchReport, JobState, PARALLEL as UPLOAD_PARALLEL, Uploads};
 
 #[cfg(any(test, feature = "test-support"))]
 #[cfg(not(target_arch = "wasm32"))]
@@ -189,4 +191,10 @@ mod location_tests {
         assert_eq!(Location::new("m", "dir/IMG.HIF").extension(), "hif");
         assert_eq!(Location::new("m", "dir/.hidden").extension(), "");
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Where `bucket.import` fails in a test: `import` (the import itself, after adding its photos), `rename`.
+    pub(crate) static IMPORT_FAIL_AT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }

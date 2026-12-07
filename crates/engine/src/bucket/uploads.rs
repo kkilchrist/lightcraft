@@ -1,82 +1,34 @@
-//! The upload queue of `bucket.import`: originals pinned in the cache ([`BucketStore::pin_pending_upload`]) are put
-//! in their bucket in the background by [`lightcraft_bucket_upload`], at most [`PARALLEL`] at once, with one
-//! cancellable `bucketUpload` row (bytes) on the activity stack while any is going. A verified upload unpins its
-//! original (it stays in the cache as an ordinary, evictable file). When every file of an import is in the bucket its
-//! manifest is written.
+//! The upload queue of `bucket.import`: originals waiting in this computer's folder of pending uploads
+//! ([`super::pending`]) are put in their bucket in the background by [`lightcraft_bucket_upload`], at most [`PARALLEL`]
+//! at once, with one cancellable `bucketUpload` row (bytes) on the activity stack while any is going. Only a verified
+//! upload ends an original's wait: its file then goes into the cache of originals as an ordinary, evictable file. When
+//! every file of an import is in the bucket its manifest is written.
 //!
-//! What the queue knows of each file (its original name, capture date, SHA-256, its import) is kept beside the cache's
-//! index, in `uploads.json` of the cache folder (per machine, as the pins are), so uploads resume after a restart:
-//! every pinned original is queued again when the library opens. One whose reference has no write profile usable on
-//! this computer waits, with the reason, until it has one.
+//! The queue keeps nothing of its own on disk: what waits is what the folder's records say, read again when a library
+//! opens (uploads resume after a restart or a crash), and each record names its bucket and the credentials profiles
+//! that reach it on this computer, so an upload doesn't depend on which library is open. Several processes (the app,
+//! the CLI, an MCP session) can share the folder: each original is uploaded by the one that holds its lock, and the
+//! others report it as `elsewhere`.
 //!
 //! Nothing here deletes an object, and undoing an import doesn't stop or undo its uploads.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use lightcraft_bucket::{Error, ObjectMeta, PutOptions, PutResult};
 use lightcraft_bucket_upload::{Done, Hashed, Options, Outcome, Reader, Source, UploadError, Uploader, Writer, hash_file};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
+use super::pending::{BatchRecord, DoneRecord, Item};
 use super::store::sanitize;
 use super::{BucketRef, BucketStore, Destination, Location, ObjectStore, UploadQueue};
 use crate::activity::{Activity, Cancel, TaskGuard, Unit};
 
 /// Files uploaded at once.
 pub const PARALLEL: usize = 4;
-
-/// The queue's file in the cache folder.
-const FILE: &str = "uploads.json";
-
-/// What the queue keeps of a file waiting for its upload.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct UploadInfo {
-    /// The original file name.
-    pub name: String,
-    pub captured: Option<String>,
-    pub size: u64,
-    /// The SHA-256 its key was made from.
-    pub sha256: String,
-    /// The import it belongs to (its manifest).
-    pub batch: Option<String>,
-    /// The bucket it goes to, as people see it (`s3://bucket/`): the pins are per machine and the reference ids per
-    /// library, so an upload waits rather than go to another library's bucket of the same reference id.
-    pub bucket: String,
-}
-
-/// One import's files, for its manifest.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct Batch {
-    reference: String,
-    paths: Vec<String>,
-    /// The files in the bucket so far: key, name, size, sha256, captured, outcome.
-    done: Vec<DoneEntry>,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct DoneEntry {
-    path: String,
-    key: String,
-    name: String,
-    size: u64,
-    sha256: String,
-    captured: Option<String>,
-    uploaded: bool,
-}
-
-#[derive(Default, Serialize, Deserialize)]
-#[serde(default)]
-struct SavedFile {
-    version: u32,
-    jobs: BTreeMap<String, UploadInfo>,
-    batches: BTreeMap<String, Batch>,
-}
 
 /// Where one upload is.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -86,8 +38,10 @@ pub enum JobState {
     Queued,
     /// Being uploaded (bytes).
     Uploading { done: u64, total: u64 },
-    /// Can't start on this computer now (no write profile, no reference): `reason`.
+    /// Can't start on this computer now (no write profile, a bucket that doesn't match its record): `reason`.
     Waiting { reason: String },
+    /// Another process on this computer (the app, the CLI, an MCP session) is uploading it.
+    Elsewhere,
     /// Tried and failed: `error`. `bucket.uploads` with `retry` tries again.
     Failed { error: String },
     /// Stopped from its activity row: tried again with `retry` or when the library opens.
@@ -95,11 +49,11 @@ pub enum JobState {
 }
 
 struct Job {
-    info: UploadInfo,
+    item: Item,
     state: JobState,
 }
 
-/// What an import's files came to, once every one of them was tried.
+/// What an import's files came to, once every one of them was in the bucket.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BatchReport {
@@ -121,29 +75,16 @@ struct Row {
 
 #[derive(Default)]
 struct State {
+    /// By catalog path.
     jobs: BTreeMap<String, Job>,
-    batches: BTreeMap<String, Batch>,
     reports: Vec<BatchReport>,
     workers: usize,
     /// Manifests being written (a wait isn't over until they are).
     writing: usize,
     row: Option<Row>,
-    /// The cache folder whose `uploads.json` was read.
-    dir: Option<PathBuf>,
 }
 
 impl State {
-    fn save(&self) {
-        let Some(dir) = &self.dir else { return };
-        let file =
-            SavedFile { version: 1, jobs: self.jobs.iter().map(|(p, j)| (p.clone(), j.info.clone())).collect(), batches: self.batches.clone() };
-        let Ok(text) = serde_json::to_vec_pretty(&file) else { return };
-        let tmp = dir.join(format!("{FILE}.tmp"));
-        if let Err(e) = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, dir.join(FILE))) {
-            log::warn!("bucket uploads: can't save {}: {e}", dir.join(FILE).display());
-        }
-    }
-
     /// Bytes done of the row's total.
     fn row_progress(&self) -> (u64, u64) {
         let Some(row) = &self.row else { return (0, 0) };
@@ -195,8 +136,36 @@ impl Reader for Store {
 /// Why an upload didn't happen.
 enum NotDone {
     Waiting(String),
+    Elsewhere,
+    /// Another process finished it.
+    Gone,
     Failed(String),
     Cancelled,
+}
+
+/// The reference an upload or manifest goes through: the profiles its record names, with its bucket as the record has
+/// it (checked against the profiles when the client is made), else the open library's reference of that id.
+fn reference_of(
+    store: &BucketStore,
+    id: &str,
+    destination: Option<&Destination>,
+    read: Option<&str>,
+    write: Option<&str>,
+    prefix: &str,
+) -> Result<BucketRef, String> {
+    match (destination, read.filter(|r| !r.trim().is_empty())) {
+        (Some(d), Some(read)) => Ok(BucketRef {
+            id: id.to_string(),
+            provider: d.provider.clone(),
+            endpoint: Some(d.endpoint.clone()),
+            region: None,
+            bucket: d.bucket.clone(),
+            prefix: prefix.to_string(),
+            read_profile: read.to_string(),
+            write_profile: write.map(str::to_string),
+        }),
+        _ => store.reference(id).ok_or_else(|| format!("the library has no bucket reference '{id}' (open the library it was imported into)")),
+    }
 }
 
 impl Uploads {
@@ -204,64 +173,59 @@ impl Uploads {
         Uploads { inner: Arc::new(Inner { store, activity, state: Mutex::new(State::default()), changed: Condvar::new() }) }
     }
 
-    /// Read `uploads.json` of the cache folder in use (once per folder), queue every original pinned as waiting for its
-    /// upload, and start: after a library opened or its references changed. Failed, cancelled and waiting uploads are
-    /// tried again.
-    pub fn reload(&self) {
-        let dir = self.inner.store.cache_dir();
-        let pending = self.inner.store.pending_uploads();
+    /// Read the folder of pending uploads again, queue every original waiting there that the queue didn't have, and
+    /// start: after a library opened or its references changed (`again`: failed, cancelled and waiting uploads are
+    /// tried again too), or to see what other processes added or finished.
+    pub fn reload(&self, again: bool) {
+        self.inner.store.rescan_pending();
+        let (items, _) = self.inner.store.pending_items();
         {
             let mut st = lock(&self.inner.state);
-            let had = !st.jobs.is_empty();
-            if st.dir != dir {
-                let saved: SavedFile =
-                    dir.as_ref().and_then(|d| std::fs::read(d.join(FILE)).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-                st.jobs.retain(|_, j| matches!(j.state, JobState::Uploading { .. }));
-                for (path, info) in saved.jobs {
-                    st.jobs.entry(path).or_insert(Job { info, state: JobState::Queued });
+            let paths: Vec<String> = items.iter().map(|i| i.record.path()).collect();
+            st.jobs.retain(|p, j| paths.contains(p) || matches!(j.state, JobState::Uploading { .. }));
+            for item in items {
+                let path = item.record.path();
+                match st.jobs.get_mut(&path) {
+                    Some(j) if matches!(j.state, JobState::Uploading { .. }) => {}
+                    Some(j) => {
+                        if again || j.state == JobState::Elsewhere {
+                            j.state = JobState::Queued;
+                        }
+                        j.item = item;
+                    }
+                    None => {
+                        if let Some(row) = st.row.as_mut() {
+                            row.total = row.total.saturating_add(item.record.size);
+                        }
+                        st.jobs.insert(path, Job { item, state: JobState::Queued });
+                    }
                 }
-                st.batches = saved.batches;
-                st.dir = dir;
-            }
-            // only pinned originals wait for an upload (an entry the cache no longer has is gone)
-            st.jobs.retain(|p, j| pending.contains(p) || matches!(j.state, JobState::Uploading { .. }));
-            for path in &pending {
-                let job = st.jobs.entry(path.clone()).or_insert_with(|| Job { info: info_from_key(path), state: JobState::Queued });
-                if !matches!(job.state, JobState::Uploading { .. }) {
-                    job.state = JobState::Queued;
-                }
-            }
-            // (no file is made in a cache folder that never had an upload)
-            if had || !st.jobs.is_empty() {
-                st.save();
             }
         }
         self.start();
+        self.write_manifests();
     }
 
-    /// Queue the uploads of one import (`files`: catalog path → what is known of it), as batch `batch` (its manifest
-    /// is written once all of them are in the bucket).
-    pub fn enqueue(&self, batch: &str, reference: &str, files: Vec<(String, UploadInfo)>) {
+    /// Queue the uploads of originals just staged (they are in the folder already: this only starts them sooner).
+    pub fn enqueue(&self, items: Vec<Item>) {
         {
             let mut st = lock(&self.inner.state);
-            let mut b = Batch { reference: reference.to_string(), ..Batch::default() };
-            for (path, mut info) in files {
-                info.batch = Some(batch.to_string());
-                b.paths.push(path.clone());
+            for item in items {
+                let path = item.record.path();
+                if st.jobs.get(&path).is_some_and(|j| matches!(j.state, JobState::Uploading { .. })) {
+                    continue;
+                }
                 if let Some(row) = st.row.as_mut() {
-                    row.total = row.total.saturating_add(info.size);
+                    row.total = row.total.saturating_add(item.record.size);
                 }
-                st.jobs.insert(path, Job { info, state: JobState::Queued });
+                st.jobs.insert(path, Job { item, state: JobState::Queued });
             }
-            if !b.paths.is_empty() {
-                st.batches.insert(batch.to_string(), b);
-            }
-            st.save();
         }
         self.start();
     }
 
-    /// Queue again the uploads that failed, were cancelled or waited (all, or those of `paths`).
+    /// Queue again the uploads that failed, were cancelled, waited or were another process's (all, or those of
+    /// `paths`).
     pub fn retry(&self, paths: Option<&[String]>) -> usize {
         let n = {
             let mut st = lock(&self.inner.state);
@@ -270,7 +234,7 @@ impl Uploads {
                 if paths.is_some_and(|ps| !ps.contains(p)) {
                     continue;
                 }
-                if matches!(j.state, JobState::Failed { .. } | JobState::Cancelled | JobState::Waiting { .. }) {
+                if matches!(j.state, JobState::Failed { .. } | JobState::Cancelled | JobState::Waiting { .. } | JobState::Elsewhere) {
                     j.state = JobState::Queued;
                     n += 1;
                 }
@@ -282,11 +246,11 @@ impl Uploads {
     }
 
     /// Every upload not yet done, by catalog path, with its state.
-    pub fn list(&self) -> Vec<(String, UploadInfo, JobState)> {
-        lock(&self.inner.state).jobs.iter().map(|(p, j)| (p.clone(), j.info.clone(), j.state.clone())).collect()
+    pub fn list(&self) -> Vec<(String, Item, JobState)> {
+        lock(&self.inner.state).jobs.iter().map(|(p, j)| (p.clone(), j.item.clone(), j.state.clone())).collect()
     }
 
-    /// What the imports whose files were all tried came to (this session), oldest first.
+    /// What the imports whose files were all uploaded came to (this session), oldest first.
     pub fn reports(&self) -> Vec<BatchReport> {
         lock(&self.inner.state).reports.clone()
     }
@@ -296,22 +260,32 @@ impl Uploads {
         lock(&self.inner.state).jobs.get(path).map(|j| j.state.clone())
     }
 
-    /// Wait until no upload is queued or running (of `paths` only, when given), at most `limit`. Whether they all
-    /// finished in time.
+    /// Wait until no upload is queued or running here (of `paths` only, when given), at most `limit`; uploads another
+    /// process holds are waited for too, by looking at the folder again now and then. Whether they all finished in
+    /// time.
     pub fn wait(&self, paths: Option<&[String]>, limit: Duration) -> bool {
         let until = Instant::now() + limit;
+        let mut last_look = Instant::now();
         let mut st = lock(&self.inner.state);
         loop {
-            let busy = st
-                .jobs
-                .iter()
-                .any(|(p, j)| paths.is_none_or(|ps| ps.contains(p)) && matches!(j.state, JobState::Queued | JobState::Uploading { .. }));
+            let busy = st.jobs.iter().any(|(p, j)| {
+                paths.is_none_or(|ps| ps.contains(p)) && matches!(j.state, JobState::Queued | JobState::Uploading { .. } | JobState::Elsewhere)
+            });
             if !busy && st.writing == 0 {
                 return true;
             }
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return false;
+            }
+            // (an upload another process held may be done, or free again since it stopped)
+            let elsewhere = st.jobs.values().any(|j| j.state == JobState::Elsewhere);
+            if elsewhere && last_look.elapsed() > Duration::from_secs(1) {
+                drop(st);
+                self.reload(false);
+                last_look = Instant::now();
+                st = lock(&self.inner.state);
+                continue;
             }
             st = self.inner.changed.wait_timeout(st, left.min(Duration::from_millis(200))).map(|(g, _)| g).unwrap_or_else(|e| e.into_inner().0);
         }
@@ -326,7 +300,7 @@ impl Uploads {
                 let guard = self.inner.activity.start("bucketUpload", "Uploading originals", Cancel::Yes);
                 guard.set_unit(Unit::Bytes);
                 let cancel = guard.cancel_flag().unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-                let total = st.jobs.values().filter(|j| j.state == JobState::Queued).map(|j| j.info.size).sum();
+                let total = st.jobs.values().filter(|j| j.state == JobState::Queued).map(|j| j.item.record.size).sum();
                 st.row = Some(Row { guard, cancel, total, finished: 0 });
                 st.show_progress();
             }
@@ -356,15 +330,15 @@ impl Uploads {
                     }
                 }
                 let found = st.jobs.iter_mut().find(|(_, j)| j.state == JobState::Queued).map(|(p, j)| {
-                    j.state = JobState::Uploading { done: 0, total: j.info.size };
-                    (p.clone(), j.info.clone())
+                    j.state = JobState::Uploading { done: 0, total: j.item.record.size };
+                    (p.clone(), j.item.clone())
                 });
                 match (found, cancel) {
-                    (Some((path, info)), Some(cancel)) => {
+                    (Some((path, item)), Some(cancel)) => {
                         if let Some(row) = &st.row {
-                            row.guard.detail(&info.name);
+                            row.guard.detail(&item.record.name);
                         }
-                        Some((path, info, cancel))
+                        Some((path, item, cancel))
                     }
                     (found, _) => {
                         // (no row: put back what was taken)
@@ -382,73 +356,82 @@ impl Uploads {
                     }
                 }
             };
-            let Some((path, info, cancel)) = next else { return };
-            let r = self.upload_one(&path, &info, &cancel);
-            self.finish(&path, &info, r);
+            let Some((path, item, cancel)) = next else { return };
+            let r = self.upload_one(&path, &item, &cancel);
+            let ok = r.is_ok();
+            self.finish(&path, &item, r);
+            if ok {
+                self.write_manifests();
+                let mut st = lock(&self.inner.state);
+                st.writing = st.writing.saturating_sub(1);
+                self.inner.changed.notify_all();
+            }
         }
     }
 
-    fn finish(&self, path: &str, info: &UploadInfo, r: Result<Done, NotDone>) {
-        let mut manifest = None;
-        {
-            let mut guard = lock(&self.inner.state);
-            let st = &mut *guard;
-            if let Some(row) = st.row.as_mut() {
-                row.finished = row.finished.saturating_add(info.size);
-            }
-            match r {
-                Ok(done) => {
-                    self.inner.store.upload_verified(path, done.size, done.etag.as_deref().unwrap_or_default());
-                    st.jobs.remove(path);
-                    if let Some(id) = &info.batch
-                        && let Some(b) = st.batches.get_mut(id)
-                    {
-                        b.done.push(DoneEntry {
-                            path: path.to_string(),
-                            key: done.key.clone(),
-                            name: done.name.clone(),
-                            size: done.size,
-                            sha256: done.sha256.clone(),
-                            captured: done.captured.clone(),
-                            uploaded: done.outcome == Outcome::Uploaded,
-                        });
-                        let complete = b.paths.iter().all(|p| b.done.iter().any(|d| d.path == *p) || !st.jobs.contains_key(p));
-                        if complete {
-                            manifest = st.batches.remove(id).map(|b| (id.clone(), b));
-                            st.writing += usize::from(manifest.is_some());
-                        }
-                    }
-                }
-                Err(NotDone::Waiting(reason)) => set(st, path, JobState::Waiting { reason }),
-                Err(NotDone::Failed(error)) => {
-                    log::warn!("bucket upload of {}: {error}", self.inner.store.display(path));
-                    set(st, path, JobState::Failed { error });
-                }
-                Err(NotDone::Cancelled) => set(st, path, JobState::Cancelled),
-            }
-            st.save();
-            st.show_progress();
-            self.inner.changed.notify_all();
+    fn finish(&self, path: &str, item: &Item, r: Result<Done, NotDone>) {
+        let mut guard = lock(&self.inner.state);
+        let st = &mut *guard;
+        if let Some(row) = st.row.as_mut() {
+            row.finished = row.finished.saturating_add(item.record.size);
         }
-        if let Some((id, batch)) = manifest {
-            let report = self.write_manifest(&id, &batch);
-            let mut st = lock(&self.inner.state);
-            st.reports.push(report);
-            st.writing = st.writing.saturating_sub(1);
-            st.save();
-            self.inner.changed.notify_all();
+        let mut set = |state| {
+            if let Some(j) = st.jobs.get_mut(path) {
+                j.state = state;
+            }
+        };
+        match r {
+            Ok(_) => {
+                st.jobs.remove(path);
+                // (a wait isn't over until the manifests this may complete are written: see `work`)
+                st.writing += 1;
+            }
+            Err(NotDone::Gone) => {
+                st.jobs.remove(path);
+            }
+            Err(NotDone::Waiting(reason)) => set(JobState::Waiting { reason }),
+            Err(NotDone::Elsewhere) => set(JobState::Elsewhere),
+            Err(NotDone::Failed(error)) => {
+                log::warn!("bucket upload of {}: {error}", self.inner.store.display(path));
+                set(JobState::Failed { error });
+            }
+            Err(NotDone::Cancelled) => set(JobState::Cancelled),
+        }
+        st.show_progress();
+        self.inner.changed.notify_all();
+    }
+
+    /// Write the manifest of every import whose files are all in the bucket (each by one process: the batch is held
+    /// while it is written). A manifest that fails to be written is tried again later.
+    fn write_manifests(&self) {
+        let Some(dir) = self.inner.store.pending_dir() else { return };
+        for (batch, record, done) in dir.complete_batches() {
+            let Some(held) = dir.lock_batch(&batch) else { continue };
+            lock(&self.inner.state).writing += 1;
+            let report = self.write_manifest(&batch, &record, &done);
+            let failed = report.manifest_error.is_some();
+            {
+                let mut st = lock(&self.inner.state);
+                st.reports.push(report);
+                st.writing = st.writing.saturating_sub(1);
+                self.inner.changed.notify_all();
+            }
+            if failed {
+                drop(held);
+            } else {
+                dir.close_batch(&batch, Some(held));
+            }
         }
     }
 
     /// The manifest of a finished import (when it sent something).
-    fn write_manifest(&self, id: &str, batch: &Batch) -> BatchReport {
-        let uploaded = batch.done.iter().filter(|d| d.uploaded).count();
-        let mut report = BatchReport { batch: id.to_string(), uploaded, skipped: batch.done.len() - uploaded, manifest: None, manifest_error: None };
+    fn write_manifest(&self, id: &str, batch: &BatchRecord, done: &[DoneRecord]) -> BatchReport {
+        let uploaded = done.iter().filter(|d| d.uploaded).count();
+        let mut report = BatchReport { batch: id.to_string(), uploaded, skipped: done.len() - uploaded, manifest: None, manifest_error: None };
         if uploaded == 0 {
             return report;
         }
-        let files: Vec<Done> = batch
-            .done
+        let files: Vec<Done> = done
             .iter()
             .map(|d| Done {
                 key: d.key.clone(),
@@ -462,7 +445,19 @@ impl Uploads {
                 md5_checked: false,
             })
             .collect();
-        let made = self.clients(&batch.reference).and_then(|(r, w, rd)| {
+        let store = &self.inner.store;
+        let made = reference_of(
+            store,
+            &batch.reference,
+            batch.destination.as_ref(),
+            batch.read_profile.as_deref(),
+            batch.write_profile.as_deref(),
+            &batch.prefix,
+        )
+        .and_then(|r| {
+            let w = store.writer(&r)?;
+            let rd = store.client_for(&r)?;
+            check_destination(batch.destination.clone(), w.destination().map_err(|e| sanitize(&e.to_string())), &r)?;
             let (w, rd) = (Store(w), Store(rd));
             let up = self.uploader(&r, &w, &rd).map_err(|e| e.to_string())?;
             up.write_manifest(&files, &AtomicBool::new(false)).map_err(|e| sanitize(&e.to_string()))
@@ -477,44 +472,43 @@ impl Uploads {
         report
     }
 
-    /// The reference, its write client and its read client.
-    fn clients(&self, id: &str) -> Result<(BucketRef, Arc<dyn ObjectStore>, Arc<dyn ObjectStore>), String> {
-        let store = &self.inner.store;
-        let r =
-            store.reference(id).ok_or_else(|| format!("the library has no bucket reference '{id}' (open the library these uploads belong to)"))?;
-        let w = store.writer(&r)?;
-        let rd = store.reader(id)?;
-        Ok((r, w, rd))
-    }
-
     fn uploader<'a>(&self, r: &BucketRef, w: &'a Store, rd: &'a Store) -> Result<Uploader<'a>, UploadError> {
         let conditional_put = lightcraft_bucket::Provider::parse(&r.provider).is_some_and(|p| p.capabilities().conditional_put);
-        let opts = Options { prefix: r.prefix.clone(), conditional_put, parallel: 1, work_dir: self.inner.store.cache_dir() };
+        let work_dir = self.inner.store.pending_dir().map(|d| d.dir().to_path_buf());
+        let opts = Options { prefix: r.prefix.clone(), conditional_put, parallel: 1, work_dir };
         Ok(Uploader::new(w, Some(rd), opts)?.with_counters(self.inner.store.counters().clone()))
     }
 
-    fn upload_one(&self, path: &str, info: &UploadInfo, cancel: &AtomicBool) -> Result<Done, NotDone> {
-        let l = Location::parse(path).ok_or_else(|| NotDone::Failed(format!("{path}: not a bucket location")))?;
-        let (r, w, rd) = self.clients(&l.reference).map_err(NotDone::Waiting)?;
-        check_destination(self.inner.store.upload_destination(path), w.destination().map_err(|e| sanitize(&e.to_string())), &r)
+    fn upload_one(&self, path: &str, item: &Item, cancel: &AtomicBool) -> Result<Done, NotDone> {
+        let store = &self.inner.store;
+        let dir = store.pending_dir().ok_or_else(|| NotDone::Waiting("no folder of pending uploads on this computer".into()))?;
+        let held = dir.lock(&item.id).map_err(NotDone::Failed)?.ok_or(NotDone::Elsewhere)?;
+        // (read again under the lock: another process may have finished it)
+        let item = dir.item(&item.id).ok_or(NotDone::Gone)?;
+        if !item.file.is_file() {
+            return Err(NotDone::Failed("its record is here but the original's file is gone".into()));
+        }
+        let rec = &item.record;
+        let l = Location::new(&rec.reference, &rec.key);
+        let r = reference_of(store, &rec.reference, rec.destination.as_ref(), rec.read_profile.as_deref(), rec.write_profile.as_deref(), "")
             .map_err(NotDone::Waiting)?;
-        let (file, _lease) = self
-            .inner
-            .store
-            .local_file(path)
-            .ok_or_else(|| NotDone::Failed("the original waiting for its upload is no longer in the cache".into()))?;
-        let hashed: Hashed = hash_file(&file, cancel).map_err(not_done)?;
-        // the cache file must still be the content its key was made from
+        let w = store.writer(&r).map_err(NotDone::Waiting)?;
+        let rd = store.client_for(&r).map_err(NotDone::Waiting)?;
+        // the writer and the reader that verifies must both be the bucket recorded at import
+        check_destination(rec.destination.clone(), w.destination().map_err(|e| sanitize(&e.to_string())), &r).map_err(NotDone::Waiting)?;
+        check_destination(rec.destination.clone(), rd.destination().map_err(|e| sanitize(&e.to_string())), &r).map_err(NotDone::Waiting)?;
+        let hashed: Hashed = hash_file(&item.file, cancel).map_err(not_done)?;
+        // the file must still be the content its key was made from
         let stem = l.file_name().split('.').next().unwrap_or_default();
-        if stem != hashed.sha256 || (!info.sha256.is_empty() && info.sha256 != hashed.sha256) {
-            return Err(NotDone::Failed(format!("the cached original isn't the content of {} any more", self.inner.store.display(path))));
+        if stem != hashed.sha256 || (!rec.sha256.is_empty() && rec.sha256 != hashed.sha256) {
+            return Err(NotDone::Failed(format!("the original waiting for {} isn't the content its key was made from", store.display(path))));
         }
         let (w, rd) = (Store(w), Store(rd));
         let up = self.uploader(&r, &w, &rd).map_err(not_done)?;
         let src = Source {
-            path: file.clone(),
-            name: if info.name.is_empty() { l.file_name().to_string() } else { info.name.clone() },
-            captured: info.captured.clone(),
+            path: item.file.clone(),
+            name: if rec.name.is_empty() { l.file_name().to_string() } else { rec.name.clone() },
+            captured: rec.captured.clone(),
         };
         let progress = |done: u64, total: u64| {
             let mut st = lock(&self.inner.state);
@@ -523,12 +517,35 @@ impl Uploads {
             }
             st.show_progress();
         };
-        up.upload(&src, &hashed, &l.key, &progress, cancel).map_err(not_done)
+        let done = up.upload(&src, &hashed, &rec.key, &progress, cancel).map_err(not_done)?;
+        if !done.verified {
+            // (kept: the object couldn't be shown to be this file, so this copy may be the only one)
+            return Err(NotDone::Failed(format!(
+                "uploaded, but the object couldn't be verified as this file ({}); the original is kept",
+                if done.outcome == Outcome::Skipped { "an object of that key was there" } else { "unverified" }
+            )));
+        }
+        if let Some(batch) = &rec.batch {
+            let earlier = dir.batch_done(batch, &item.id).is_some_and(|d| d.uploaded);
+            let record = DoneRecord {
+                key: done.key.clone(),
+                name: done.name.clone(),
+                size: done.size,
+                sha256: done.sha256.clone(),
+                captured: done.captured.clone(),
+                uploaded: earlier || done.outcome == Outcome::Uploaded,
+            };
+            if let Err(e) = dir.record_done(batch, &item.id, &record) {
+                log::warn!("bucket uploads: import {batch}: {e}");
+            }
+        }
+        store.finish_pending(&item, held, done.size, done.etag.as_deref().unwrap_or_default()).map_err(NotDone::Failed)?;
+        Ok(done)
     }
 }
 
-/// Whether an upload may go where the write profile resolved on this computer sends it: only to the bucket recorded in
-/// its pin when it was imported ([`BucketStore::pin_pending_upload_to`]). No recorded bucket: it doesn't go at all.
+/// Whether an upload may go where a profile resolved on this computer sends it: only to the bucket recorded when it
+/// was imported. No recorded bucket: it doesn't go at all.
 fn check_destination(recorded: Option<Destination>, actual: Result<Destination, String>, r: &BucketRef) -> Result<(), String> {
     let recorded = recorded.ok_or_else(|| {
         format!(
@@ -540,18 +557,12 @@ fn check_destination(recorded: Option<Destination>, actual: Result<Destination, 
     let actual = actual?;
     if actual != recorded {
         return Err(format!(
-            "it was imported for {recorded}, but the write profile of reference '{}' on this computer is {actual} (open the library \
-             it was imported into, or fix the credentials profile)",
+            "it was imported for {recorded}, but the credentials profile of reference '{}' on this computer is {actual} (fix the \
+             credentials profile)",
             r.id
         ));
     }
     Ok(())
-}
-
-fn set(st: &mut State, path: &str, state: JobState) {
-    if let Some(j) = st.jobs.get_mut(path) {
-        j.state = state;
-    }
 }
 
 fn not_done(e: UploadError) -> NotDone {
@@ -559,14 +570,6 @@ fn not_done(e: UploadError) -> NotDone {
         UploadError::Cancelled => NotDone::Cancelled,
         e => NotDone::Failed(sanitize(&e.to_string())),
     }
-}
-
-/// What can be told of a pinned original with no record in `uploads.json`: its name from its key.
-fn info_from_key(path: &str) -> UploadInfo {
-    let l = Location::parse(path);
-    let name = l.as_ref().map(|l| l.file_name().to_string()).unwrap_or_default();
-    let sha256 = name.split('.').next().unwrap_or_default().to_string();
-    UploadInfo { name, sha256, ..UploadInfo::default() }
 }
 
 impl UploadQueue for Uploads {
@@ -578,7 +581,6 @@ impl UploadQueue for Uploads {
     }
 
     fn resume(&self, _pending: Vec<String>) {
-        // (the pinned originals are read again with the queue's own file in `reload`)
-        self.reload();
+        self.reload(true);
     }
 }

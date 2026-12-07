@@ -355,11 +355,21 @@ const WAIT_DEFAULT_S: u64 = 3600;
 struct Local {
     source: String,
     name: String,
-    hashed: std::result::Result<lightcraft_bucket_upload::Hashed, String>,
+    /// Copied into the folder of pending uploads (hashed as it was copied), or why not.
+    staged: std::result::Result<crate::bucket::pending::Staged, String>,
 }
 
-/// Hash `files` (size, SHA-256, MD5), four at a time, counting on `task`.
-fn hash_all(files: &[String], cancel: &AtomicBool, task: &crate::activity::TaskGuard) -> Vec<Local> {
+/// Copy `files` into the folder of pending uploads for `r`'s bucket at `destination`, hashing each as it is copied,
+/// four at a time, counting on `task`.
+fn stage_all(
+    store: &BucketStore,
+    r: &BucketRef,
+    destination: &crate::bucket::Destination,
+    library: &str,
+    files: &[String],
+    cancel: &AtomicBool,
+    task: &crate::activity::TaskGuard,
+) -> Vec<Local> {
     let slots: Vec<std::sync::Mutex<Option<Local>>> = files.iter().map(|_| std::sync::Mutex::new(None)).collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
     let done = std::sync::atomic::AtomicUsize::new(0);
@@ -371,8 +381,12 @@ fn hash_all(files: &[String], cancel: &AtomicBool, task: &crate::activity::TaskG
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let (Some(f), Some(slot)) = (files.get(i), slots.get(i)) else { break };
                     let name = Path::new(f).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    let hashed = lightcraft_bucket_upload::hash_file(Path::new(f), cancel).map_err(|e| e.to_string());
-                    *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Local { source: f.clone(), name, hashed });
+                    let staged = if cancel.load(Ordering::Relaxed) {
+                        Err(crate::bucket::BUCKET_CANCELLED.to_string())
+                    } else {
+                        store.stage_pending(Path::new(f), r, destination, library, cancel, None)
+                    };
+                    *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Local { source: f.clone(), name, staged });
                     handle.progress(done.fetch_add(1, Ordering::Relaxed) as u64 + 1, files.len() as u64);
                 }
             });
@@ -385,7 +399,7 @@ fn hash_all(files: &[String], cancel: &AtomicBool, task: &crate::activity::TaskG
             s.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner).unwrap_or_else(|| Local {
                 source: f.clone(),
                 name: String::new(),
-                hashed: Err(crate::bucket::BUCKET_CANCELLED.to_string()),
+                staged: Err(crate::bucket::BUCKET_CANCELLED.to_string()),
             })
         })
         .collect()
@@ -408,13 +422,14 @@ fn wait_limit(p: &Value) -> std::time::Duration {
 }
 
 /// One upload as `bucket.uploads` and `bucket.import` report it.
-fn upload_json(store: &BucketStore, path: &str, info: &crate::bucket::UploadInfo, state: &crate::bucket::JobState) -> Value {
+fn upload_json(store: &BucketStore, path: &str, item: &crate::bucket::pending::Item, state: &crate::bucket::JobState) -> Value {
     let mut v = serde_json::to_value(state).unwrap_or_default();
     v["path"] = json!(path);
     v["location"] = json!(store.display(path));
-    v["name"] = json!(info.name);
-    v["size"] = json!(info.size);
-    v["batch"] = json!(info.batch);
+    v["name"] = json!(item.record.name);
+    v["size"] = json!(item.record.size);
+    v["batch"] = json!(item.record.batch);
+    v["file"] = json!(item.file.to_string_lossy());
     v
 }
 
@@ -424,8 +439,8 @@ fn import_upload(s: &mut Session, p: &Value) -> Result<Value> {
     job.finish(s)
 }
 
-/// What [`UploadImport::prepare`] found and did: the files read, where each goes, what it pinned, and what the import
-/// read of the pinned copies.
+/// What [`UploadImport::prepare`] found and did: the files read, where each goes, what it staged, and what the import
+/// read of the staged copies.
 #[derive(Default)]
 struct UploadPrepared {
     unreadable: usize,
@@ -433,8 +448,8 @@ struct UploadPrepared {
     locals: Vec<Local>,
     /// Catalog path → the index of its local file.
     targets: Vec<(String, usize)>,
-    /// The pins this import made (given back for files the import doesn't add).
-    pinned_now: Vec<String>,
+    /// The originals this import put in the folder of pending uploads (only those may be taken back).
+    staged_now: Vec<crate::bucket::pending::Item>,
     failed: Vec<Value>,
     duplicates: Vec<Value>,
     /// `None`: nothing to import (cancelled, or no file to add).
@@ -442,12 +457,12 @@ struct UploadPrepared {
 }
 
 /// `bucket.import` in three steps, so a window can do the slow part off its UI thread: [`UploadImport::new`] checks
-/// the request and sets the import up (the session's thread), [`UploadImport::prepare`] walks the folders, reads and
-/// hashes each file, pins it into the cache and reads it for the import (any thread: it holds no session), and
-/// [`UploadImport::finish`] adds the photos and queues their uploads (the session's thread), answering what
-/// `bucket.import` answers. [`UploadImport::abandon`] gives the pins back when the import goes no further (another
-/// library was opened meanwhile). The `bucketImport` row on the activity stack lasts from `new` to the import's end
-/// and its ✕ stops the reading.
+/// the request and sets the import up (the session's thread), [`UploadImport::prepare`] walks the folders, copies each
+/// file into this computer's folder of pending uploads (hashing it as it is read) and reads the copies for the import
+/// (any thread: it holds no session), and [`UploadImport::finish`] adds the photos and queues their uploads (the
+/// session's thread), answering what `bucket.import` answers. [`UploadImport::abandon`] takes the copies back when the
+/// import goes no further (another library was opened meanwhile). The `bucketImport` row on the activity stack lasts
+/// from `new` to the import's end and its ✕ stops the reading.
 pub struct UploadImport {
     params: Value,
     store: Arc<BucketStore>,
@@ -465,7 +480,7 @@ pub struct UploadImport {
 }
 
 impl UploadImport {
-    /// Check `p` (`bucket.import`'s params) and set the import up: nothing is read or pinned yet.
+    /// Check `p` (`bucket.import`'s params) and set the import up: nothing is read or copied yet.
     pub fn new(s: &mut Session, p: &Value) -> Result<UploadImport> {
         const C: &str = "bucket.import";
         let store = store(s, C)?;
@@ -482,8 +497,9 @@ impl UploadImport {
         if paths.iter().any(|x| x.trim_start().starts_with(crate::bucket::SCHEME)) {
             return Err(bad(C, "`paths` are local files or folders (bucket.add adds objects already in a bucket)"));
         }
-        if store.cache_dir().is_none() {
-            return Err(bad(C, "no folder for the bucket cache on this machine (bucket.cache tells why)"));
+        if store.pending_dir().is_none() {
+            let why = store.pending_error().unwrap_or_default();
+            return Err(bad(C, format!("no folder on this computer for originals waiting for their upload: {why} (bucket.cache tells more)")));
         }
         let preset = match str_param(p, "preset").filter(|x| !x.is_empty()) {
             Some(id) => Some(s.presets.iter().find(|x| x.id == id).cloned().ok_or_else(|| bad(C, format!("unknown preset `{id}`")))?),
@@ -492,7 +508,7 @@ impl UploadImport {
         let keywords: Vec<String> =
             p.get("keywords").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
         let lib_dir = s.library.as_ref().map(|l| l.dir.clone());
-        // the bucket these originals are for, recorded in each pin: an upload never goes anywhere else
+        // the bucket these originals are for, recorded with each of them: an upload never goes anywhere else
         let destination = store.destination_for(&r).map_err(|e| bad(C, e))?;
         let opts = crate::import::ImportOptions { mode: crate::import::ImportMode::Add, preset, keywords, ..Default::default() };
         let job = crate::import::ImportJob::new(s, opts)?;
@@ -516,43 +532,34 @@ impl UploadImport {
         })
     }
 
-    /// The file work, on any thread: walk the folders, hash each file, pin it into the cache of originals as the
-    /// object it will be, and read the pinned copies for the import. No request to the bucket.
+    /// The file work, on any thread: walk the folders, copy each file into the folder of pending uploads as the object
+    /// it will be (hashed as it is copied: the copy is what is uploaded, whatever happens to the source meanwhile), and
+    /// read the copies for the import. No request to the bucket.
     pub fn prepare(&mut self) {
         let Some(task) = self.task.as_ref() else { return };
         let cancel = &self.cancel;
         let expansion = crate::import::expand_report(&self.paths, self.lib_dir.as_deref(), crate::walk::Limits::default());
-        let locals = hash_all(&expansion.files, cancel, task);
+        let library = self.lib_dir.as_deref().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+        let locals = stage_all(&self.store, &self.r, &self.destination, &library, &expansion.files, cancel, task);
         let out = &mut self.prepared;
         out.unreadable = expansion.unreadable;
         out.unsupported = expansion.unsupported;
-        // where each file goes; pinned into the cache (the import reads it there: no request to the bucket)
         for (i, local) in locals.iter().enumerate() {
-            let h = match &local.hashed {
-                Ok(h) => h,
+            let st = match &local.staged {
+                Ok(st) => st,
                 Err(e) => {
                     out.failed.push(json!({"source": local.source, "error": e}));
                     continue;
                 }
             };
-            let key = lightcraft_bucket_upload::object_key(&self.r.prefix, &h.sha256, &local.name);
-            let path = Location::new(&self.r.id, &key).to_path();
+            let path = st.item.record.path();
+            if st.created {
+                out.staged_now.push(st.item.clone());
+            }
             if let Some((_, first)) = out.targets.iter().find(|(t, _)| *t == path) {
                 out.duplicates
                     .push(json!({"source": local.source, "path": path, "existing": null, "reason": "content", "sameAs": locals[*first].source}));
                 continue;
-            }
-            let pending = matches!(self.store.state(&path), crate::bucket::BucketState::PendingUpload);
-            if pending {
-                // importing it again confirms where a pin with no recorded bucket goes (one recorded is never changed)
-                self.store.confirm_upload_destination(&path, self.destination.clone());
-            }
-            if !self.before.contains_key(&path) && !pending {
-                if let Err(e) = self.store.pin_pending_upload_to(&path, Path::new(&local.source), self.destination.clone()) {
-                    out.failed.push(json!({"source": local.source, "path": path, "error": e}));
-                    continue;
-                }
-                out.pinned_now.push(path.clone());
             }
             out.targets.push((path, i));
         }
@@ -563,47 +570,102 @@ impl UploadImport {
         }
     }
 
-    /// Give back the pins this import made that the library doesn't hold (`keep`), and have the availability
-    /// probe asked again.
-    fn discard(&self, s: &mut Session, keep: &std::collections::HashMap<String, PhotoId>) {
-        for path in &self.prepared.pinned_now {
-            if !keep.contains_key(path) {
-                self.store.discard_pending(path);
+    /// Take back the copies this import made whose photo the library doesn't have (or had before this import: it was
+    /// imported and uploaded already), and have the availability probe asked again. The ones kept.
+    fn settle(&self, s: &mut Session) -> Vec<crate::bucket::pending::Item> {
+        let now = photos_by_path(s);
+        let mut keep = Vec::new();
+        for item in &self.prepared.staged_now {
+            let path = item.record.path();
+            if now.contains_key(&path) && !self.before.contains_key(&path) {
+                keep.push(item.clone());
+            } else {
+                self.store.discard_pending(item);
             }
+        }
+        let probe = s.media.availability.probe();
+        s.media.availability.set_probe(probe);
+        keep
+    }
+
+    /// The import goes no further (another library was opened while the files were read): its copies are taken back.
+    pub fn abandon(mut self, s: &mut Session) {
+        self.task = None;
+        for item in &self.prepared.staged_now {
+            self.store.discard_pending(item);
         }
         let probe = s.media.availability.probe();
         s.media.availability.set_probe(probe);
     }
 
-    /// The import goes no further (another library was opened while the files were read): its pins are given back.
-    pub fn abandon(mut self, s: &mut Session) {
-        self.task = None;
-        let keep = std::collections::HashMap::new();
-        self.discard(s, &keep);
+    /// Record the import of the originals kept (their capture dates and batch, for the manifest) and queue their
+    /// uploads. Their catalog paths.
+    fn queue(&self, s: &Session, kept: &[crate::bucket::pending::Item], batch: &str) -> Vec<String> {
+        let Some(dir) = self.store.pending_dir() else { return Vec::new() };
+        let after = photos_by_path(s);
+        let mut items = Vec::new();
+        for item in kept {
+            let captured = after.get(&item.record.path()).and_then(|id| s.catalog.photo(*id)).and_then(|ph| ph.captured.clone());
+            let record = crate::bucket::pending::Record { batch: Some(batch.to_string()), captured, ..item.record.clone() };
+            if let Err(e) = dir.write_record(&item.id, &record) {
+                log::warn!("bucket import: {e}");
+            }
+            items.push(crate::bucket::pending::Item { record, ..item.clone() });
+        }
+        if !items.is_empty() {
+            let b = crate::bucket::pending::BatchRecord {
+                reference: self.r.id.clone(),
+                prefix: self.r.prefix.clone(),
+                destination: Some(self.destination.clone()),
+                read_profile: Some(self.r.read_profile.clone()),
+                write_profile: self.r.write_profile.clone(),
+                ids: items.iter().map(|i| i.id.clone()).collect(),
+            };
+            if let Err(e) = dir.write_batch(batch, &b) {
+                log::warn!("bucket import: the record of import {batch}: {e}");
+            }
+        }
+        let paths = items.iter().map(|i| i.record.path()).collect();
+        self.uploads.enqueue(items);
+        paths
     }
 
-    /// Add the photos to the library and queue their uploads, on the session's thread: `bucket.import`'s answer.
+    /// Add the photos to the library and queue their uploads, on the session's thread: `bucket.import`'s answer. The
+    /// uploads are queued as soon as the library has the photos, whatever happens after: a photo the library has is
+    /// never left without its upload (even when adding them reports an error after committing some); what fails after
+    /// that is reported in `errors`.
     pub fn finish(mut self, s: &mut Session) -> Result<Value> {
         let p = &self.params.clone();
         let cancel = self.cancel.load(Ordering::Relaxed);
         let Some(prepared) = self.prepared.import.take() else {
             self.task = None;
-            self.discard(s, &self.before.clone());
+            self.settle(s);
             let out = &self.prepared;
             return Ok(
                 json!({"imported": [], "duplicates": out.duplicates, "restored": [], "failed": out.failed, "files": [], "cancelled": cancel, "undo": IMPORT_UNDO}),
             );
         };
         let undo0 = s.undo.len();
-        let report = match crate::import::commit_job(s, &mut self.job, prepared) {
+        #[allow(unused_mut)]
+        let mut committed = crate::import::commit_job(s, &mut self.job, prepared);
+        #[cfg(test)]
+        if crate::bucket::IMPORT_FAIL_AT.with(std::cell::Cell::get) == Some("import") {
+            // (as a commit that applied part of its batch and then failed)
+            committed = Err(crate::EngineError::NotSaved("test".into()));
+        }
+        let batch = format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default());
+        let kept = self.settle(s);
+        let queued_paths = self.queue(s, &kept, &batch);
+        let report = match committed {
             Ok(r) => r,
             Err(e) => {
-                self.discard(s, &self.before.clone());
+                self.task = None;
                 return Err(e);
             }
         };
         let cancelled = self.cancel.load(Ordering::Relaxed);
         self.task = None;
+        let mut errors: Vec<String> = Vec::new();
         let store = self.store.clone();
         let out = &mut self.prepared;
         let locals = &out.locals;
@@ -616,7 +678,13 @@ impl UploadImport {
                 .map(|(path, e)| json!({"source": source_of.get(path.as_str()), "path": path, "location": store.display(path), "error": e})),
         );
         let mut duplicates = std::mem::take(&mut out.duplicates);
-        let report_json = super::library::import::import_batch_done(s, report, None, None)?;
+        let report_json = match super::library::import::import_batch_done(s, report, None, None) {
+            Ok(v) => v,
+            Err(e) => {
+                errors.push(e.to_string());
+                json!({})
+            }
+        };
         for d in report_json["duplicates"].as_array().into_iter().flatten() {
             let mut d = d.clone();
             d["source"] = json!(d["path"].as_str().and_then(|x| source_of.get(x)));
@@ -639,49 +707,35 @@ impl UploadImport {
                 })
             })
             .collect();
-        if !renames.is_empty() {
-            s.commit("Name Imported Photos", lightcraft_catalog::Op::Batch { ops: renames })?;
+        #[allow(unused_mut)]
+        let mut named = if renames.is_empty() { Ok(()) } else { s.commit("Name Imported Photos", lightcraft_catalog::Op::Batch { ops: renames }) };
+        #[cfg(test)]
+        if crate::bucket::IMPORT_FAIL_AT.with(std::cell::Cell::get) == Some("rename") {
+            named = Err(crate::EngineError::NotSaved("test".into()));
+        }
+        if let Err(e) = named {
+            errors.push(e.to_string());
         }
         let n = s.undo.len().saturating_sub(undo0);
         s.merge_undo(n, &format!("Import {} Photo{} into a Bucket", imported.len(), if imported.len() == 1 { "" } else { "s" }));
         if let Some(f) = imported.first().or(restored.first()) {
             s.selection = crate::Selection::single(PhotoId(*f));
         }
-        // files the import didn't take give their pins back
-        self.discard(s, &after);
-        let (out, r, uploads, before) = (&self.prepared, &self.r, &self.uploads, &self.before);
+        let (out, uploads, before) = (&self.prepared, &self.uploads, &self.before);
         let locals = &out.locals;
 
         let smart = if p.get("smartPreviews").and_then(Value::as_bool) == Some(true) && !imported.is_empty() {
-            Some(s.execute("library.smartPreviews", &json!({"ids": imported}))?)
+            match s.execute("library.smartPreviews", &json!({"ids": imported})) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    errors.push(e.to_string());
+                    None
+                }
+            }
         } else {
             None
         };
 
-        // queue the uploads of what this import pinned and the library now has
-        let batch = format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default());
-        let mut queued: Vec<(String, crate::bucket::UploadInfo)> = Vec::new();
-        for (path, i) in &out.targets {
-            let l = &locals[*i];
-            let (Some(id), Ok(h)) = (after.get(path), &l.hashed) else { continue };
-            if !out.pinned_now.contains(path) {
-                continue;
-            }
-            let captured = s.catalog.photo(*id).and_then(|ph| ph.captured.clone());
-            queued.push((
-                path.clone(),
-                crate::bucket::UploadInfo {
-                    name: l.name.clone(),
-                    captured,
-                    size: h.size,
-                    sha256: h.sha256.clone(),
-                    batch: None,
-                    bucket: r.display(""),
-                },
-            ));
-        }
-        let queued_paths: Vec<String> = queued.iter().map(|(p, _)| p.clone()).collect();
-        uploads.enqueue(&batch, &r.id, queued);
         let waited = (p.get("wait").and_then(Value::as_bool) == Some(true)).then(|| uploads.wait(Some(&queued_paths), wait_limit(p)));
 
         let files: Vec<Value> = out
@@ -697,14 +751,15 @@ impl UploadImport {
                     None => json!({"state": "notImported"}),
                 };
                 let key = Location::parse(path).map(|x| x.key).unwrap_or_default();
+                let st = l.staged.as_ref().ok();
                 json!({
                     "source": l.source,
                     "path": path,
                     "key": key,
                     "location": store.display(path),
                     "id": after.get(path).map(|i| i.0),
-                    "size": l.hashed.as_ref().ok().map(|h| h.size),
-                    "sha256": l.hashed.as_ref().ok().map(|h| h.sha256.clone()),
+                    "size": st.map(|h| h.item.record.size),
+                    "sha256": st.map(|h| h.item.record.sha256.clone()),
                     "upload": upload,
                 })
             })
@@ -720,6 +775,9 @@ impl UploadImport {
             "cancelled": cancelled,
             "undo": IMPORT_UNDO,
         });
+        if !errors.is_empty() {
+            result["errors"] = json!(errors);
+        }
         if let Some(sm) = smart {
             result["smartPreviews"] = sm;
         }
@@ -736,23 +794,23 @@ fn uploads_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let store = store(s, C)?;
     let uploads = s.bucket_uploads.clone().ok_or_else(|| bad(C, "this session doesn't upload to buckets"))?;
     let mut out = json!({});
-    // `confirm`: a reference id. Pins of that reference with no recorded bucket get the one it resolves to now
+    // `confirm`: a reference id. Its waiting originals with no recorded bucket get the one it resolves to now
     if let Some(id) = p.get("confirm").filter(|v| !v.is_null()) {
         let id = id.as_str().ok_or_else(|| bad(C, "`confirm` is a bucket reference id"))?;
         let r = store.reference(id).ok_or_else(|| bad(C, format!("unknown bucket reference `{id}`")))?;
         let d = store.destination_for(&r).map_err(|e| bad(C, e))?;
-        let n = store
-            .pending_uploads()
-            .iter()
-            .filter(|path| Location::parse(path).is_some_and(|l| l.reference == id) && store.confirm_upload_destination(path, d.clone()))
-            .count();
-        out["confirmed"] = json!(n);
+        out["confirmed"] = json!(store.confirm_pending(id, &d));
+        uploads.reload(false);
     }
     match p.get("retry") {
-        None | Some(Value::Bool(false)) | Some(Value::Null) => {}
-        Some(Value::Bool(true)) => out["retried"] = json!(uploads.retry(None)),
+        None | Some(Value::Bool(false)) | Some(Value::Null) => uploads.reload(false),
+        Some(Value::Bool(true)) => {
+            uploads.reload(false);
+            out["retried"] = json!(uploads.retry(None));
+        }
         Some(Value::Array(a)) => {
             let paths: Vec<String> = a.iter().filter_map(Value::as_str).map(str::to_string).collect();
+            uploads.reload(false);
             out["retried"] = json!(uploads.retry(Some(&paths)));
         }
         Some(_) => return Err(bad(C, "`retry` is true or a list of catalog paths")),
@@ -760,9 +818,13 @@ fn uploads_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("wait").and_then(Value::as_bool) == Some(true) {
         out["finished"] = json!(uploads.wait(None, wait_limit(p)));
     }
-    let list: Vec<Value> = uploads.list().iter().map(|(path, info, st)| upload_json(&store, path, info, st)).collect();
+    let list: Vec<Value> = uploads.list().iter().map(|(path, item, st)| upload_json(&store, path, item, st)).collect();
+    let (_, missing) = store.pending_items();
     out["pending"] = json!(list.len());
     out["uploads"] = json!(list);
+    // records whose original file is gone: never uploaded, never removed (a person decides)
+    out["missing"] = json!(missing.iter().map(|i| json!({"path": i.record.path(), "location": store.display(&i.record.path()), "name": i.record.name, "file": i.file.to_string_lossy()})).collect::<Vec<_>>());
+    out["folder"] = json!(store.pending_dir().map(|d| d.dir().to_string_lossy().into_owned()));
     out["imports"] = json!(uploads.reports());
     Ok(out)
 }
@@ -842,7 +904,8 @@ fn evict(s: &mut Session, p: &Value) -> Result<Value> {
     let paths: Vec<String> = if p.get("ids").is_some() || p.get("id").is_some() {
         bucket_targets(s, p)?.0.into_iter().map(|(_, path)| path).collect()
     } else {
-        store.cached_paths()
+        // (originals waiting for their upload are listed as kept: nothing evicts them)
+        store.cached_paths().into_iter().chain(store.pending_uploads()).collect()
     };
     let mut evicted = 0usize;
     let mut bytes = 0u64;

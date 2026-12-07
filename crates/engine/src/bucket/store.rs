@@ -11,9 +11,11 @@ use std::time::{Duration, Instant};
 
 use lightcraft_bucket::{Counters, Error, ListPage};
 use serde::Serialize;
+use serde_json::Value;
 
 use super::cache::{Cache, DEFAULT_LIMIT_MB, Destination, Pin};
 use super::object_store::{Connector, ObjectStore, default_connector};
+use super::pending::{Item, ItemLock, PendingDir, Record, Staged};
 use super::{BUCKET_CANCELLED, BUCKET_OFFLINE, BUCKET_REMOTE, BucketRef, Location};
 use crate::activity::{Activity, Cancel, Unit};
 use crate::media::{ProbeInfo, RangeFile};
@@ -109,6 +111,31 @@ pub struct CacheReport {
     /// Why the folder isn't in use as the cache (one with other files in it, a link), when it isn't.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Something to know about the folder (an index that didn't read and was set aside).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+    /// The folder of originals waiting for their upload on this computer (`None`: none is in use).
+    pub pending_dir: Option<String>,
+    /// Originals waiting there, and their bytes.
+    pub pending_files: usize,
+    pub pending_bytes: u64,
+    /// Records there whose original file is gone, and files there with no record (both kept, never removed).
+    pub pending_missing: usize,
+    pub pending_orphans: usize,
+    /// Why that folder isn't in use, when it isn't (then nothing can be imported with upload).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_error: Option<String>,
+}
+
+/// The folder of originals waiting for upload, as the store knows it.
+#[derive(Default)]
+struct PendingState {
+    dir: Option<PendingDir>,
+    error: Option<String>,
+    /// By catalog path.
+    items: HashMap<String, Item>,
+    missing: Vec<Item>,
+    orphans: usize,
 }
 
 /// The uploader's queue (not part of this module): registered with [`BucketStore::register_upload_queue`], it tells
@@ -232,6 +259,8 @@ pub struct BucketStore {
     credentials: Mutex<Option<PathBuf>>,
     /// The library's references this computer hasn't approved: named in their refusals.
     unapproved: RwLock<Vec<String>>,
+    /// Originals waiting for their upload ([`super::pending`]).
+    pending: RwLock<PendingState>,
 }
 
 /// A download's place in [`BucketStore::inflight`]: one download per photo at a time. The entry goes when the last
@@ -294,6 +323,7 @@ impl BucketStore {
             uploads: Mutex::new(None),
             credentials: Mutex::new(None),
             unapproved: RwLock::new(Vec::new()),
+            pending: RwLock::new(PendingState::default()),
         }
     }
 
@@ -514,13 +544,20 @@ impl BucketStore {
         lock(&self.inflight).len()
     }
 
-    /// Whether `path`'s original is in the cache (memory only: no file system or network call).
+    /// Whether `path`'s original is on this computer: waiting for its upload, or in the cache (memory only: no file
+    /// system or network call).
     pub fn is_local(&self, path: &str) -> bool {
-        lock(&self.cache).contains(path)
+        self.pending.read().unwrap_or_else(PoisonError::into_inner).items.contains_key(path) || lock(&self.cache).contains(path)
     }
 
-    /// `path`'s cached file, marked used and held while the lease lives.
+    /// `path`'s original on this computer: the one waiting for its upload (never removed before its upload is
+    /// verified), else the cached one, marked used and held while the lease lives.
     pub fn local_file(self: &Arc<Self>, path: &str) -> Option<(PathBuf, Lease)> {
+        if let Some(item) = self.pending.read().unwrap_or_else(PoisonError::into_inner).items.get(path)
+            && item.file.is_file()
+        {
+            return Some((item.file.clone(), Lease { store: self.clone(), path: String::new() }));
+        }
         let mut c = lock(&self.cache);
         let file = c.touch(path)?;
         c.lease(path);
@@ -709,7 +746,10 @@ impl BucketStore {
         if let Some((done, total)) = lock(&self.uploads).as_ref().and_then(|q| q.progress(path)) {
             return BucketState::Uploading { done, total };
         }
-        let cached = lock(&self.cache).get(path).map(|e| e.pin);
+        if self.pending.read().unwrap_or_else(PoisonError::into_inner).items.contains_key(path) {
+            return BucketState::PendingUpload;
+        }
+        let cached = if lock(&self.cache).contains(path) { Some(lock(&self.cache).get(path).and_then(|e| e.pin)) } else { None };
         match cached {
             Some(Some(Pin::PendingUpload)) => BucketState::PendingUpload,
             Some(None) => BucketState::Local,
@@ -739,64 +779,230 @@ impl BucketStore {
 
     pub fn cache_report(&self) -> CacheReport {
         let c = lock(&self.cache);
+        let p = self.pending.read().unwrap_or_else(PoisonError::into_inner);
         CacheReport {
             dir: c.dir().map(|d| d.to_string_lossy().into_owned()),
             limit_bytes: c.limit(),
             used_bytes: c.used(),
             files: c.len(),
-            pinned: c.entries().filter(|(_, e)| e.pin.is_some()).count(),
+            pinned: c.entries().filter(|(_, e)| e.pin.is_some()).count() + p.items.len(),
             error: c.error().map(str::to_string),
+            notice: c.notice().map(str::to_string),
+            pending_dir: p.dir.as_ref().map(|d| d.dir().to_string_lossy().into_owned()),
+            pending_files: p.items.len(),
+            pending_bytes: p.items.values().map(|i| i.record.size).sum(),
+            pending_missing: p.missing.len(),
+            pending_orphans: p.orphans,
+            pending_error: p.error.clone(),
         }
     }
 
-    /// Put the local file `src` into the cache as `path`'s original, pinned [`Pin::PendingUpload`] (never evicted until
-    /// [`Self::unpin`]): the uploader's first step for a photo imported with upload. Copied, so `src` stays as it was.
-    pub fn pin_pending_upload(&self, path: &str, src: &Path) -> Result<PathBuf, String> {
-        self.pin(path, src, None)
-    }
-
-    /// [`Self::pin_pending_upload`], recording in the pin itself the bucket the upload must go to (written in the same
-    /// `index.json` as the pin: no pin without it). An upload goes nowhere else ([`Self::upload_destination`]).
-    pub fn pin_pending_upload_to(&self, path: &str, src: &Path, destination: Destination) -> Result<PathBuf, String> {
-        self.pin(path, src, Some(destination))
-    }
-
-    fn pin(&self, path: &str, src: &Path, destination: Option<Destination>) -> Result<PathBuf, String> {
-        let l = Location::parse(path).ok_or_else(|| format!("{path}: not a bucket location"))?;
-        let mut c = lock(&self.cache);
-        let dest = c.file_for(&l).ok_or("no folder for the bucket cache on this machine")?;
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    /// Use `dir` as the folder of originals waiting for their upload (`None`: none on this computer; nothing can be
+    /// imported with upload), and read what waits there. Originals an older version pinned in the cache are moved
+    /// into it first (copied, recorded, and only then taken out of the cache).
+    pub fn configure_pending(&self, dir: Option<PathBuf>) {
+        {
+            let mut p = self.pending.write().unwrap_or_else(PoisonError::into_inner);
+            if p.dir.as_ref().map(|d| d.dir()) != dir.as_deref() {
+                *p = PendingState::default();
+                match dir.as_deref().map(PendingDir::open) {
+                    Some(Ok(d)) => p.dir = Some(d),
+                    Some(Err(e)) => {
+                        log::warn!("bucket pending: {e}");
+                        p.error = Some(e);
+                    }
+                    None => p.error = Some("no folder on this computer for originals waiting for their upload".into()),
+                }
+            }
         }
-        let part = dest.with_extension("partial");
-        let size = std::fs::copy(src, &part).map_err(|e| {
-            let _ = std::fs::remove_file(&part);
-            format!("{}: {e}", src.display())
+        self.migrate_legacy_pins();
+        self.rescan_pending();
+    }
+
+    /// Read again what waits in the folder (another process may have added or finished some).
+    pub fn rescan_pending(&self) {
+        let Some(dir) = self.pending_dir() else { return };
+        let scan = dir.scan();
+        let mut p = self.pending.write().unwrap_or_else(PoisonError::into_inner);
+        p.items = scan.items.into_iter().map(|i| (i.record.path(), i)).collect();
+        p.missing = scan.missing;
+        p.orphans = scan.orphans;
+    }
+
+    /// The folder of originals waiting for their upload, when one is in use.
+    pub fn pending_dir(&self) -> Option<PendingDir> {
+        self.pending.read().unwrap_or_else(PoisonError::into_inner).dir.clone()
+    }
+
+    /// Why there is no folder of originals waiting for upload, when there isn't.
+    pub fn pending_error(&self) -> Option<String> {
+        self.pending.read().unwrap_or_else(PoisonError::into_inner).error.clone()
+    }
+
+    /// The original waiting at `path`, as last read.
+    pub fn pending_item(&self, path: &str) -> Option<Item> {
+        self.pending.read().unwrap_or_else(PoisonError::into_inner).items.get(path).cloned()
+    }
+
+    /// Every original waiting for its upload, as last read (and those whose file is gone).
+    pub fn pending_items(&self) -> (Vec<Item>, Vec<Item>) {
+        let p = self.pending.read().unwrap_or_else(PoisonError::into_inner);
+        let mut v: Vec<Item> = p.items.values().cloned().collect();
+        v.sort_by_key(|i| i.record.path());
+        (v, p.missing.clone())
+    }
+
+    /// The catalog paths of the originals waiting for their upload.
+    pub fn pending_uploads(&self) -> Vec<String> {
+        self.pending_items().0.iter().map(|i| i.record.path()).collect()
+    }
+
+    /// Copy the local file `src` in as an original waiting for its upload to reference `r`'s bucket at `destination`
+    /// (its key from the SHA-256 of the bytes copied), with its record. `created: false` when that original was
+    /// waiting already.
+    pub fn stage_pending(
+        &self,
+        src: &Path,
+        r: &BucketRef,
+        destination: &Destination,
+        library: &str,
+        cancel: &AtomicBool,
+        progress: Option<&AtomicU64>,
+    ) -> Result<Staged, String> {
+        let dir = self.pending_dir().ok_or_else(|| self.pending_error().unwrap_or_else(|| "no folder for originals waiting for upload".into()))?;
+        let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let record = Record {
+            reference: r.id.clone(),
+            destination: Some(destination.clone()),
+            read_profile: Some(r.read_profile.clone()),
+            write_profile: r.write_profile.clone(),
+            name: name.clone(),
+            library: library.to_string(),
+            ..Record::default()
+        };
+        let staged = dir.stage(src, record, |sha| lightcraft_bucket_upload::object_key(&r.prefix, sha, &name), cancel, progress)?;
+        self.pending.write().unwrap_or_else(PoisonError::into_inner).items.insert(staged.item.record.path(), staged.item.clone());
+        Ok(staged)
+    }
+
+    /// Take back an original staged by [`Self::stage_pending`] that won't be uploaded (its import didn't add it).
+    pub fn discard_pending(&self, item: &Item) {
+        if let Some(dir) = self.pending_dir()
+            && dir.discard(item)
+        {
+            self.pending.write().unwrap_or_else(PoisonError::into_inner).items.remove(&item.record.path());
+        }
+    }
+
+    /// Hold the original `item` for its upload: `None` while another process (or worker) has it.
+    pub fn lock_pending(&self, item: &Item) -> Result<Option<ItemLock>, String> {
+        self.pending_dir().ok_or("no folder for originals waiting for upload")?.lock(&item.id)
+    }
+
+    /// `item`'s upload was verified (its object has `size` and `etag`): its file goes into the cache of originals as an
+    /// ordinary, evictable download (or is deleted when the cache can't take it), then its record is removed.
+    pub fn finish_pending(&self, item: &Item, held: ItemLock, size: u64, etag: &str) -> Result<(), String> {
+        let dir = self.pending_dir().ok_or("no folder for originals waiting for upload")?;
+        let path = item.record.path();
+        let l = Location::new(&item.record.reference, &item.record.key);
+        let dest = lock(&self.cache).file_for(&l);
+        dir.finish(item, held, |file| {
+            let Some(dest) = &dest else { return };
+            // copied (or moved) without the cache's lock: the grid reads it every frame
+            match super::cache::place_file(file, dest, true) {
+                Ok(n) => {
+                    let mut c = lock(&self.cache);
+                    c.insert(&l, n, etag);
+                    for gone in c.evict_to_limit(&path) {
+                        log::info!("bucket cache: evicted {}", super::display_path(&remote_refs(&self.refs), &gone));
+                    }
+                    c.save();
+                }
+                Err(e) => log::warn!("bucket cache: the uploaded original {} isn't kept: {e}", self.display(&path)),
+            }
         })?;
-        std::fs::rename(&part, &dest).map_err(|e| format!("{}: {e}", dest.display()))?;
-        c.insert(&l, size, "");
-        c.set_pin(path, Some(Pin::PendingUpload));
-        c.set_destination(path, destination);
-        c.save();
-        Ok(dest)
-    }
-
-    /// The bucket `path`'s pending upload must go to, as recorded when it was pinned (`None`: not pinned, or pinned
-    /// with none recorded: such an upload doesn't start).
-    pub fn upload_destination(&self, path: &str) -> Option<Destination> {
-        lock(&self.cache).entries().find(|(p, e)| p.as_str() == path && e.pin == Some(Pin::PendingUpload)).and_then(|(_, e)| e.destination.clone())
-    }
-
-    /// Record where a pending upload with no destination must go (the person confirmed it). False when `path` isn't
-    /// waiting for its upload or already has one (a recorded destination is never changed).
-    pub fn confirm_upload_destination(&self, path: &str, destination: Destination) -> bool {
-        let mut c = lock(&self.cache);
-        let open = c.entries().any(|(p, e)| p.as_str() == path && e.pin == Some(Pin::PendingUpload) && e.destination.is_none());
-        if open {
-            c.set_destination(path, Some(destination));
-            c.save();
+        self.pending.write().unwrap_or_else(PoisonError::into_inner).items.remove(&path);
+        if let Ok(remote) = self.remote(&l.reference) {
+            remote.learn(&l.key, ObjectInfo { size, etag: etag.to_string(), last_modified: None });
         }
-        open
+        Ok(())
+    }
+
+    /// Record where the waiting originals of reference `id` that have no bucket recorded go (a person confirmed it):
+    /// how many. One recorded is never changed.
+    pub fn confirm_pending(&self, id: &str, destination: &Destination) -> usize {
+        let Some(dir) = self.pending_dir() else { return 0 };
+        let mut n = 0;
+        for item in self.pending_items().0 {
+            if item.record.reference != id || item.record.destination.is_some() {
+                continue;
+            }
+            let Ok(Some(held)) = dir.lock(&item.id) else { continue };
+            let record = Record { destination: Some(destination.clone()), ..item.record.clone() };
+            // the copy under its new name and record first; the old ones go only once those are in place
+            if dir.adopt(&item.file, record).is_ok() {
+                let _ = dir.finish(&item, held, |_| {});
+                n += 1;
+            }
+        }
+        self.rescan_pending();
+        n
+    }
+
+    /// Move originals an older version pinned in the cache into the folder of originals waiting for upload: each is
+    /// copied there with its record (from the pin and, when there, the old `uploads.json`), and only then unpinned and
+    /// removed from the cache. Without that folder they stay pinned (never evicted).
+    fn migrate_legacy_pins(&self) {
+        let Some(dir) = self.pending_dir() else { return };
+        let (pins, cache_dir, unkeyed) = {
+            let c = lock(&self.cache);
+            (c.legacy_pins(), c.dir().map(Path::to_path_buf), c.unkeyed_files())
+        };
+        let Some(cache_dir) = cache_dir else { return };
+        let legacy: HashMap<String, Value> = std::fs::read(cache_dir.join("uploads.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|v| v.get("jobs").and_then(Value::as_object).map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect()))
+            .unwrap_or_default();
+        let text = |path: &str, k: &str| legacy.get(path).and_then(|v| v.get(k)).and_then(Value::as_str).map(str::to_string);
+        let record_of = |path: &str, l: &Location, destination: Option<Destination>| Record {
+            reference: l.reference.clone(),
+            key: l.key.clone(),
+            destination,
+            name: text(path, "name").unwrap_or_else(|| l.file_name().to_string()),
+            captured: text(path, "captured"),
+            sha256: text(path, "sha256").unwrap_or_default(),
+            ..Record::default()
+        };
+        let mut moved = false;
+        for (path, entry) in pins {
+            let l = Location::new(&entry.reference, &entry.key);
+            let Some(src) = lock(&self.cache).file_for(&l) else { continue };
+            match dir.adopt(&src, record_of(&path, &l, entry.destination.clone())) {
+                Ok(_) => {
+                    let mut c = lock(&self.cache);
+                    c.clear_pin(&path);
+                    let _ = c.remove(&path);
+                    moved = true;
+                    log::info!("bucket: {} moved to the folder of originals waiting for upload", l.to_path());
+                }
+                Err(e) => log::warn!("bucket: {} stays pinned in the cache: {e}", l.to_path()),
+            }
+        }
+        // an index that didn't read: the old queue's file still names what was waiting
+        for path in legacy.keys() {
+            let Some(l) = Location::parse(path) else { continue };
+            let Some(src) = lock(&self.cache).file_for(&l).filter(|f| unkeyed.contains(f)) else { continue };
+            if dir.adopt(&src, record_of(path, &l, None)).is_ok() {
+                let mut c = lock(&self.cache);
+                c.touch(path);
+                let _ = c.remove(path);
+                moved = true;
+            }
+        }
+        if moved {
+            lock(&self.cache).save();
+        }
     }
 
     /// The bucket reference `r` stands for, as this computer's credentials resolve its read profile (the one the
@@ -811,21 +1017,6 @@ impl BucketStore {
             }
         }
         Ok(read)
-    }
-
-    /// Take `path`'s pin off (its upload was verified): from now on it is a cached original like any other.
-    pub fn unpin(&self, path: &str) -> bool {
-        let mut c = lock(&self.cache);
-        let done = c.set_pin(path, None);
-        c.save();
-        done
-    }
-
-    /// The cached originals waiting for their upload, by catalog path.
-    pub fn pending_uploads(&self) -> Vec<String> {
-        let mut v: Vec<String> = lock(&self.cache).entries().filter(|(_, e)| e.pin == Some(Pin::PendingUpload)).map(|(p, _)| p.clone()).collect();
-        v.sort();
-        v
     }
 
     /// The reference `id` in use, when there is one.
@@ -846,6 +1037,13 @@ impl BucketStore {
         Ok(made)
     }
 
+    /// A client for `r` as its read profile names it (not one of the references in use: an upload's own reference, as
+    /// its record says). No request is made.
+    pub fn client_for(&self, r: &BucketRef) -> Result<Arc<dyn ObjectStore>, String> {
+        let connector = self.connector.read().unwrap_or_else(PoisonError::into_inner).clone();
+        connector(r, &self.counters).map_err(|e| sanitize(&e))
+    }
+
     /// A client signing with `r`'s write profile (checked against the reference as the read profile is), counting
     /// into the same counters. An error when the reference has none or this computer's credentials file lacks it.
     pub fn writer(&self, r: &BucketRef) -> Result<Arc<dyn ObjectStore>, String> {
@@ -859,27 +1057,6 @@ impl BucketStore {
     /// The cache folder in use on this machine.
     pub fn cache_dir(&self) -> Option<PathBuf> {
         lock(&self.cache).dir().map(Path::to_path_buf)
-    }
-
-    /// `path`'s upload was verified: unpinned (an ordinary cached original from now on), and the object's size and
-    /// ETag known (no lookup before its next ranged read).
-    pub fn upload_verified(&self, path: &str, size: u64, etag: &str) {
-        self.unpin(path);
-        if let Some(l) = Location::parse(path)
-            && let Ok(remote) = self.remote(&l.reference)
-        {
-            remote.learn(&l.key, ObjectInfo { size, etag: etag.to_string(), last_modified: None });
-        }
-    }
-
-    /// Take back a pin [`Self::pin_pending_upload`] made for a file that won't be uploaded (the import didn't add it):
-    /// unpinned and removed from the cache.
-    pub fn discard_pending(&self, path: &str) {
-        let mut c = lock(&self.cache);
-        if c.set_pin(path, None) {
-            let _ = c.remove(path);
-        }
-        c.save();
     }
 
     /// Register the uploader's queue: it is handed [`Self::pending_uploads`] at once (uploads resume after a restart).

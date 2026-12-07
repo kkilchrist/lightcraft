@@ -39,6 +39,8 @@ pub struct FakeBucket {
     /// The bucket this fake says it is ([`ObjectStore::destination`]); `None`: `s3` `photos-1` at the S3 default.
     pub identity: Mutex<Option<super::Destination>>,
     next_etag: Mutex<u64>,
+    /// The `x-amz-meta-*` values each upload was sent with (lower-case names, no prefix), as HEAD returns them.
+    metadata: Mutex<BTreeMap<String, Vec<(String, String)>>>,
 }
 
 impl FakeBucket {
@@ -48,6 +50,7 @@ impl FakeBucket {
 
     /// Put (or replace, with a new ETag) `key`.
     pub fn put(&self, key: &str, bytes: Vec<u8>) {
+        self.metadata.lock().unwrap_or_else(PoisonError::into_inner).remove(key);
         let mut n = self.next_etag.lock().unwrap_or_else(PoisonError::into_inner);
         *n += 1;
         self.objects.lock().unwrap_or_else(PoisonError::into_inner).insert(key.to_string(), (bytes, format!("etag-{n}")));
@@ -80,6 +83,11 @@ impl FakeBucket {
         self.meta(key).is_some()
     }
 
+    /// The metadata `key` was uploaded with, by name.
+    pub fn metadata_of(&self, key: &str) -> Option<BTreeMap<String, String>> {
+        self.meta(key).map(|m| m.metadata.into_iter().collect())
+    }
+
     /// The bytes ranged reads asked for.
     pub fn range_bytes(&self) -> u64 {
         self.calls().iter().map(|c| if let Call::Range { len, .. } = c { *len } else { 0 }).sum()
@@ -102,7 +110,7 @@ impl FakeBucket {
             etag: e.clone(),
             last_modified: None,
             content_type: None,
-            metadata: vec![],
+            metadata: self.metadata.lock().unwrap_or_else(PoisonError::into_inner).get(key).cloned().unwrap_or_default(),
         })
     }
 }
@@ -209,6 +217,7 @@ impl ObjectStore for FakeBucket {
             return Err(Error::PreconditionFailed { code: Some("PreconditionFailed".into()) });
         }
         self.put(key, bytes);
+        self.metadata.lock().unwrap_or_else(PoisonError::into_inner).insert(key.to_string(), opts.metadata.to_vec());
         progress(len);
         Ok(PutResult { etag: self.meta(key).map(|m| m.etag) })
     }
