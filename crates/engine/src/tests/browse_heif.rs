@@ -164,3 +164,36 @@ fn a_heif_grid_thumbnail_reads_only_its_own_thumbnail() {
         }
     }
 }
+
+/// The browse probe and the grid thumbnail of a HEIF read through whatever opens the file: one that is not on disk is
+/// described and thumbnailed as the bytes themselves are, from part of it, and is never looked for on disk.
+#[test]
+fn a_heif_is_probed_and_thumbnailed_through_any_opener() {
+    if !heif_built() {
+        return;
+    }
+    let file = hif(5);
+    let path = "mem://DSC00006.HIF";
+    let (opener, reads) = crate::files::tests::mem_opener(path, file.clone());
+
+    let probed = crate::files::header_probe_over(opener.clone())(path).expect("described from its header").unwrap();
+    let (direct, _) = header_probe_counting(path, &file);
+    assert_eq!(format!("{probed:?}"), format!("{:?}", direct.unwrap().unwrap()));
+    let read: u64 = reads.lock().unwrap().iter().map(|&(_, len)| len as u64).sum();
+    assert!(read < file.len() as u64 / 2, "read {read} of {} bytes", file.len());
+
+    reads.lock().unwrap().clear();
+    let max_edge = 192; // the file's own thumbnail (384 px) covers it
+    let ranged = crate::files::reduced_loader_over(opener.clone())(path, max_edge, Default::default()).unwrap();
+    let whole = crate::files::load_vec_reduced(file.clone(), max_edge, Default::default()).unwrap();
+    assert_eq!((ranged.0.width, ranged.0.height, ranged.2), (whole.0.width, whole.0.height, whole.2));
+    assert!(ranged.0.data == whole.0.data, "the same picture");
+    let read: u64 = reads.lock().unwrap().iter().map(|&(_, len)| len as u64).sum();
+    assert!(read < file.len() as u64 / 2, "read {read} of {} bytes", file.len());
+
+    assert!(
+        crate::files::header_probe_over(opener.clone())("mem://other.HIF").is_none(),
+        "a file the opener can't open is left to the whole-file probe"
+    );
+    assert!(crate::files::reduced_loader_over(opener)("mem://other.HIF", max_edge, Default::default()).is_err());
+}

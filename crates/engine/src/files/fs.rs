@@ -145,53 +145,60 @@ pub fn fs_hooks() -> (FileLoader, FileProbe) {
 }
 
 /// The filesystem header probe for browsing a folder (Local, [`crate::media::MediaCache::header_probe`]):
-/// [`super::heif::header_probe`] of the file, which describes a HEIF from the few ranges that describe
-/// it and leaves it unhashed. `None` for anything else, and for a file the whole read would refuse.
+/// [`header_probe_over`] the local file system.
 pub fn fs_header_probe() -> HeaderProbe {
-    Arc::new(|path: &str| {
+    header_probe_over(fs_range_opener())
+}
+
+/// The header probe over files `opener` opens: [`super::heif::header_probe`] of the file, which describes a HEIF from
+/// the few ranges that describe it and leaves it unhashed. `None` for anything else, and for a file the whole read
+/// would refuse.
+pub fn header_probe_over(opener: RangeOpener) -> HeaderProbe {
+    Arc::new(move |path: &str| {
         if !super::heif::is_heif_name(path) {
             return None;
         }
-        let file = crate::read_file::open_for_read(path).ok()?;
-        let meta = file.metadata().ok().filter(|m| m.is_file() && m.len() <= crate::read_file::MAX_MEDIA_BYTES)?;
+        let mut file = opener(path).ok()?;
+        let len = file.len();
+        if len > crate::read_file::MAX_MEDIA_BYTES {
+            return None;
+        }
         // waits at the memory gate for the file's length, as `fs_hooks`' probe does: the ranged read and the probe each
         // hold a buffer of the file's length (untouched pages are never written, but they are counted the same)
-        let _permit = crate::memory::work_gate().acquire(usize::try_from(meta.len()).unwrap_or(usize::MAX));
-        let r = super::heif::header_probe(path, meta.len(), &mut read_at(&file))?;
+        let _permit = crate::memory::work_gate().acquire(usize::try_from(len).unwrap_or(usize::MAX));
+        let r = super::heif::header_probe(path, len, &mut |offset, buf| file.read_at(offset, buf))?;
         Some(r.map(|mut info| {
-            info.file_modified = modified_iso(&meta);
+            info.file_modified = file.modified();
             info
         }))
     })
 }
 
-/// The filesystem [`ReducedLoader`]: [`load_vec_reduced`] of the file, gated like [`fs_hooks`]' loader.
+/// The filesystem [`ReducedLoader`]: [`reduced_loader_over`] the local file system.
 pub fn fs_reduced_loader() -> ReducedLoader {
-    Arc::new(|path: &str, max_edge: usize, with: RawDecode<'_>| {
-        if super::heif::is_heif_name(path)
-            && let Ok(file) = crate::read_file::open_for_read(path)
-            && let Some(len) = file.metadata().ok().filter(|m| m.is_file() && m.len() <= crate::read_file::MAX_MEDIA_BYTES).map(|m| m.len())
-        {
-            // a HEIF: its own thumbnail, read from the ranges it takes ([`super::heif::reduced`]); gated as `fs_load` gates
-            let gate = crate::memory::work_gate();
-            let weight = usize::try_from(len).unwrap_or(usize::MAX).saturating_mul(load_weight(max_edge));
-            let _permit = if crate::memory::is_background() { gate.acquire(weight) } else { gate.acquire_urgent(weight) };
-            let r = super::heif::reduced(path, len, max_edge, with, &mut read_at(&file));
-            crate::memory::release();
-            return r;
-        }
-        fs_load(path, max_edge, |bytes| load_vec_reduced(bytes, max_edge, with))
-    })
+    reduced_loader_over(fs_range_opener())
 }
 
-/// `read_at(offset, buf)` over an open file (see [`lightcraft_codecs::ReadAt`]).
-fn read_at(file: &std::fs::File) -> impl FnMut(u64, &mut [u8]) -> std::io::Result<()> + '_ {
-    move |offset, buf| {
-        use std::io::{Read, Seek, SeekFrom};
-        let mut f = file;
-        f.seek(SeekFrom::Start(offset))?;
-        f.read_exact(buf)
-    }
+/// The [`ReducedLoader`] over files `opener` opens: [`load_vec_reduced`] of the file, gated like [`fs_hooks`]' loader.
+/// A HEIF is read in the ranges its own thumbnail takes ([`super::heif::reduced`]); anything else is read whole.
+pub fn reduced_loader_over(opener: RangeOpener) -> ReducedLoader {
+    Arc::new(move |path: &str, max_edge: usize, with: RawDecode<'_>| {
+        let mut file = opener(path).map_err(|e| format!("{path}: {e}"))?;
+        let len = file.len();
+        let gate = crate::memory::work_gate();
+        let weight = usize::try_from(len).unwrap_or(usize::MAX).saturating_mul(load_weight(max_edge));
+        let _permit = if crate::memory::is_background() { gate.acquire(weight) } else { gate.acquire_urgent(weight) };
+        let r = if super::heif::is_heif_name(path) && len <= crate::read_file::MAX_MEDIA_BYTES {
+            // a HEIF: its own thumbnail, read from the ranges it takes
+            super::heif::reduced(path, len, max_edge, with, &mut |offset, buf| file.read_at(offset, buf))
+        } else {
+            let bytes = read_whole(&mut *file, crate::read_file::MAX_MEDIA_BYTES).map_err(|e| format!("{path}: {e}"))?;
+            load_vec_reduced(bytes, max_edge, with)
+        };
+        // the file, the samples and the intermediate images are gone: give their pages back
+        crate::memory::release();
+        r
+    })
 }
 
 /// How many times its file's size a load to `max_edge` counts for at the memory gate.

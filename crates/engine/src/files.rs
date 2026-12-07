@@ -26,7 +26,7 @@ pub use colour::bin_factor;
 pub(crate) use colour::clipped_white;
 #[cfg(test)]
 use fs::quick_image_srgb;
-pub use fs::{fs_header_probe, fs_hooks, fs_pair_loader, fs_range_opener, fs_reduced_loader, read_whole};
+pub use fs::{fs_header_probe, fs_hooks, fs_pair_loader, fs_range_opener, fs_reduced_loader, header_probe_over, read_whole, reduced_loader_over};
 pub(crate) use heif::is_heif_name;
 #[cfg(test)]
 pub(crate) use heif::{header_probe, reduced};
