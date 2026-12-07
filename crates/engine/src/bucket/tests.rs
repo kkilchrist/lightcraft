@@ -658,3 +658,17 @@ fn a_raw_with_a_smart_preview_gets_its_grid_thumbnail_with_no_request() {
     assert_eq!(thumb["ok"], true, "{thumb}");
     assert!(r.fake.calls().is_empty(), "{:?}", r.fake.calls());
 }
+
+/// A grid thumbnail that can't be made is the command's error, not `ok: true` around `ok: false` (measurement C), and
+/// its text keeps the sentinel.
+#[test]
+fn a_grid_thumbnail_that_cant_be_made_is_an_error() {
+    let mut r = rig("thumb-error");
+    r.fake.put("shoot/a.jpg", jpeg(96, 64, 3));
+    add(&mut r.s, &["shoot/a.jpg"]);
+    let id = r.s.active().unwrap();
+    r.s.execute("bucket.evict", &json!({})).unwrap();
+    let e = r.s.execute("photo.gridThumbnail", &json!({"id": id.0, "fresh": true})).unwrap_err();
+    assert!(e.to_string().contains(BUCKET_REMOTE), "{e}");
+    assert_ne!(e.kind(), crate::ErrorKind::BadParams);
+}

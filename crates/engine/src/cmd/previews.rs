@@ -1113,7 +1113,8 @@ fn grid_thumbnail(s: &mut Session, p: &Value) -> Result<Value> {
     };
     Ok(match r.rendered {
         Ok(img) => json!({"id": id.0, "ok": true, "width": img.image.width, "height": img.image.height, "source": source, "ms": ms}),
-        Err(e) => json!({"id": id.0, "ok": false, "error": e, "ms": ms}),
+        // a thumbnail that couldn't be made is the command's error (the sentinel, e.g. BUCKET_REMOTE, kept whole)
+        Err(e) => return Err(crate::EngineError::Other(format!("{C}: {e}"))),
     })
 }
 
@@ -1152,7 +1153,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Grid Thumbnail",
             [],
             None,
-            "{id?, edge?: 256 (16..2048), fresh?: false (leave the thumbnail caches out)} — make one photo's grid thumbnail as the grid does, as background work (an unedited raw's kept thumbnail or embedded preview first, else the thumbnail render; an original in a bucket is never downloaded for it) → {id, ok: true, width, height, source: cached|embedded|rendered, ms} | {id, ok: false, error (e.g. the BUCKET_REMOTE sentinel), ms}",
+            "{id?, edge?: 256 (16..2048), fresh?: false (leave the thumbnail caches out)} — make one photo's grid thumbnail as the grid does, as background work (an unedited raw's kept thumbnail or embedded preview first, else the thumbnail render; an original in a bucket is never downloaded for it) → {id, ok: true, width, height, source: cached|embedded|rendered, ms}; a thumbnail that can't be made is an error (its text carries the sentinel, e.g. BUCKET_REMOTE)",
             always,
             grid_thumbnail
         ),

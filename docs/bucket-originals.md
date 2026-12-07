@@ -448,6 +448,10 @@ what the grid would show and what it cost.
 ← {"id": 41, "ok": true, "width": 256, "height": 171, "source": "embedded", "ms": 410}
 ```
 
+A thumbnail that can't be made is the command's error (kind `other`), worded `photo.gridThumbnail: <reason>`, so the
+sentinel stays matchable, e.g. `photo.gridThumbnail: the original is in the bucket; it isn't downloaded in the
+background`. (Before, it answered `ok: true` around an inner `"ok": false`.)
+
 ## For a UI
 
 - Badges: `bucket.status` (from memory, no request): `pendingUpload` (in the cache, waiting), `uploading` (`done`,
