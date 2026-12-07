@@ -93,6 +93,7 @@ pub fn window_violations() -> usize {
 pub const BUCKET_ON_WINDOW_THREAD: &str = "a bucket request can't run on the window's thread";
 
 /// `Err` (counted, logged) when this thread is the window's: a bucket request must not run here.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn off_window_thread(what: &str) -> Result<(), String> {
     if !on_window_thread() {
         return Ok(());
@@ -255,4 +256,13 @@ mod location_tests {
 thread_local! {
     /// Where `bucket.import` fails in a test: `import` (the import itself, after adding its photos), `rename`.
     pub(crate) static IMPORT_FAIL_AT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// No buckets on the web: [`crate::Session::with_bucket`] installs nothing there (callers shared with the desktop build
+/// stay as they are).
+#[cfg(target_arch = "wasm32")]
+impl crate::Session {
+    pub fn with_bucket(self) -> Self {
+        self
+    }
 }
