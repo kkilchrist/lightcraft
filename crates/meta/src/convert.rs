@@ -123,6 +123,8 @@ pub(crate) fn to_craft(m: &Metadata) -> craft_metadata::Metadata {
         label: m.label.clone(),
         regions: m.regions.iter().map(region_to_craft).collect(),
         focus: m.focus.as_ref().map(focus_to_craft),
+        capture_sequence: None,
+        shutter: None,
         fuji_recipe: None,
     }
 }
