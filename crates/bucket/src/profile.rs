@@ -1,0 +1,295 @@
+//! Where a bucket is and how to sign for it: [`Provider`], [`Capabilities`], [`Profile`],
+//! [`Credentials`] (with a [`Secret`] that never prints) and the credentials file.
+
+use std::path::{Path, PathBuf};
+
+use crate::Error;
+
+/// The service behind a bucket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Provider {
+    /// Amazon S3.
+    S3,
+    /// Cloudflare R2.
+    R2,
+    /// Backblaze B2, through its S3-compatible API.
+    B2,
+    /// Any other S3-compatible server (MinIO, a test server…).
+    Other,
+}
+
+/// What a provider can do, as data (for choosing a strategy and for reports).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Capabilities {
+    /// `PUT` with `If-None-Match: *` refuses to overwrite an existing object (HTTP 412).
+    pub conditional_put: bool,
+    /// A key can be limited to writing (no read, no list), so an uploading machine cannot read the library.
+    pub write_only_key: bool,
+    /// The scheme used to show a location to people, such as `s3://`.
+    pub display_scheme: &'static str,
+    /// What reading data out costs, for reports only (never for decisions: prices change).
+    pub egress_note: &'static str,
+}
+
+impl Provider {
+    /// The provider named in a credentials file (`s3`, `r2`, `b2`, `other`), in any case.
+    pub fn parse(s: &str) -> Option<Provider> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "s3" | "aws" => Some(Provider::S3),
+            "r2" => Some(Provider::R2),
+            "b2" => Some(Provider::B2),
+            "other" => Some(Provider::Other),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Provider::S3 => "s3",
+            Provider::R2 => "r2",
+            Provider::B2 => "b2",
+            Provider::Other => "other",
+        }
+    }
+
+    pub fn capabilities(self) -> Capabilities {
+        match self {
+            Provider::S3 => Capabilities {
+                conditional_put: true,
+                write_only_key: true,
+                display_scheme: "s3://",
+                egress_note: "AWS S3: about $0.09/GB out to the internet (first 100 GB a month free)",
+            },
+            Provider::R2 => Capabilities {
+                conditional_put: true,
+                // assumption: R2's API token permissions are read-only or read and write; there is no write-only one
+                write_only_key: false,
+                display_scheme: "r2://",
+                // assumption: from Cloudflare's published pricing at the time of writing
+                egress_note: "Cloudflare R2: no egress fees",
+            },
+            Provider::B2 => Capabilities {
+                // assumption: B2's S3 API is not documented to honour If-None-Match on PUT; see the live smoke test
+                conditional_put: false,
+                // B2 application keys take separate capabilities (writeFiles without readFiles/listFiles)
+                write_only_key: true,
+                display_scheme: "b2://",
+                // assumption: from Backblaze's published pricing at the time of writing
+                egress_note: "Backblaze B2: free up to 3x the data stored each month, then about $0.01/GB",
+            },
+            Provider::Other => Capabilities {
+                conditional_put: false,
+                write_only_key: false,
+                display_scheme: "s3://",
+                egress_note: "unknown provider: egress price unknown",
+            },
+        }
+    }
+}
+
+/// How the bucket appears in a request's URL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddressingStyle {
+    /// `https://<bucket>.<endpoint host>/<key>`.
+    VirtualHosted,
+    /// `https://<endpoint host>/<bucket>/<key>`.
+    Path,
+}
+
+/// A secret access key. It never prints (`Debug` shows `Secret(…)`, there is no `Display`) and is
+/// only read by the signer.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(s: impl Into<String>) -> Secret {
+        Secret(s.into())
+    }
+
+    pub(crate) fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret(…)")
+    }
+}
+
+/// An access key: its id and secret.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Credentials {
+    pub key_id: String,
+    pub secret: Secret,
+}
+
+/// One bucket and how to reach it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Profile {
+    pub provider: Provider,
+    /// `https://host[:port]` (or `http://` for a local server). `None` only for S3, which derives
+    /// `https://s3.<region>.amazonaws.com`.
+    pub endpoint: Option<String>,
+    /// The signing region (`auto` for R2).
+    pub region: String,
+    pub bucket: String,
+    /// Put in front of every key this client reads or writes, and taken off the keys it lists.
+    pub prefix: Option<String>,
+    pub addressing: AddressingStyle,
+    pub credentials: Credentials,
+}
+
+impl Profile {
+    /// A profile with the provider's defaults: virtual-hosted addressing for S3, path-style for the
+    /// rest; region `auto` for R2 when `region` is empty.
+    pub fn new(provider: Provider, endpoint: Option<String>, region: &str, bucket: &str, credentials: Credentials) -> Profile {
+        let region = if region.trim().is_empty() && provider == Provider::R2 { "auto".to_string() } else { region.trim().to_string() };
+        Profile {
+            provider,
+            endpoint,
+            region,
+            bucket: bucket.to_string(),
+            prefix: None,
+            addressing: if provider == Provider::S3 { AddressingStyle::VirtualHosted } else { AddressingStyle::Path },
+            credentials,
+        }
+    }
+
+    /// The endpoint in use: the configured one, or S3's regional endpoint.
+    pub fn endpoint_url(&self) -> Result<String, Error> {
+        match (&self.endpoint, self.provider) {
+            (Some(e), _) => Ok(e.trim().trim_end_matches('/').to_string()),
+            (None, Provider::S3) if !self.region.is_empty() => Ok(format!("https://s3.{}.amazonaws.com", self.region)),
+            (None, _) => Err(Error::Config(format!("profile for bucket {} has no endpoint", self.bucket))),
+        }
+    }
+
+    /// The bucket as people see it, such as `b2://my-bucket/prefix/`.
+    pub fn display(&self) -> String {
+        format!("{}{}/{}", self.provider.capabilities().display_scheme, self.bucket, self.prefix.as_deref().unwrap_or(""))
+    }
+}
+
+/// The default credentials file, under the home folder.
+pub const DEFAULT_CREDENTIALS_PATH: &str = ".config/lightcraft-proto/credentials";
+
+/// `~/.config/lightcraft-proto/credentials`, when the home folder is known.
+pub fn default_credentials_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    Some(Path::new(&home).join(DEFAULT_CREDENTIALS_PATH))
+}
+
+/// The sections of a credentials file, in order: `(name, [(key, value)])`.
+type Sections = Vec<(String, Vec<(String, String)>)>;
+
+/// Parse the INI-like text: `[name]` sections of `key = value` lines; `#` and `;` start comment
+/// lines; keys are case-insensitive. Values are taken as written (trimmed), never unquoted, so a
+/// secret with `#` in it survives.
+fn sections(text: &str) -> Result<Sections, Error> {
+    let mut out: Sections = Vec::new();
+    for (n, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            out.push((name.trim().to_string(), Vec::new()));
+            continue;
+        }
+        // (the line's text is never in the message: it may be a secret)
+        let Some((k, v)) = line.split_once('=') else {
+            return Err(Error::Config(format!("credentials file line {}: expected `key = value`", n + 1)));
+        };
+        let Some((_, entries)) = out.last_mut() else {
+            return Err(Error::Config(format!("credentials file line {}: a setting before any [section]", n + 1)));
+        };
+        entries.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+    }
+    Ok(out)
+}
+
+/// The section names of a credentials file's text.
+pub fn profile_names(text: &str) -> Result<Vec<String>, Error> {
+    Ok(sections(text)?.into_iter().map(|(n, _)| n).collect())
+}
+
+/// Profile `name` from a credentials file's text. Keys: `provider` (`s3`, `r2`, `b2`, `other`),
+/// `endpoint` (optional for S3), `region` (optional for R2), `bucket`, `prefix` (optional),
+/// `addressing` (`path` or `virtual`, optional), `key_id`, `secret`.
+pub fn parse_credentials(text: &str, name: &str) -> Result<Profile, Error> {
+    let all = sections(text)?;
+    let Some((_, entries)) = all.iter().find(|(n, _)| n == name) else {
+        return Err(Error::Config(format!("no profile [{name}] in the credentials file")));
+    };
+    let get = |k: &str| entries.iter().rev().find(|(key, _)| key == k).map(|(_, v)| v.as_str()).filter(|v| !v.is_empty());
+    let need = |k: &str| get(k).ok_or_else(|| Error::Config(format!("profile [{name}] has no `{k}`")));
+    let provider = Provider::parse(need("provider")?).ok_or_else(|| Error::Config(format!("profile [{name}]: unknown provider")))?;
+    let credentials = Credentials { key_id: need("key_id")?.to_string(), secret: Secret::new(need("secret")?) };
+    let mut p = Profile::new(provider, get("endpoint").map(str::to_string), get("region").unwrap_or(""), need("bucket")?, credentials);
+    if p.region.is_empty() {
+        return Err(Error::Config(format!("profile [{name}] has no `region`")));
+    }
+    p.prefix = get("prefix").map(|s| s.trim_start_matches('/').to_string()).filter(|s| !s.is_empty());
+    match get("addressing").map(str::to_ascii_lowercase).as_deref() {
+        None => {}
+        Some("path") => p.addressing = AddressingStyle::Path,
+        Some("virtual") | Some("virtual-hosted") => p.addressing = AddressingStyle::VirtualHosted,
+        Some(_) => return Err(Error::Config(format!("profile [{name}]: `addressing` must be `path` or `virtual`"))),
+    }
+    p.endpoint_url()?;
+    Ok(p)
+}
+
+/// Load profile `name` from the credentials file at `path` (or the default one).
+pub fn load_profile(path: Option<&Path>, name: &str) -> Result<Profile, Error> {
+    let path = match path {
+        Some(p) => p.to_path_buf(),
+        None => default_credentials_path().ok_or_else(|| Error::Config("the home folder is unknown".into()))?,
+    };
+    let text = std::fs::read_to_string(&path).map_err(|e| Error::Config(format!("{}: {e}", path.display())))?;
+    parse_credentials(&text, name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FILE: &str = "# test file\n[s3-read]\nprovider = s3\nregion = us-west-2\nbucket = b1\nkey_id = AKIDEXAMPLE\nsecret = se#cr=et\n\n\
+        [b2-read]\nprovider = B2\nendpoint = https://s3.us-west-004.backblazeb2.com/\nregion = us-west-004\nbucket = b2b\nkey_id = k\nsecret = s\n\
+        ; comment\n[r2]\nprovider = r2\nendpoint = https://acct.r2.cloudflarestorage.com\nbucket = r\nprefix = /photos/\nkey_id = k\nsecret = s\n";
+
+    #[test]
+    fn reads_each_provider_with_its_defaults() {
+        assert_eq!(profile_names(FILE).unwrap(), ["s3-read", "b2-read", "r2"]);
+        let s3 = parse_credentials(FILE, "s3-read").unwrap();
+        assert_eq!(s3.addressing, AddressingStyle::VirtualHosted);
+        assert_eq!(s3.endpoint_url().unwrap(), "https://s3.us-west-2.amazonaws.com");
+        // a secret is taken as written, `#` and `=` included
+        assert_eq!(s3.credentials.secret.expose(), "se#cr=et");
+        let b2 = parse_credentials(FILE, "b2-read").unwrap();
+        assert_eq!((b2.provider, b2.addressing), (Provider::B2, AddressingStyle::Path));
+        assert_eq!(b2.endpoint_url().unwrap(), "https://s3.us-west-004.backblazeb2.com");
+        let r2 = parse_credentials(FILE, "r2").unwrap();
+        assert_eq!((r2.region.as_str(), r2.prefix.as_deref()), ("auto", Some("photos/")));
+    }
+
+    #[test]
+    fn missing_settings_and_profiles_are_errors_that_do_not_quote_the_file() {
+        assert!(parse_credentials(FILE, "nope").is_err());
+        assert!(parse_credentials("[a]\nprovider = s3\nregion = x\nbucket = b\nkey_id = k\n", "a").is_err());
+        // B2 has no default endpoint
+        assert!(parse_credentials("[a]\nprovider = b2\nregion = x\nbucket = b\nkey_id = k\nsecret = s\n", "a").is_err());
+        let e = parse_credentials("[a]\nprovider = s3\nhunter2-secret-line\n", "a").unwrap_err();
+        assert!(!e.to_string().contains("hunter2"), "{e}");
+        assert!(parse_credentials("secret = x\n[a]\n", "a").is_err());
+    }
+
+    #[test]
+    fn a_secret_never_shows_in_debug_output() {
+        let p = parse_credentials(FILE, "s3-read").unwrap();
+        let shown = format!("{p:?} {:#?}", p.credentials);
+        assert!(!shown.contains("se#cr=et"), "{shown}");
+        assert!(shown.contains("AKIDEXAMPLE"));
+    }
+}

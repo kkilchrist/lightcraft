@@ -1,0 +1,21 @@
+[package]
+name = "lightcraft-bucket"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "A small blocking client for S3-compatible object storage (AWS S3, Backblaze B2, Cloudflare R2), in pure Rust (L0)"
+
+[lints]
+workspace = true
+
+# blocking sockets: native only (on wasm32 the crate is empty)
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+chrono = { workspace = true }
+craft-xml = { workspace = true }
+hmac = "0.12.1"
+log = { workspace = true }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+rustls-rustcrypto = "0.0.2-alpha"
+sha2 = { workspace = true }
+webpki-roots = "1"
+craft-http-url = { git = "https://github.com/storytold/craft-libs", rev = "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39" }

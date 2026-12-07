@@ -5720,6 +5720,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "lightcraft-bucket"
+version = "0.22.0"
+dependencies = [
+ "chrono",
+ "craft-http-url",
+ "craft-xml 0.1.0 (git+https://github.com/storytold/craft-libs?rev=b2d2a1e948c43d95aa769d4f0a06fe6b869edc39)",
+ "hmac",
+ "log",
+ "rustls",
+ "rustls-rustcrypto",
+ "sha2",
+ "webpki-roots",
+]
+
+[[package]]
 name = "lightcraft-catalog"
 version = "0.22.0"
 dependencies = [
