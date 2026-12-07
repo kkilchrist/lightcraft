@@ -9,7 +9,7 @@ use crate::{LibrarySource, Result, Selection, Session};
 
 mod filters;
 mod gps;
-mod import;
+pub(crate) mod import;
 mod selection;
 mod specs;
 

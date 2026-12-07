@@ -1,0 +1,437 @@
+//! Originals in a bucket, against the in-memory bucket ([`super::fake::FakeBucket`]): what is read from the bucket
+//! (ranges, downloads, none at all) for each kind of load, the cache, reachability, adding photos, and the features
+//! a photo in a bucket refuses.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use lightcraft_catalog::PhotoId;
+use lightcraft_codecs::{ChromaSubsampling, EncodeImage, EncodeMeta, Samples, encode_jpeg};
+use serde_json::{Value, json};
+
+use super::fake::{Call, FakeBucket};
+use super::{BUCKET_CANCELLED, BUCKET_OFFLINE, BUCKET_REMOTE, BucketRef, BucketState, BucketStore, Location};
+use crate::Session;
+use crate::media::RawDecode;
+
+struct Rig {
+    s: Session,
+    fake: Arc<FakeBucket>,
+    store: Arc<BucketStore>,
+    lib: PathBuf,
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.lib);
+    }
+}
+
+fn reference() -> BucketRef {
+    BucketRef { id: "main".into(), provider: "s3".into(), bucket: "photos-1".into(), read_profile: "test".into(), ..Default::default() }
+}
+
+/// A library on disk reading reference `main` (an S3 bucket `photos-1`) from an in-memory bucket, with its cache in
+/// the library's folder.
+fn rig(tag: &str) -> Rig {
+    let lib = crate::tests_xmp::temp_dir(&format!("bucket-{tag}"));
+    let mut s = Session::new().with_fs();
+    s.open_library(lib.join("Library"), false).unwrap();
+    let fake = FakeBucket::new();
+    let store = Arc::new(BucketStore::with_connector(s.activity.clone(), fake.connector()));
+    s.install_bucket(store.clone());
+    s.bucket_refs = vec![reference()];
+    s.bucket_cache_dir = Some(lib.join("cache").to_string_lossy().into_owned());
+    s.reload_buckets();
+    Rig { s, fake, store, lib }
+}
+
+fn jpeg(w: u32, h: u32, seed: u32) -> Vec<u8> {
+    let rgb: Vec<u8> = (0..w * h * 3).map(|i| ((i * 13 + seed * 7) % 251) as u8).collect();
+    encode_jpeg(&EncodeImage::new(w, h, 3, Samples::U8(&rgb)), 90, ChromaSubsampling::S420, &EncodeMeta::default()).unwrap()
+}
+
+/// A Sony DNG-shaped raw: a JPEG preview strip, then a big sensor strip no preview read needs.
+fn raw_with_preview(tail: usize) -> Vec<u8> {
+    let fixture = crate::files::tests::Fixture { dng: true, sony: true, ..Default::default() };
+    crate::files::tests::tiff_with_preview_strip(&jpeg(48, 32, 1), tail, fixture)
+}
+
+fn path(key: &str) -> String {
+    Location::new("main", key).to_path()
+}
+
+fn add(s: &mut Session, keys: &[&str]) -> Value {
+    s.execute("bucket.add", &json!({"ref": "main", "keys": keys})).unwrap()
+}
+
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else { return out };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(files_under(&p));
+        } else {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// A photo in a bucket with a smart preview renders from it without one request to the bucket, its original not
+/// downloaded, and while the bucket can't be reached; building the smart preview downloads the original once.
+#[test]
+fn a_smart_preview_renders_a_bucket_photo_with_no_request() {
+    let mut r = rig("smart");
+    r.fake.put("shoot/a.jpg", jpeg(96, 64, 3));
+    add(&mut r.s, &["shoot/a.jpg"]);
+    let id = r.s.active().unwrap();
+    let built = r.s.execute("library.smartPreviews", &json!({})).unwrap();
+    assert_eq!(built["built"], 1, "{built}");
+    assert_eq!(r.fake.whole_downloads(), 1, "the original is downloaded once for the import and the smart preview: {:?}", r.fake.calls());
+
+    r.s.execute("bucket.evict", &json!({})).unwrap();
+    assert!(!r.store.is_local(&path("shoot/a.jpg")));
+    assert_eq!(r.s.execute("photo.smartPreview", &json!({"id": id.0})).unwrap(), json!({"smartPreview": true, "originalOnline": false}));
+    r.fake.clear_calls();
+    r.s.media.rendered.clear();
+    r.s.media.clear_sources();
+    r.s.media.forget(id);
+    let shown = r.s.render_now(id, 48, 32).expect("renders from the smart preview").image;
+    assert!(r.fake.calls().is_empty(), "no request for a photo with a smart preview: {:?}", r.fake.calls());
+
+    // the bucket goes away: the photo still renders, edits apply, and still nothing is asked of the bucket
+    r.store.set_backoff(Duration::from_millis(100));
+    r.fake.offline.store(true, Ordering::Relaxed);
+    r.s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
+    r.s.media.forget(id);
+    let edited = r.s.render_now(id, 48, 32).expect("renders offline").image;
+    assert_ne!(edited.data, shown.data, "the edit applies to the smart preview");
+    assert!(r.fake.calls().is_empty(), "{:?}", r.fake.calls());
+
+    // an export is made from the original, never silently from the smart preview: unreachable, it fails
+    use lightcraft_pipeline::{OutputDepth, OutputSpace};
+    let job = r.s.export_job(id, 96, 64, OutputSpace::Srgb, OutputDepth::U8).unwrap();
+    assert_eq!(job.run().rendered.map(|_| ()).unwrap_err(), BUCKET_OFFLINE);
+    // reachable again (after the backoff), the export downloads the original
+    r.fake.offline.store(false, Ordering::Relaxed);
+    std::thread::sleep(Duration::from_millis(150));
+    let job = r.s.export_job(id, 96, 64, OutputSpace::Srgb, OutputDepth::U8).unwrap();
+    job.run().rendered.expect("exports from the downloaded original");
+    assert!(r.store.is_local(&path("shoot/a.jpg")), "the export downloaded the original");
+}
+
+/// The grid's thumbnail of a raw in the bucket comes from ranged reads of its embedded preview, in the background,
+/// for less than the object: the original is never downloaded there.
+#[test]
+fn a_background_raw_thumbnail_reads_ranges_only() {
+    let r = rig("ranged");
+    let raw = raw_with_preview(3_000_000);
+    let size = raw.len() as u64;
+    r.fake.put("shoot/DSC0001.dng", raw);
+    let loader = r.s.media.preview_loader.clone().unwrap();
+    let p = path("shoot/DSC0001.dng");
+    let img = crate::memory::in_background(|| loader(&p, 256)).expect("the embedded preview loads");
+    assert!(img.width > 0 && img.height > 0);
+    assert_eq!(r.fake.whole_downloads(), 0, "{:?}", r.fake.calls());
+    assert!(r.fake.calls().iter().all(|c| matches!(c, Call::Range { .. } | Call::Head(_))), "{:?}", r.fake.calls());
+    assert!(r.fake.range_bytes() < size / 2, "{} of {size} bytes read", r.fake.range_bytes());
+    assert!(!r.store.is_local(&p), "nothing was downloaded into the cache");
+    // the tally the stats report agrees
+    let (_, ranged) = r.store.stats(false);
+    let t = ranged.get("preview:dng").expect("a ranged tally under the preview label");
+    assert!(t.bytes_fetched < t.object_bytes, "{t:?}");
+}
+
+/// A photo with no ranged route (a JPEG's pixels, a raw's full decode) answers `BUCKET_REMOTE` in the background and
+/// asks nothing of the bucket's object but its size.
+#[test]
+fn background_loads_of_a_remote_original_answer_remote() {
+    let r = rig("remote");
+    r.fake.put("shoot/a.jpg", jpeg(64, 48, 1));
+    r.fake.put("shoot/b.dng", raw_with_preview(200_000));
+    let reduced = r.s.media.reduced_loader.clone().unwrap();
+    let full = r.s.media.file_loader.clone().unwrap();
+    for key in ["shoot/a.jpg", "shoot/b.dng"] {
+        let p = path(key);
+        let e = crate::memory::in_background(|| reduced(&p, 256, RawDecode::default())).map(|_| ()).unwrap_err();
+        assert_eq!(e, BUCKET_REMOTE, "{key}");
+        let e = crate::bucket::without_downloads(|| full(&p, 256, RawDecode::default())).map(|_| ()).unwrap_err();
+        assert_eq!(e, BUCKET_REMOTE, "{key}");
+    }
+    assert_eq!(r.fake.whole_downloads(), 0, "{:?}", r.fake.calls());
+}
+
+/// An interactive load downloads the original once, with a row on the activity stack; a second load reads the cache.
+/// A download cancelled from its row leaves neither a partial file nor a cache entry.
+#[test]
+fn an_interactive_load_downloads_once_and_a_cancel_leaves_nothing() {
+    let r = rig("download");
+    r.fake.put("shoot/a.jpg", jpeg(64, 48, 1));
+    let full = r.s.media.file_loader.clone().unwrap();
+    let p = path("shoot/a.jpg");
+    full(&p, 64, RawDecode::default()).expect("loads");
+    full(&p, 64, RawDecode::default()).expect("loads again");
+    assert_eq!(r.fake.whole_downloads(), 1, "{:?}", r.fake.calls());
+    assert!(r.store.is_local(&p));
+    assert_eq!(r.store.state(&p), BucketState::Local);
+
+    r.fake.put("shoot/b.jpg", jpeg(64, 48, 2));
+    r.fake.hold_downloads.store(true, Ordering::Relaxed);
+    let q = path("shoot/b.jpg");
+    let (store, q2) = (r.store.clone(), q.clone());
+    let worker = std::thread::spawn(move || store.fetch(&q2).map(|_| ()));
+    let row = (0..400)
+        .find_map(|_| {
+            std::thread::sleep(Duration::from_millis(5));
+            r.s.activity.list().into_iter().find(|t| t.kind == "bucketDownload")
+        })
+        .expect("the download has a row on the activity stack");
+    assert!(matches!(r.store.state(&q), BucketState::Downloading { .. }), "{:?}", r.store.state(&q));
+    r.s.activity.cancel(row.id).unwrap();
+    assert_eq!(worker.join().unwrap().unwrap_err(), BUCKET_CANCELLED);
+    assert!(!r.store.is_local(&q), "no cache entry");
+    let cache = r.lib.join("cache");
+    let partial: Vec<_> = files_under(&cache).into_iter().filter(|f| f.to_string_lossy().ends_with(".partial")).collect();
+    assert!(partial.is_empty(), "{partial:?}");
+    assert_eq!(r.store.cache_report().files, 1, "only the first original is cached");
+    assert!(r.s.activity.list().iter().all(|t| t.kind != "bucketDownload"), "the row is gone");
+}
+
+/// The cache stays under its limit, dropping the least recently used original first, and never one waiting for its
+/// upload.
+#[test]
+fn the_cache_keeps_to_its_limit_and_keeps_pinned_files() {
+    let r = rig("limit");
+    let mb = |n: u8| vec![n; 700 * 1024];
+    for (i, k) in ["a", "b", "c", "d"].iter().enumerate() {
+        r.fake.put(&format!("shoot/{k}.jpg"), mb(i as u8));
+    }
+    r.store.configure_cache(Some(r.lib.join("cache")), 2);
+    let limit = 2 * 1024 * 1024;
+    let fetch = |k: &str| r.store.fetch(&path(&format!("shoot/{k}.jpg"))).map(|_| ()).unwrap();
+    fetch("a");
+    fetch("b");
+    fetch("c");
+    let report = r.store.cache_report();
+    assert!(report.used_bytes <= limit, "{report:?}");
+    assert!(r.store.is_local(&path("shoot/c.jpg")), "the newest stays");
+    assert!(!r.store.is_local(&path("shoot/a.jpg")), "the least recently used goes first");
+
+    // an original waiting for its upload stays, whatever the limit says
+    let src = r.lib.join("new.jpg");
+    std::fs::write(&src, mb(9)).unwrap();
+    let pending = path("shoot/new.jpg");
+    r.store.pin_pending_upload(&pending, &src).unwrap();
+    fetch("a");
+    fetch("b");
+    fetch("d");
+    assert!(r.store.is_local(&pending), "pinned is never evicted");
+    assert_eq!(r.store.state(&pending), BucketState::PendingUpload);
+    assert!(r.store.is_local(&path("shoot/d.jpg")));
+    assert_eq!(r.store.cache_report().pinned, 1);
+    assert!(r.store.evict(&pending).is_none(), "nor evicted by hand");
+}
+
+/// An unreachable bucket answers `BUCKET_OFFLINE` at once; while it backs off, loads ask nothing of it; once the
+/// backoff ends a load reaches it again.
+#[test]
+fn an_unreachable_bucket_backs_off_and_recovers() {
+    let r = rig("offline");
+    r.fake.put("shoot/a.jpg", jpeg(64, 48, 1));
+    r.store.set_backoff(Duration::from_millis(300));
+    let full = r.s.media.file_loader.clone().unwrap();
+    let p = path("shoot/a.jpg");
+    r.fake.offline.store(true, Ordering::Relaxed);
+    assert_eq!(full(&p, 64, RawDecode::default()).map(|_| ()).unwrap_err(), BUCKET_OFFLINE);
+    let asked = r.fake.calls().len();
+    assert!(asked >= 1);
+    for _ in 0..20 {
+        assert_eq!(full(&p, 64, RawDecode::default()).map(|_| ()).unwrap_err(), BUCKET_OFFLINE);
+    }
+    assert_eq!(r.fake.calls().len(), asked, "no request while the bucket backs off");
+    assert_eq!(r.store.state(&p), BucketState::Unreachable);
+    assert!(r.store.in_backoff("main"));
+
+    r.fake.offline.store(false, Ordering::Relaxed);
+    std::thread::sleep(Duration::from_millis(400));
+    full(&p, 64, RawDecode::default()).expect("loads once the bucket answers again");
+    assert_eq!(r.store.state(&p), BucketState::Local);
+}
+
+/// `bucket.add` adds the objects as photos at their `bucket://` location: not missing, shown at the bucket's own
+/// address, one undo step that takes them out again.
+#[test]
+fn bucket_add_imports_photos_in_place() {
+    let mut r = rig("add");
+    r.fake.put("shoot/a.jpg", jpeg(64, 48, 1));
+    // (the fixture's sensor IFD follows its strip: the probe reads the file's end too)
+    r.fake.put("shoot/b.dng", raw_with_preview(3_000_000));
+    r.fake.put("shoot/notes.txt", b"not a photo".to_vec());
+    let before = r.s.catalog.photos().count();
+    let out = r.s.execute("bucket.add", &json!({"ref": "main", "prefix": "shoot/"})).unwrap();
+    let ids: Vec<u64> = out["imported"].as_array().unwrap().iter().filter_map(Value::as_u64).collect();
+    assert_eq!(ids.len(), 2, "{out}");
+    for id in &ids {
+        let ph = r.s.catalog.photo(PhotoId(*id)).unwrap();
+        let lightcraft_catalog::Source::File { path } = &ph.source else { panic!("a file") };
+        assert!(super::is_bucket_path(path), "{path}");
+        assert!(ph.library_file().is_none(), "not a library file the disk checks");
+    }
+    assert_eq!(r.s.execute("library.missing", &json!({})).unwrap(), json!([]), "not missing");
+    let status = r.s.execute("bucket.status", &json!({"ids": ids})).unwrap();
+    let locations: Vec<&str> = status["photos"].as_array().unwrap().iter().filter_map(|p| p["location"].as_str()).collect();
+    assert!(locations.contains(&"s3://photos-1/shoot/a.jpg"), "{status}");
+    assert!(locations.contains(&"s3://photos-1/shoot/b.dng"), "{status}");
+    // the raw is described from part of it, without downloading it
+    let raw = out["files"].as_array().unwrap().iter().find(|f| f["key"] == "shoot/b.dng").unwrap();
+    assert!(raw["bytes"].as_u64().unwrap() < raw["size"].as_u64().unwrap(), "{raw}");
+    assert!(!r.store.is_local(&path("shoot/b.dng")));
+    // adding again finds them in the library
+    let again = add(&mut r.s, &["shoot/a.jpg"]);
+    assert_eq!(again["imported"], json!([]), "{again}");
+
+    r.s.execute("edit.undo", &json!({})).unwrap();
+    let live = r.s.catalog.photos().filter(|p| !p.deleted).count();
+    assert_eq!(live, before, "undo takes the added photos out");
+}
+
+/// A ranged read of an object that changed since the first answers an error rather than mixing two versions.
+#[test]
+fn a_changed_object_is_noticed_between_ranged_reads() {
+    let r = rig("etag");
+    let raw = raw_with_preview(1_200_000);
+    let len = raw.len();
+    r.fake.put("shoot/c.dng", raw.clone());
+    let mut file = r.store.open_range(&path("shoot/c.dng")).unwrap();
+    let mut buf = vec![0u8; 1024];
+    file.read_at(0, &mut buf).unwrap();
+    let mut changed = raw;
+    changed.iter_mut().skip(len / 2).for_each(|b| *b ^= 0xff);
+    r.fake.put("shoot/c.dng", changed);
+    assert!(file.read_at(len as u64 - 600_000, &mut buf).is_err(), "a read of the new version is refused");
+}
+
+/// The references and cache settings are saved with the library and read back when it opens.
+#[test]
+fn bucket_prefs_round_trip() {
+    let mut r = rig("prefs");
+    let other = BucketRef {
+        id: "b2-archive".into(),
+        provider: "b2".into(),
+        endpoint: Some("https://s3.us-west-004.backblazeb2.com".into()),
+        region: Some("us-west-004".into()),
+        bucket: "archive".into(),
+        prefix: "photos/".into(),
+        read_profile: "b2-read".into(),
+        write_profile: Some("b2-upload".into()),
+    };
+    r.s.bucket_refs.push(other);
+    r.s.bucket_cache_mb = Some(1234);
+    r.s.save_prefs().unwrap();
+    let (refs, mb, dir) = (r.s.bucket_refs.clone(), r.s.bucket_cache_mb, r.s.bucket_cache_dir.clone());
+    // (the library is open in one session at a time)
+    drop(std::mem::take(&mut r.s));
+    let mut t = Session::new().with_fs();
+    t.open_library(r.lib.join("Library"), false).unwrap();
+    assert_eq!((t.bucket_refs, t.bucket_cache_mb, t.bucket_cache_dir), (refs, mb, dir));
+}
+
+const SECRET: &str = "zq9SECRETxk7Wv3notReallyAKeyButDistinct";
+
+/// The secret of a credentials profile is never written into the library (prefs, catalog) nor shown in any error.
+#[test]
+fn credentials_stay_out_of_the_library_and_errors() {
+    let mut r = rig("secret");
+    let creds = r.lib.join("credentials");
+    std::fs::write(
+        &creds,
+        format!(
+            "[test]\nprovider = s3\nregion = us-west-2\nbucket = photos-1\nkey_id = AKIAEXAMPLEDISTINCT\nsecret = {SECRET}\n\n[broken]\nprovider = s3\nsecret = {SECRET}\n"
+        ),
+    )
+    .unwrap();
+    r.store.set_credentials_file(creds.clone());
+    r.store.set_connector(r.fake.connector());
+    r.fake.put("shoot/a.jpg", jpeg(32, 24, 1));
+    let out = r.s.execute("bucket.connect", &json!({"id": "second", "readProfile": "test", "prefix": "shoot"})).unwrap();
+    assert_eq!(out["display"], "s3://photos-1/shoot/", "{out}");
+    add(&mut r.s, &["shoot/a.jpg"]);
+    r.s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.5})).unwrap();
+    r.s.save_prefs().unwrap();
+    let refs = r.s.execute("bucket.references", &json!({})).unwrap();
+    assert!(!refs.to_string().contains(SECRET));
+
+    let mut errors = Vec::new();
+    // a profile that doesn't parse, one that isn't there, and a bucket that can't be reached with a real client
+    for profile in ["broken", "absent"] {
+        errors.push(r.s.execute("bucket.connect", &json!({"id": "third", "readProfile": profile})).unwrap_err().to_string());
+    }
+    let real = Arc::new(BucketStore::new(r.s.activity.clone()));
+    real.set_credentials_file(creds.clone());
+    let unreachable = BucketRef { endpoint: Some("http://127.0.0.1:9".into()), ..reference() };
+    real.set_references(std::slice::from_ref(&unreachable));
+    real.configure_cache(Some(r.lib.join("cache-real")), 10);
+    errors.push(real.check_reference(&unreachable).map(|_| ()).unwrap_err());
+    errors.push(real.fetch(&path("shoot/a.jpg")).map(|_| ()).unwrap_err());
+    errors.push(real.object_info(&path("shoot/a.jpg")).map(|_| ()).unwrap_err());
+    for e in &errors {
+        assert!(!e.contains(SECRET) && !e.contains("AKIAEXAMPLEDISTINCT"), "{e}");
+    }
+
+    let library_dir = r.lib.join("Library");
+    for f in files_under(&library_dir) {
+        let bytes = std::fs::read(&f).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!text.contains(SECRET), "{}", f.display());
+    }
+    let prefs = std::fs::read_to_string(library_dir.join("prefs.json")).unwrap();
+    assert!(prefs.contains("\"readProfile\": \"test\"") || prefs.contains("\"readProfile\":\"test\""), "the profile is named, not copied");
+}
+
+/// Each feature that needs a local file refuses a photo in a bucket with the reason, and still works for a local one.
+#[test]
+fn features_that_need_a_local_file_refuse_bucket_photos() {
+    let mut r = rig("refuse");
+    r.fake.put("shoot/a.jpg", jpeg(64, 48, 1));
+    add(&mut r.s, &["shoot/a.jpg"]);
+    let remote = r.s.active().unwrap();
+    let local_dir = r.lib.join("local");
+    std::fs::create_dir_all(&local_dir).unwrap();
+    std::fs::write(local_dir.join("l.jpg"), jpeg(64, 48, 2)).unwrap();
+    r.s.execute("library.import", &json!({"paths": [local_dir.join("l.jpg").to_string_lossy()]})).unwrap();
+    let local = r.s.active().unwrap();
+    let target = r.lib.join("elsewhere");
+    std::fs::create_dir_all(&target).unwrap();
+    let target = target.to_string_lossy().into_owned();
+
+    let refused = |s: &mut Session, cmd: &str, p: Value| {
+        let e = s.execute(cmd, &p).map(|_| ()).expect_err(cmd).to_string();
+        assert!(e.contains("isn't available for a photo in a bucket"), "{cmd}: {e}");
+    };
+    refused(&mut r.s, "photo.rename", json!({"ids": [remote.0], "template": "x-{name}"}));
+    refused(&mut r.s, "photo.renamePreview", json!({"ids": [remote.0], "template": "x-{name}"}));
+    refused(&mut r.s, "photo.moveToFolder", json!({"ids": [remote.0], "folder": target}));
+    refused(&mut r.s, "photo.duplicate", json!({"ids": [remote.0]}));
+    refused(&mut r.s, "photo.saveMetadataToFile", json!({"ids": [remote.0]}));
+    refused(&mut r.s, "photo.readMetadataFromFile", json!({"ids": [remote.0]}));
+    refused(&mut r.s, "photo.relink", json!({"id": remote.0, "path": local_dir.join("l.jpg").to_string_lossy()}));
+    refused(&mut r.s, "folder.synchronize", json!({"path": "bucket://main/shoot"}));
+    assert!(crate::open_path::openable(&path("shoot/a.jpg"), "").unwrap_err().contains("isn't available for a photo in a bucket"));
+
+    // automatic sidecar writing passes a photo in a bucket by quietly
+    r.s.xmp.auto_write = true;
+    r.s.execute("photo.rate", &json!({"ids": [remote.0], "rating": 3})).unwrap();
+    assert_eq!(r.s.unsaved_sidecars(), 0, "nothing waits to be written for it");
+
+    // the local photo is served
+    r.s.execute("photo.renamePreview", &json!({"ids": [local.0], "template": "x-{name}"})).unwrap();
+    let saved = r.s.execute("photo.saveMetadataToFile", &json!({"ids": [local.0]})).unwrap();
+    assert_eq!(saved["written"].as_array().map(Vec::len), Some(1), "{saved}");
+    r.s.execute("photo.duplicate", &json!({"ids": [local.0]})).unwrap();
+    r.s.execute("photo.moveToFolder", &json!({"ids": [local.0], "folder": target})).unwrap();
+    assert!(crate::open_path::openable(&local_dir.join("l.jpg").to_string_lossy(), "").is_ok() || !local_dir.join("l.jpg").exists());
+}

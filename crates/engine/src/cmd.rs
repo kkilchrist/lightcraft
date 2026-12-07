@@ -8,6 +8,8 @@ mod activity;
 mod aidefringe;
 mod before;
 pub(crate) mod browse;
+#[cfg(not(target_arch = "wasm32"))]
+mod bucket;
 mod color;
 pub(crate) mod convert;
 mod cull;
@@ -199,6 +201,8 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(face_recognize::specs());
         v.extend(focus::specs());
         v.extend(activity::specs());
+        #[cfg(not(target_arch = "wasm32"))]
+        v.extend(bucket::specs());
         v
     })
 }

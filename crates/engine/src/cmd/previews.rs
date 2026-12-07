@@ -534,8 +534,11 @@ fn run_all(jobs: Vec<PhotoJobs>, state: &PreviewBuild, task: Option<&TaskGuard>,
                 if let Some(gate) = &state.gate {
                     gate.enter();
                 }
-                let outcome =
-                    crate::guard::catch("building previews", || run_photo_cancellable(photo_jobs, Some(&state.cancel), force)).unwrap_or(Some(false));
+                // (the background preparation never downloads an original from a bucket)
+                let build = || {
+                    crate::guard::catch("building previews", || run_photo_cancellable(photo_jobs, Some(&state.cancel), force)).unwrap_or(Some(false))
+                };
+                let outcome = if state.background { crate::bucket::without_downloads(build) } else { build() };
                 let Some(ok) = outcome else { break };
                 if !ok {
                     state.failed.fetch_add(1, Ordering::Relaxed);
@@ -971,7 +974,8 @@ pub(crate) fn refresh_stale_smart_previews(s: &mut Session) -> Option<std::threa
         photos.iter().map(|p| (p.id, crate::smart::sharded_file_path(&dir, p), Some(s.media.origin_ref_of(p, max_edge)), Ages::of(p))).collect();
     std::thread::Builder::new()
         .name("lc-smart-look".into())
-        .spawn(move || refresh_stale(&dir, jobs))
+        // (automatic: an original in a bucket is not downloaded for it; its proxy keeps its look)
+        .spawn(move || crate::bucket::without_downloads(|| refresh_stale(&dir, jobs)))
         .map_err(|e| log::warn!("smart previews: could not start the look refresh: {e}"))
         .ok()
 }
@@ -1076,6 +1080,43 @@ fn smart_location(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(r)
 }
 
+/// `photo.gridThumbnail`: the grid's thumbnail of one photo, made as the grid makes it, in the background: the quick
+/// stand-in first for an unedited raw (its kept thumbnail, else the camera's embedded preview), else the thumbnail
+/// render. `fresh` leaves the thumbnail caches out (neither read nor written).
+fn grid_thumbnail(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "photo.gridThumbnail";
+    let id = s.targets(p)?.first().copied().ok_or_else(|| bad(C, "no photo"))?;
+    let edge = p.get("edge").and_then(Value::as_u64).map_or(256, |e| e.clamp(16, 2048) as usize);
+    let fresh = p.get("fresh").and_then(Value::as_bool).unwrap_or(false);
+    let mut job = s.thumb_job(id, edge).ok_or_else(|| bad(C, "no thumbnail for this photo (a video, or no such photo)"))?;
+    if fresh {
+        job.cache = None;
+        job.view_cache = None;
+    }
+    let quick = s.quick_thumb_job(&job).map(|mut q| {
+        if fresh {
+            q.cached.clear();
+            q.embedded_cache = None;
+        }
+        q
+    });
+    let started = web_time::Instant::now();
+    let r = crate::memory::in_background(|| match quick {
+        Some(q) => q.run(),
+        None => job.run(),
+    });
+    let ms = started.elapsed().as_millis() as u64;
+    let source = match r.quick {
+        Some(crate::media::QuickSource::Cached) => "cached",
+        Some(crate::media::QuickSource::Embedded) => "embedded",
+        Some(crate::media::QuickSource::Small) | None => "rendered",
+    };
+    Ok(match r.rendered {
+        Ok(img) => json!({"id": id.0, "ok": true, "width": img.image.width, "height": img.image.height, "source": source, "ms": ms}),
+        Err(e) => json!({"id": id.0, "ok": false, "error": e, "ms": ms}),
+    })
+}
+
 /// Whether photo `id` has a smart preview.
 pub fn has_smart_preview(s: &Session, id: lightcraft_catalog::PhotoId) -> bool {
     match (&s.media.smart_dir, s.catalog.photo(id)) {
@@ -1106,9 +1147,20 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             smart_location
         ),
-        cmd!(read "photo.smartPreview", "Smart Preview Status", [], None, "{id?} → {smartPreview: bool, originalOnline: bool}", always, |s, p| {
+        cmd!(
+            query "photo.gridThumbnail",
+            "Grid Thumbnail",
+            [],
+            None,
+            "{id?, edge?: 256 (16..2048), fresh?: false (leave the thumbnail caches out)} — make one photo's grid thumbnail as the grid does, as background work (an unedited raw's kept thumbnail or embedded preview first, else the thumbnail render; an original in a bucket is never downloaded for it) → {id, ok: true, width, height, source: cached|embedded|rendered, ms} | {id, ok: false, error (e.g. the BUCKET_REMOTE sentinel), ms}",
+            always,
+            grid_thumbnail
+        ),
+        cmd!(read "photo.smartPreview", "Smart Preview Status", [], None, "{id?} → {smartPreview: bool, originalOnline: bool (the original can be read now: on disk, or, for a photo in a bucket, in the local cache of originals; bucket.status tells more)}", always, |s, p| {
             let id = s.targets(p)?.first().copied().ok_or_else(|| bad("photo.smartPreview", "no photo"))?;
             let online = match s.catalog.photo(id).map(|p| p.source.clone()) {
+                // (asked of the availability probe, which answers for a bucket path from the cache index)
+                Some(lightcraft_catalog::Source::File { path }) if crate::bucket::is_bucket_path(&path) => (s.media.availability.probe())(&path),
                 Some(lightcraft_catalog::Source::File { path }) => std::path::Path::new(&path).exists(),
                 _ => true,
             };

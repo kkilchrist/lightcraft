@@ -793,7 +793,7 @@ fn read_settings(p: &str) -> Result<SettingsFile, String> {
 /// The session `render` and `merge` develop files in: with the lens database the desktop app downloaded, when it is
 /// there (never fetched from here: scripts and tests stay offline).
 fn file_session() -> Session {
-    Session::new().with_fs().with_default_denoise_models().with_system_clock().with_default_lens_database()
+    Session::new().with_fs().with_bucket().with_default_denoise_models().with_system_clock().with_default_lens_database()
 }
 
 fn render(args: &[String]) -> Result<(), String> {
@@ -931,13 +931,10 @@ fn snapshot(args: &[String]) -> Result<(), String> {
     }
     lightcraft_ui_egui::headless::viewport_pixels(size, scale).map_err(|e| format!("snapshot: bad --size/--scale: {e}"))?;
     let t0 = Instant::now();
-    let mut session = if library.is_none() && files.is_empty() { Session::with_demo() } else { Session::new() }
-        .with_fs()
-        .with_default_denoise_models()
-        .with_system_clock()
-        .with_default_face_models()
-        .with_default_lens_database()
-        .with_default_slide_templates();
+    // (the demo library has no bucket: nothing in it names one)
+    let session = if library.is_none() && files.is_empty() { Session::with_demo().with_fs() } else { Session::new().with_fs().with_bucket() };
+    let mut session =
+        session.with_default_denoise_models().with_system_clock().with_default_face_models().with_default_lens_database().with_default_slide_templates();
     if let Some(dir) = &library {
         session.open_library(dir, false).map_err(|e| library_error(dir, e))?;
     }

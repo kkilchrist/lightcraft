@@ -209,7 +209,7 @@ fn a_merged_dng_shows_the_white_balance_its_source_shows() {
 }
 
 /// A RAF whose preview pointer is in its header, then a large raw tail the reader must not need.
-fn raf_with_embedded_jpeg(jpeg: &[u8], tail: usize) -> Vec<u8> {
+pub(crate) fn raf_with_embedded_jpeg(jpeg: &[u8], tail: usize) -> Vec<u8> {
     let head = 160;
     let mut f = vec![0u8; head];
     f.get_mut(..16).expect("head").copy_from_slice(b"FUJIFILMCCD-RAW ");
@@ -262,19 +262,19 @@ fn preview_loading_reads_only_the_header_and_the_jpeg() {
 /// What a fixture's IFD0 says about itself: the tag that makes `probe` call the file a raw, the
 /// file's own orientation, and the EXIF colour space the container declares for its preview.
 #[derive(Clone, Copy, Default)]
-struct Fixture {
-    dng: bool,
-    sony: bool,
-    orientation: Option<u16>,
+pub(crate) struct Fixture {
+    pub dng: bool,
+    pub sony: bool,
+    pub orientation: Option<u16>,
     /// EXIF `ColorSpace` (0xA001): 1 = sRGB, 0xFFFF with an "R03" InteropIndex = Adobe RGB.
-    color_space: Option<u16>,
+    pub color_space: Option<u16>,
 }
 
 /// A TIFF-family raw no header field points into: IFD0 is the JPEG-compressed preview strip (the
 /// shape a DNG's `PreviewImage`, a CR2's or an ARW's preview takes), IFD1 a CFA "sensor" strip of
 /// `tail` bytes. The writer puts each IFD's table after its own chunk, so a `strip` bigger than
 /// the plan's bounded header puts IFD0 (and any orientation tag in it) out of that header's reach.
-fn tiff_with_preview_strip(strip: &[u8], tail: usize, what: Fixture) -> Vec<u8> {
+pub(crate) fn tiff_with_preview_strip(strip: &[u8], tail: usize, what: Fixture) -> Vec<u8> {
     tiff_with_preview_strips(strip, &[], tail, what)
 }
 

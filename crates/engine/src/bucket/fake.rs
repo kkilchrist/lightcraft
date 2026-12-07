@@ -1,0 +1,153 @@
+//! An in-memory bucket for tests: objects, a request log, and switches for "offline" and for a slow download that
+//! waits until it is cancelled.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use lightcraft_bucket::{Error, ListPage, ObjectMeta, ObjectSummary, PutResult};
+
+use super::{BucketRef, Connector, ObjectStore};
+
+/// One request the fake answered (or refused).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Call {
+    List(String),
+    Head(String),
+    Range { key: String, offset: u64, len: u64 },
+    Whole(String),
+    Put(String),
+}
+
+#[derive(Default)]
+pub(crate) struct FakeBucket {
+    objects: Mutex<BTreeMap<String, (Vec<u8>, String)>>,
+    pub calls: Mutex<Vec<Call>>,
+    pub offline: AtomicBool,
+    /// A whole-object download sends its first chunk and then waits for its cancel flag.
+    pub hold_downloads: AtomicBool,
+    next_etag: Mutex<u64>,
+}
+
+impl FakeBucket {
+    pub fn new() -> Arc<FakeBucket> {
+        Arc::new(FakeBucket::default())
+    }
+
+    /// Put (or replace, with a new ETag) `key`.
+    pub fn put(&self, key: &str, bytes: Vec<u8>) {
+        let mut n = self.next_etag.lock().unwrap_or_else(PoisonError::into_inner);
+        *n += 1;
+        self.objects.lock().unwrap_or_else(PoisonError::into_inner).insert(key.to_string(), (bytes, format!("etag-{n}")));
+    }
+
+    pub fn calls(&self) -> Vec<Call> {
+        self.calls.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    pub fn clear_calls(&self) {
+        self.calls.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    }
+
+    /// Whole-object downloads made.
+    pub fn whole_downloads(&self) -> usize {
+        self.calls().iter().filter(|c| matches!(c, Call::Whole(_))).count()
+    }
+
+    /// The bytes ranged reads asked for.
+    pub fn range_bytes(&self) -> u64 {
+        self.calls().iter().map(|c| if let Call::Range { len, .. } = c { *len } else { 0 }).sum()
+    }
+
+    fn log(&self, c: Call) -> Result<(), Error> {
+        self.calls.lock().unwrap_or_else(PoisonError::into_inner).push(c);
+        if self.offline.load(Ordering::Relaxed) { Err(Error::Offline("connect: network is unreachable".into())) } else { Ok(()) }
+    }
+
+    /// A connector handing out this bucket for every reference.
+    pub fn connector(self: &Arc<Self>) -> Connector {
+        let me = self.clone();
+        Arc::new(move |_: &BucketRef, _| Ok(me.clone() as Arc<dyn ObjectStore>))
+    }
+
+    fn meta(&self, key: &str) -> Option<ObjectMeta> {
+        self.objects.lock().unwrap_or_else(PoisonError::into_inner).get(key).map(|(b, e)| ObjectMeta {
+            size: b.len() as u64,
+            etag: e.clone(),
+            last_modified: None,
+            content_type: None,
+            metadata: vec![],
+        })
+    }
+}
+
+impl ObjectStore for FakeBucket {
+    fn list(&self, prefix: &str, delimiter: Option<char>, _continuation: Option<&str>) -> Result<ListPage, Error> {
+        self.log(Call::List(prefix.to_string()))?;
+        let mut page = ListPage::default();
+        for (k, (b, e)) in self.objects.lock().unwrap_or_else(PoisonError::into_inner).iter() {
+            let Some(rest) = k.strip_prefix(prefix) else { continue };
+            if let Some(d) = delimiter
+                && let Some(at) = rest.find(d)
+            {
+                let p = format!("{prefix}{}", &rest[..=at]);
+                if !page.common_prefixes.contains(&p) {
+                    page.common_prefixes.push(p);
+                }
+                continue;
+            }
+            page.objects.push(ObjectSummary { key: k.clone(), size: b.len() as u64, etag: e.clone(), last_modified: None });
+        }
+        Ok(page)
+    }
+
+    fn head(&self, key: &str) -> Result<Option<ObjectMeta>, Error> {
+        self.log(Call::Head(key.to_string()))?;
+        Ok(self.meta(key))
+    }
+
+    fn get_range_if_match(&self, key: &str, etag: &str, offset: u64, len: u64) -> Result<Vec<u8>, Error> {
+        self.log(Call::Range { key: key.to_string(), offset, len })?;
+        let objects = self.objects.lock().unwrap_or_else(PoisonError::into_inner);
+        let (b, e) = objects.get(key).ok_or_else(|| Error::NotFound { key: key.to_string() })?;
+        if e != etag {
+            return Err(Error::PreconditionFailed { code: Some("PreconditionFailed".into()) });
+        }
+        let end = (offset + len).min(b.len() as u64);
+        Ok(b[offset as usize..end as usize].to_vec())
+    }
+
+    fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>, Error> {
+        let etag = self.meta(key).map(|m| m.etag).unwrap_or_default();
+        self.get_range_if_match(key, &etag, offset, len)
+    }
+
+    fn get_to_file(&self, key: &str, dest: &Path, progress: &mut dyn FnMut(u64, Option<u64>), cancel: &AtomicBool) -> Result<ObjectMeta, Error> {
+        self.log(Call::Whole(key.to_string()))?;
+        let bytes = self.objects.lock().unwrap_or_else(PoisonError::into_inner).get(key).map(|(b, _)| b.clone()).ok_or_else(|| Error::NotFound { key: key.to_string() })?;
+        let meta = self.meta(key).ok_or_else(|| Error::NotFound { key: key.to_string() })?;
+        let part = dest.with_extension(format!("{}.partial", dest.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default()));
+        let half = bytes.len() / 2;
+        std::fs::write(&part, &bytes[..half]).map_err(|e| Error::Io(e.to_string()))?;
+        progress(half as u64, Some(bytes.len() as u64));
+        while self.hold_downloads.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if cancel.load(Ordering::Relaxed) {
+            let _ = std::fs::remove_file(&part);
+            return Err(Error::Cancelled);
+        }
+        std::fs::write(&part, &bytes).map_err(|e| Error::Io(e.to_string()))?;
+        progress(bytes.len() as u64, Some(bytes.len() as u64));
+        std::fs::rename(&part, dest).map_err(|e| Error::Io(e.to_string()))?;
+        Ok(meta)
+    }
+
+    fn put_file(&self, key: &str, src: &Path, _: &str, _: &[(String, String)], _: bool) -> Result<PutResult, Error> {
+        self.log(Call::Put(key.to_string()))?;
+        let bytes = std::fs::read(src).map_err(|e| Error::Io(e.to_string()))?;
+        self.put(key, bytes);
+        Ok(PutResult { etag: self.meta(key).map(|m| m.etag) })
+    }
+}

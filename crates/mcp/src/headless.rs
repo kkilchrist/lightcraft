@@ -32,6 +32,7 @@ impl Default for Headless {
         // the lens database the desktop app downloaded, when it is there (a headless session never fetches it)
         let session = Session::new()
             .with_fs()
+            .with_bucket()
             .with_default_denoise_models()
             .with_default_map_cache()
             .with_system_clock()
