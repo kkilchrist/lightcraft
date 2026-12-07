@@ -40,6 +40,22 @@ pub struct Rec {
     pub modified: Option<i64>,
     /// When the bucket last said so (Unix seconds).
     pub seen: u64,
+    /// The object's SHA-256 (lower-case hex) as the bucket holds it, who says so (`provider`, `metadata`, `name`),
+    /// and whether it is known to be the content: the provider's always is, a writer's word once a download of the
+    /// whole object was hashed and agreed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256_source: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sha256_verified: bool,
+    /// Why no SHA-256 is kept although the bucket says one: for people.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256_warning: Option<String>,
+    /// A SHA-256 the object's metadata or name gave that a download showed not to be its content: not taken again
+    /// for this version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256_refuted: Option<String>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -159,14 +175,14 @@ impl ObjectIndex {
     }
 
     /// The bucket said this of `key` now. (An object with no ETag is not kept: nothing could tell it changed.)
-    pub fn put(&mut self, r: &BucketRef, key: &str, size: u64, etag: &str, modified: Option<i64>) {
-        if etag.is_empty() || self.dir.is_none() {
+    pub fn put(&mut self, r: &BucketRef, key: &str, rec: Rec) {
+        if rec.etag.is_empty() || self.dir.is_none() {
             return;
         }
-        let rec = Rec { size, etag: etag.to_string(), modified, seen: now_s() };
+        let rec = Rec { seen: now_s(), ..rec };
         let destination = destination_of(r);
         // (a listing says again what is known: not a change to write unless something differs)
-        let same = self.get(r, key).is_some_and(|have| have.size == rec.size && have.etag == rec.etag && have.modified == rec.modified);
+        let same = self.get(r, key).is_some_and(|have| Rec { seen: rec.seen, ..have } == rec);
         let change = Change::Put(rec);
         apply(&mut self.sections, &r.id, key, &destination, &change);
         if !same {
@@ -275,6 +291,20 @@ mod tests {
         BucketRef { id: "main".into(), provider: "s3".into(), bucket: "photos-1".into(), read_profile: "test".into(), ..Default::default() }
     }
 
+    fn rec(size: u64, etag: &str, modified: Option<i64>) -> Rec {
+        Rec {
+            size,
+            etag: etag.into(),
+            modified,
+            seen: 0,
+            sha256: None,
+            sha256_source: None,
+            sha256_verified: false,
+            sha256_warning: None,
+            sha256_refuted: None,
+        }
+    }
+
     fn write(index: &mut ObjectIndex) {
         if let Some(plan) = index.begin_write() {
             let done = plan.run();
@@ -293,8 +323,8 @@ mod tests {
         let (mut a, mut b) = (ObjectIndex::default(), ObjectIndex::default());
         a.open(&dir);
         b.open(&dir);
-        a.put(&r, "a.dng", 10, "ea", None);
-        b.put(&r, "b.dng", 20, "eb", Some(5));
+        a.put(&r, "a.dng", rec(10, "ea", None));
+        b.put(&r, "b.dng", rec(20, "eb", Some(5)));
         write(&mut a);
         write(&mut b);
         let mut c = ObjectIndex::default();
@@ -316,7 +346,7 @@ mod tests {
         let mut d = ObjectIndex::default();
         d.open(&dir);
         assert!(d.get(&r, "a.dng").is_none());
-        d.put(&r, "c.dng", 30, "ec", None);
+        d.put(&r, "c.dng", rec(30, "ec", None));
         write(&mut d);
         let mut e = ObjectIndex::default();
         e.open(&dir);
@@ -325,7 +355,7 @@ mod tests {
         // bounded: the oldest go
         let mut sections = BTreeMap::new();
         for (i, key) in ["old", "mid", "new"].iter().enumerate() {
-            apply(&mut sections, "main", key, "d", &Change::Put(Rec { size: 1, etag: "e".into(), modified: None, seen: i as u64 }));
+            apply(&mut sections, "main", key, "d", &Change::Put(Rec { seen: i as u64, ..rec(1, "e", None) }));
         }
         cap(&mut sections, 2);
         let left: Vec<&String> = sections["main"].objects.keys().collect();

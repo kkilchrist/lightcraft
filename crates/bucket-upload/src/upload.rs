@@ -57,6 +57,8 @@ const READ_BACK_CHUNK: u64 = 8 << 20;
 /// How an object in the bucket was shown to be the file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Check {
+    /// The service's own SHA-256 of the whole object (`x-amz-checksum-sha256`) is the file's: nothing read back.
+    Sha256Provider,
     /// Its ETag is an MD5, and the file's.
     Md5,
     /// Its `content-sha256` metadata is the file's SHA-256 (only for an object this upload just sent: metadata on an
@@ -82,6 +84,9 @@ pub struct Options {
     pub work_dir: Option<PathBuf>,
     /// The largest object verified by reading it back ([`READ_BACK_LIMIT`]; 0: never read back).
     pub read_back_limit: u64,
+    /// Send the file's SHA-256 as `x-amz-checksum-sha256` with each original
+    /// ([`lightcraft_bucket::Capabilities::checksum_sha256_put`]; never on B2 or an unknown provider).
+    pub checksum_sha256: bool,
 }
 
 impl Options {
@@ -93,6 +98,7 @@ impl Options {
             parallel: 4,
             work_dir: None,
             read_back_limit: READ_BACK_LIMIT,
+            checksum_sha256: provider.capabilities().checksum_sha256_put,
         }
     }
 }
@@ -272,6 +278,7 @@ impl<'a> Uploader<'a> {
             content_type: crate::content_type(&ext),
             metadata: &metadata,
             if_none_match: self.opts.conditional_put,
+            checksum_sha256: self.opts.checksum_sha256,
             progress: Some(progress),
             cancel: Some(cancel),
         };
@@ -317,7 +324,8 @@ impl<'a> Uploader<'a> {
         Ok(done(Outcome::Uploaded, Some(meta.etag), check))
     }
 
-    /// Whether the object `meta` describes holds the file `hashed` describes: its size, then its ETag when that is
+    /// Whether the object `meta` describes holds the file `hashed` describes: its size, then the service's own
+    /// SHA-256 of it when the lookup gave one (proof by itself, and a mismatch when it differs), then its ETag when that is
     /// the file's MD5, else (only for the object this upload sent: `own`) its `content-sha256` metadata, else (up to
     /// [`Options::read_back_limit`]) its bytes read back and hashed. An ETag of MD5's shape that differs is read back
     /// too (an encrypted bucket's ETags aren't MD5s). A mismatch is an error made by `make`; [`Check::SizeOnly`] when
@@ -332,6 +340,13 @@ impl<'a> Uploader<'a> {
     ) -> Result<Check, UploadError> {
         if meta.size != hashed.size {
             return Err(make(key.to_string(), format!("{} bytes, not {}", meta.size, hashed.size)));
+        }
+        // the service's own SHA-256 of the whole object settles it either way, whoever wrote the object
+        if let Some(theirs) = &meta.checksum_sha256 {
+            if !theirs.eq_ignore_ascii_case(&hashed.sha256) {
+                return Err(make(key.to_string(), "the bucket's SHA-256 of it isn't the file's".into()));
+            }
+            return Ok(Check::Sha256Provider);
         }
         if is_md5_etag(&meta.etag) && meta.etag.trim_matches('"').eq_ignore_ascii_case(&hashed.md5) {
             return Ok(Check::Md5);
@@ -445,6 +460,7 @@ impl<'a> Uploader<'a> {
             content_type: "application/json",
             metadata: &[],
             if_none_match: self.opts.conditional_put,
+            checksum_sha256: false,
             progress: None,
             cancel: Some(cancel),
         };

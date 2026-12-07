@@ -1,6 +1,7 @@
 //! The client: list, head, ranged reads, whole-object downloads and uploads, each signed, timed,
 //! counted and (when idempotent) retried.
 
+use sha2::Digest;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -114,6 +115,13 @@ pub struct ObjectMeta {
     pub content_type: Option<String>,
     /// User metadata (`x-amz-meta-*`), names lower-case and without the prefix.
     pub metadata: Vec<(String, String)>,
+    /// The service's own SHA-256 of the whole object, in lower-case hex (`x-amz-checksum-sha256`, never a multipart
+    /// upload's composite checksum): only where it was asked for ([`crate::Capabilities::checksum_mode`]) and the
+    /// object has one. See [`crate::content_sha256`].
+    pub checksum_sha256: Option<String>,
+    /// The SHA-256 (lower-case hex) of the bytes a download just wrote, hashed as they came
+    /// ([`GetOptions::sha256`]); `None` from `HEAD`.
+    pub body_sha256: Option<String>,
 }
 
 /// How [`Client::put_file_with`] uploads.
@@ -125,6 +133,10 @@ pub struct PutOptions<'a> {
     /// Refuse to replace an existing object (`If-None-Match: *`; only where
     /// [`crate::Capabilities::conditional_put`]).
     pub if_none_match: bool,
+    /// Also send the body's SHA-256 as `x-amz-checksum-sha256` (only where
+    /// [`crate::Capabilities::checksum_sha256_put`]): the service refuses a body that differs and keeps the checksum
+    /// with the object, where a later `HEAD` reads it.
+    pub checksum_sha256: bool,
     /// Told the body bytes sent so far and the file's length as the upload goes (from 0 again
     /// when a failed try is retried).
     pub progress: Option<&'a (dyn Fn(u64, u64) + Sync)>,
@@ -177,6 +189,8 @@ pub struct GetOptions<'a> {
     pub if_match: Option<&'a str>,
     /// At most this many bytes: a larger object is refused before or while it is read.
     pub max_bytes: Option<u64>,
+    /// Hash the bytes as they are written ([`ObjectMeta::body_sha256`]): no second read of the file.
+    pub sha256: bool,
 }
 
 /// A client for one bucket. Cheap to share by reference between threads (`Sync`); connections are
@@ -314,6 +328,16 @@ impl Client {
             (AddressingStyle::Path, Some(k)) => format!("/{}/{k}", sigv4::uri_encode(&self.profile.bucket, false)),
             (AddressingStyle::Path, None) => format!("/{}", sigv4::uri_encode(&self.profile.bucket, false)),
         }
+    }
+
+    /// Whether reads ask for the object's checksums ([`crate::Capabilities::checksum_mode`]).
+    fn asks_checksums(&self) -> bool {
+        self.profile.provider.capabilities().checksum_mode
+    }
+
+    /// The header that asks a `HEAD` or `GET` for the object's checksums, where the provider takes it.
+    fn checksum_mode(&self) -> Vec<(String, String)> {
+        if self.asks_checksums() { vec![(crate::CHECKSUM_MODE.into(), crate::CHECKSUM_MODE_ENABLED.into())] } else { Vec::new() }
     }
 
     fn limits<'a>(&self, cancel: &'a AtomicBool) -> Limits<'a> {
@@ -465,10 +489,10 @@ impl Client {
     /// What the bucket says about `key`; `None` when there is no such object.
     pub fn head(&self, key: &str) -> Result<Option<ObjectMeta>, Error> {
         self.run(OpKind::Head, true, &self.never, |tally| {
-            let r = self.send(tally, Call::new("HEAD", Some(key)), &self.never)?;
+            let r = self.send(tally, Call { headers: self.checksum_mode(), ..Call::new("HEAD", Some(key)) }, &self.never)?;
             match r.status {
                 200 => {
-                    let meta = meta_of(&r)?;
+                    let meta = meta_of(&r, self.asks_checksums())?;
                     self.pool.release(r);
                     Ok(Some(meta))
                 }
@@ -535,7 +559,7 @@ impl Client {
         cancel: &AtomicBool,
     ) -> Result<ObjectMeta, Error> {
         let part = path_with_suffix(dest, ".partial");
-        let mut headers = Vec::new();
+        let mut headers = self.checksum_mode();
         if let Some(e) = opts.if_match.filter(|e| !e.is_empty()) {
             headers.push(("if-match".to_string(), format!("\"{}\"", xml::unquote_etag(e))));
         }
@@ -544,13 +568,14 @@ impl Client {
             if r.status != 200 {
                 return Err(self.fail(r, Some(key), tally));
             }
-            let meta = meta_of(&r)?;
+            let mut meta = meta_of(&r, self.asks_checksums())?;
             if let Some(max) = opts.max_bytes
                 && meta.size > max
             {
                 return Err(Error::Protocol(format!("the object is {} bytes, over the {max} allowed", meta.size)));
             }
-            let out = stream_to(&mut r, &part, progress, &self.limits(cancel), opts.max_bytes);
+            let mut hasher = opts.sha256.then(sha2::Sha256::new);
+            let out = stream_to(&mut r, &part, progress, &self.limits(cancel), opts.max_bytes, hasher.as_mut());
             tally.down += r.body_read;
             if out.is_ok() {
                 self.pool.release(r);
@@ -560,6 +585,7 @@ impl Client {
             if got != meta.size {
                 return Err(Error::Connection(format!("got {got} of {} bytes", meta.size)));
             }
+            meta.body_sha256 = hasher.map(|h| sigv4::hex(&h.finalize()));
             Ok(meta)
         });
         match result {
@@ -590,7 +616,7 @@ impl Client {
         metadata: &[(String, String)],
         if_none_match: bool,
     ) -> Result<PutResult, Error> {
-        self.put_file_with(key, src, &PutOptions { content_type, metadata, if_none_match, progress: None, cancel: None })
+        self.put_file_with(key, src, &PutOptions { content_type, metadata, if_none_match, checksum_sha256: false, progress: None, cancel: None })
     }
 
     /// [`Client::put_file`] with progress and a cancel flag ([`PutOptions`]). A raised flag stops
@@ -610,6 +636,11 @@ impl Client {
             headers.push(("if-none-match".into(), "*".into()));
         }
         let (len, hash) = hash_file(src)?;
+        if opts.checksum_sha256
+            && let Some(digest) = crate::checksum::unhex(&hash)
+        {
+            headers.push((crate::CHECKSUM_SHA256.into(), crate::checksum::base64_encode(&digest)));
+        }
         if cancel.load(Ordering::Relaxed) {
             return Err(Error::Cancelled);
         }
@@ -635,7 +666,8 @@ impl Client {
     }
 }
 
-fn meta_of(r: &Response) -> Result<ObjectMeta, Error> {
+/// What the answer's headers say of the object; its `x-amz-checksum-sha256` only when `checksums` (it was asked for).
+fn meta_of(r: &Response, checksums: bool) -> Result<ObjectMeta, Error> {
     let size = r.content_length().ok_or_else(|| Error::Protocol("no Content-Length".into()))?;
     let metadata = r
         .headers()
@@ -651,11 +683,23 @@ fn meta_of(r: &Response) -> Result<ObjectMeta, Error> {
         last_modified: r.header("last-modified").and_then(|v| DateTime::parse_from_rfc2822(v).ok()).map(|d| d.with_timezone(&Utc)),
         content_type: r.header("content-type").map(str::to_string),
         metadata,
+        checksum_sha256: r
+            .header(crate::CHECKSUM_SHA256)
+            .filter(|_| checksums)
+            .and_then(|v| crate::checksum::provider_sha256(v, r.header(crate::CHECKSUM_TYPE))),
+        body_sha256: None,
     })
 }
 
 /// Stream the body into a new `part` file.
-fn stream_to(r: &mut Response, part: &Path, progress: &mut dyn FnMut(u64, Option<u64>), limits: &Limits, max: Option<u64>) -> Result<(), Error> {
+fn stream_to(
+    r: &mut Response,
+    part: &Path,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+    limits: &Limits,
+    max: Option<u64>,
+    mut hasher: Option<&mut sha2::Sha256>,
+) -> Result<(), Error> {
     let disk = |e: std::io::Error| Error::Io(format!("{}: {e}", part.display()));
     // (a fresh file: whatever was at that name, a link included, is replaced, never written through)
     if std::fs::symlink_metadata(part).is_ok() {
@@ -670,7 +714,11 @@ fn stream_to(r: &mut Response, part: &Path, progress: &mut dyn FnMut(u64, Option
         if n == 0 {
             break;
         }
-        f.write_all(buf.get(..n).unwrap_or_default()).map_err(disk)?;
+        let chunk = buf.get(..n).unwrap_or_default();
+        f.write_all(chunk).map_err(disk)?;
+        if let Some(h) = hasher.as_mut() {
+            h.update(chunk);
+        }
         if let Some(max) = max
             && r.body_read > max
         {
@@ -683,7 +731,7 @@ fn stream_to(r: &mut Response, part: &Path, progress: &mut dyn FnMut(u64, Option
 
 /// The file's length and hex SHA-256.
 fn hash_file(p: &Path) -> Result<(u64, String), Error> {
-    use sha2::{Digest, Sha256};
+    use sha2::Sha256;
     use std::io::Read;
     let io = |e: std::io::Error| Error::Io(format!("{}: {e}", p.display()));
     let mut f = File::open(p).map_err(io)?;

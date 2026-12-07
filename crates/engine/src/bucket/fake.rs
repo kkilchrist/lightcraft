@@ -43,6 +43,15 @@ pub struct FakeBucket {
     metadata: Mutex<BTreeMap<String, Vec<(String, String)>>>,
     /// The counting label each whole download was made under ([`super::BucketStore::labelled`]).
     pub whole_labels: Mutex<Vec<String>>,
+    /// The bucket keeps the SHA-256 an upload carries (`x-amz-checksum-sha256`) and gives it back with `HEAD` and
+    /// `GET`, as a provider with additional checksums does.
+    pub keeps_checksums: AtomicBool,
+    /// The provider's own SHA-256 of each object that has one (lower-case hex).
+    checksums: Mutex<BTreeMap<String, String>>,
+    /// Each upload's key and whether it carried its SHA-256 for the provider to keep.
+    pub put_checksums: Mutex<Vec<(String, bool)>>,
+    /// Whole downloads that were asked to hash what they wrote.
+    pub hashed_downloads: std::sync::atomic::AtomicUsize,
 }
 
 impl FakeBucket {
@@ -53,9 +62,29 @@ impl FakeBucket {
     /// Put (or replace, with a new ETag) `key`.
     pub fn put(&self, key: &str, bytes: Vec<u8>) {
         self.metadata.lock().unwrap_or_else(PoisonError::into_inner).remove(key);
+        self.checksums.lock().unwrap_or_else(PoisonError::into_inner).remove(key);
         let mut n = self.next_etag.lock().unwrap_or_else(PoisonError::into_inner);
         *n += 1;
         self.objects.lock().unwrap_or_else(PoisonError::into_inner).insert(key.to_string(), (bytes, format!("etag-{n}")));
+    }
+
+    /// Say that the provider's own SHA-256 of `key` is `sha256` (hex), as `HEAD` and `GET` then report.
+    pub fn set_checksum(&self, key: &str, sha256: &str) {
+        self.checksums.lock().unwrap_or_else(PoisonError::into_inner).insert(key.to_string(), sha256.to_string());
+    }
+
+    /// Set the user metadata `name` of `key` (as its writer would have).
+    pub fn set_metadata(&self, key: &str, name: &str, value: &str) {
+        let mut all = self.metadata.lock().unwrap_or_else(PoisonError::into_inner);
+        let of = all.entry(key.to_string()).or_default();
+        of.retain(|(n, _)| n != name);
+        of.push((name.to_string(), value.to_string()));
+    }
+
+    /// The SHA-256 (hex) of the bytes at `key`.
+    pub fn sha256_of(&self, key: &str) -> String {
+        let objects = self.objects.lock().unwrap_or_else(PoisonError::into_inner);
+        lightcraft_bucket::sigv4::sha256_hex(objects.get(key).map(|(b, _)| b.as_slice()).unwrap_or_default())
     }
 
     pub fn calls(&self) -> Vec<Call> {
@@ -118,6 +147,8 @@ impl FakeBucket {
             last_modified: None,
             content_type: None,
             metadata: self.metadata.lock().unwrap_or_else(PoisonError::into_inner).get(key).cloned().unwrap_or_default(),
+            checksum_sha256: self.checksums.lock().unwrap_or_else(PoisonError::into_inner).get(key).cloned(),
+            body_sha256: None,
         })
     }
 }
@@ -194,7 +225,12 @@ impl ObjectStore for FakeBucket {
             .get(key)
             .map(|(b, _)| b.clone())
             .ok_or_else(|| Error::NotFound { key: key.to_string() })?;
-        let meta = self.meta(key).ok_or_else(|| Error::NotFound { key: key.to_string() })?;
+        let mut meta = self.meta(key).ok_or_else(|| Error::NotFound { key: key.to_string() })?;
+        // (as the client: hashed as written when asked, unless the provider gave its own)
+        if opts.sha256 && meta.checksum_sha256.is_none() {
+            self.hashed_downloads.fetch_add(1, Ordering::Relaxed);
+            meta.body_sha256 = Some(lightcraft_bucket::sigv4::sha256_hex(&bytes));
+        }
         let part = dest.with_extension(format!("{}.partial", dest.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default()));
         let half = bytes.len() / 2;
         std::fs::write(&part, &bytes[..half]).map_err(|e| Error::Io(e.to_string()))?;
@@ -239,8 +275,13 @@ impl ObjectStore for FakeBucket {
         if opts.if_none_match && self.meta(key).is_some() {
             return Err(Error::PreconditionFailed { code: Some("PreconditionFailed".into()) });
         }
+        let sha256 = lightcraft_bucket::sigv4::sha256_hex(&bytes);
         self.put(key, bytes);
         self.metadata.lock().unwrap_or_else(PoisonError::into_inner).insert(key.to_string(), opts.metadata.to_vec());
+        self.put_checksums.lock().unwrap_or_else(PoisonError::into_inner).push((key.to_string(), opts.checksum_sha256));
+        if opts.checksum_sha256 && self.keeps_checksums.load(Ordering::Relaxed) {
+            self.set_checksum(key, &sha256);
+        }
         progress(len);
         Ok(PutResult { etag: self.meta(key).map(|m| m.etag) })
     }

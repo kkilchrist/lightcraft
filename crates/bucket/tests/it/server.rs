@@ -28,6 +28,8 @@ pub struct Obj {
     pub etag: String,
     pub content_type: String,
     pub meta: Vec<(String, String)>,
+    /// What `x-amz-checksum-sha256` and `x-amz-checksum-type` answer when a read asks for checksums.
+    pub checksum: Option<(String, String)>,
 }
 
 #[derive(Clone, Debug)]
@@ -102,7 +104,7 @@ impl Server {
 
     pub fn put(&self, key: &str, data: &[u8]) -> String {
         let etag = self.state.new_etag(data);
-        let obj = Obj { data: data.to_vec(), etag: etag.clone(), content_type: "application/octet-stream".into(), meta: vec![] };
+        let obj = Obj { data: data.to_vec(), etag: etag.clone(), content_type: "application/octet-stream".into(), meta: vec![], checksum: None };
         self.state.objects.lock().unwrap().insert(key.to_string(), obj);
         etag
     }
@@ -255,7 +257,8 @@ fn handle(c: &mut TcpStream, s: &State, rec: &Recorded, body: Vec<u8>) -> std::i
             if s.truncate_puts.load(Ordering::SeqCst) {
                 body.pop();
             }
-            objects.insert(key.clone(), Obj { data: body, etag: etag.clone(), content_type, meta });
+            let checksum = rec.header("x-amz-checksum-sha256").map(|v| (v.to_string(), "FULL_OBJECT".to_string()));
+            objects.insert(key.clone(), Obj { data: body, etag: etag.clone(), content_type, meta, checksum });
             drop(objects);
             let answered = respond(c, 200, &[("ETag", format!("\"{etag}\""))], b"", false);
             if let Some(other) = s.replace_after_put.lock().unwrap().take() {
@@ -285,6 +288,12 @@ fn handle(c: &mut TcpStream, s: &State, rec: &Recorded, body: Vec<u8>) -> std::i
             let meta: Vec<(String, String)> = o.meta.iter().map(|(k, v)| (format!("x-amz-meta-{k}"), v.clone())).collect();
             let meta_refs: Vec<(&str, String)> = meta.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
             headers.extend(meta_refs);
+            if let Some((value, kind)) = o.checksum.clone().filter(|_| rec.header("x-amz-checksum-mode") == Some("ENABLED")) {
+                headers.push(("x-amz-checksum-sha256", value));
+                if !kind.is_empty() {
+                    headers.push(("x-amz-checksum-type", kind));
+                }
+            }
             let total = o.data.len();
             let (status, data) = match rec.header("range").and_then(|r| r.strip_prefix("bytes=")) {
                 Some(r) => {

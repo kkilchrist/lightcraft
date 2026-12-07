@@ -29,6 +29,11 @@ pub struct Capabilities {
     pub display_scheme: &'static str,
     /// What reading data out costs, for reports only (never for decisions: prices change).
     pub egress_note: &'static str,
+    /// `HEAD` and `GET` may carry `x-amz-checksum-mode: ENABLED`, and then answer with the object's
+    /// `x-amz-checksum-sha256` when it has one.
+    pub checksum_mode: bool,
+    /// `PUT` may carry `x-amz-checksum-sha256`: the service checks the body against it and keeps it with the object.
+    pub checksum_sha256_put: bool,
 }
 
 impl Provider {
@@ -59,6 +64,9 @@ impl Provider {
                 write_only_key: true,
                 display_scheme: "s3://",
                 egress_note: "AWS S3: about $0.09/GB out to the internet (first 100 GB a month free)",
+                // documented by AWS (additional checksums); not yet measured by the live smoke test
+                checksum_mode: true,
+                checksum_sha256_put: true,
             },
             Provider::R2 => Capabilities {
                 // measured (live smoke test, Dec 2026): 412 PreconditionFailed
@@ -69,6 +77,9 @@ impl Provider {
                 display_scheme: "r2://",
                 // assumption: from Cloudflare's published pricing at the time of writing
                 egress_note: "Cloudflare R2: no egress fees",
+                // assumption: from Cloudflare's documentation of R2's S3 API; not yet measured by the live smoke test
+                checksum_mode: true,
+                checksum_sha256_put: true,
             },
             Provider::B2 => Capabilities {
                 // measured (live smoke test, Dec 2026): B2 answers `If-None-Match: *` with 501 NotImplemented
@@ -78,12 +89,18 @@ impl Provider {
                 display_scheme: "b2://",
                 // assumption: from Backblaze's published pricing at the time of writing
                 egress_note: "Backblaze B2: free up to 3x the data stored each month, then about $0.01/GB",
+                // assumption: B2's S3 API isn't known to take or answer the additional checksum headers: never sent
+                checksum_mode: false,
+                checksum_sha256_put: false,
             },
             Provider::Other => Capabilities {
                 conditional_put: false,
                 write_only_key: false,
                 display_scheme: "s3://",
                 egress_note: "unknown provider: egress price unknown",
+                // (unknown: never sent)
+                checksum_mode: false,
+                checksum_sha256_put: false,
             },
         }
     }

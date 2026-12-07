@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
-use lightcraft_bucket::{Counters, Error, ListPage};
+use lightcraft_bucket::{Counters, Error, ListPage, Sha256Source};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -62,17 +62,48 @@ pub const THUMBNAIL_DOWNLOADS: usize = 2;
 /// a render worker never waits long behind other thumbnails' downloads.
 pub const THUMBNAIL_TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Why a SHA-256 the object's writer gave (by `source`) isn't used: a download of the whole object hashed otherwise.
+fn refuted_text(source: Sha256Source) -> String {
+    format!("the SHA-256 its {} gives isn't its content (hashed as it was downloaded): not used", source.name())
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// What is known of an object.
+/// An object's SHA-256 as its bucket holds it: nobody on this computer hashed the object to get it.
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sha256Info {
+    /// Lower-case hex.
+    pub value: String,
+    /// Who says so: the provider (its own checksum of the whole object), or the object's writer (its
+    /// `content-sha256` metadata, or its name in the uploader's layout).
+    pub source: Sha256Source,
+    /// Known to be the content: always for the provider's; for a writer's word, once a download of the whole object
+    /// was hashed as it came and agreed (or this computer uploaded the object and verified it).
+    pub verified: bool,
+}
+
+impl Sha256Info {
+    /// `{value, source, verified}`, as `bucket.status` and `bucket.add` give it.
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::json!({"value": self.value, "source": self.source.name(), "verified": self.verified})
+    }
+}
+
+/// What is known of an object.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ObjectInfo {
     pub size: u64,
     /// Without quotes; empty when the service gave none.
     pub etag: String,
     pub last_modified: Option<chrono::DateTime<chrono::Utc>>,
+    /// Its SHA-256 as the bucket holds it, for this version (ETag) of the object.
+    pub sha256: Option<Sha256Info>,
+    /// Why there is none although the bucket says one (two sources differ, or a download showed it false).
+    pub sha256_warning: Option<String>,
+    /// A SHA-256 its metadata or name gave that a download showed not to be its content.
+    pub sha256_refuted: Option<String>,
 }
 
 /// Where a photo's original is, for the badges and `bucket.status`.
@@ -560,15 +591,84 @@ impl BucketStore {
             return Some(o);
         }
         let rec = lock(&self.index).get(&remote.reference, key)?;
-        let info = ObjectInfo { size: rec.size, etag: rec.etag, last_modified: rec.modified.and_then(|t| chrono::DateTime::from_timestamp(t, 0)) };
+        let source = rec.sha256_source.as_deref().and_then(Sha256Source::parse);
+        let sha256 = rec
+            .sha256
+            .zip(source)
+            .filter(|(v, _)| lightcraft_bucket::is_sha256_hex(v))
+            // (the provider's is the content by definition, whatever the file says)
+            .map(|(value, source)| Sha256Info { value, source, verified: rec.sha256_verified || source == Sha256Source::Provider });
+        let info = ObjectInfo {
+            size: rec.size,
+            etag: rec.etag,
+            last_modified: rec.modified.and_then(|t| chrono::DateTime::from_timestamp(t, 0)),
+            sha256,
+            sha256_warning: rec.sha256_warning,
+            sha256_refuted: rec.sha256_refuted,
+        };
         remote.recall(key, info.clone());
         Some(info)
     }
 
     /// The bucket said `info` of `key`: kept for this session and in this computer's object index.
     fn learn(&self, remote: &Remote, key: &str, info: ObjectInfo) {
-        lock(&self.index).put(&remote.reference, key, info.size, &info.etag, info.last_modified.map(|t| t.timestamp()));
+        let rec = super::objects::Rec {
+            size: info.size,
+            etag: info.etag.clone(),
+            modified: info.last_modified.map(|t| t.timestamp()),
+            seen: 0,
+            sha256: info.sha256.as_ref().map(|s| s.value.clone()),
+            sha256_source: info.sha256.as_ref().map(|s| s.source.name().to_string()),
+            sha256_verified: info.sha256.as_ref().is_some_and(|s| s.verified),
+            sha256_warning: info.sha256_warning.clone(),
+            sha256_refuted: info.sha256_refuted.clone(),
+        };
+        lock(&self.index).put(&remote.reference, key, rec);
         remote.learn(key, info);
+    }
+
+    /// What a `HEAD` or a `GET` (`meta`) says of `key`, with its SHA-256 as the bucket holds it
+    /// ([`lightcraft_bucket::content_sha256`]: the provider's checksum, else its metadata, else its name in the
+    /// uploader's layout) and what this computer already found out about that same version of the object: a writer's
+    /// word a download confirmed stays confirmed, one a download showed false stays dropped.
+    fn said(&self, remote: &Remote, key: &str, meta: &lightcraft_bucket::ObjectMeta) -> ObjectInfo {
+        let claim = lightcraft_bucket::content_sha256(meta, lightcraft_bucket_upload::sha256_of_key(key).as_deref());
+        let mut info = ObjectInfo {
+            size: meta.size,
+            etag: meta.etag.clone(),
+            last_modified: meta.last_modified,
+            sha256: claim.sha256.map(|c| Sha256Info { verified: c.source == Sha256Source::Provider, value: c.value, source: c.source }),
+            sha256_warning: claim.warning,
+            sha256_refuted: None,
+        };
+        let before = self.known(remote, key).filter(|o| !o.etag.is_empty() && o.etag == info.etag);
+        if let Some(before) = before {
+            let provisional = info.sha256.as_ref().is_some_and(|s| s.source != Sha256Source::Provider);
+            if provisional && before.sha256_refuted.as_ref() == info.sha256.as_ref().map(|s| &s.value) {
+                info.sha256_warning = info.sha256.take().map(|s| refuted_text(s.source));
+                info.sha256_refuted = before.sha256_refuted;
+            } else if let (Some(now), Some(was)) = (&mut info.sha256, &before.sha256) {
+                now.verified |= was.verified && was.value == now.value;
+            }
+        }
+        info
+    }
+
+    /// What a listing says of `key` (no SHA-256 of its own): what is already known of that same version is kept,
+    /// else only the object's name can say what it holds.
+    fn listed(&self, remote: &Remote, key: &str, size: u64, etag: &str, last_modified: Option<chrono::DateTime<chrono::Utc>>) -> ObjectInfo {
+        if let Some(before) = self.known(remote, key).filter(|o| !o.etag.is_empty() && o.etag == etag) {
+            return ObjectInfo { size, last_modified: last_modified.or(before.last_modified), ..before };
+        }
+        let sha256 = lightcraft_bucket_upload::sha256_of_key(key).map(|value| Sha256Info { value, source: Sha256Source::Name, verified: false });
+        ObjectInfo { size, etag: etag.to_string(), last_modified, sha256, ..ObjectInfo::default() }
+    }
+
+    /// The SHA-256 of `path`'s object as its bucket holds it, and why there is none when the bucket says one that
+    /// isn't used: from what is known of the object (this session, else this computer's object index). No request.
+    pub fn sha256_of(&self, path: &str) -> (Option<Sha256Info>, Option<String>) {
+        let known = Location::parse(path).and_then(|l| self.remote(&l.reference).ok().and_then(|remote| self.known(&remote, &l.key)));
+        known.map_or((None, None), |o| (o.sha256, o.sha256_warning))
     }
 
     /// What was known of `key` no longer holds (it changed or is gone): asked for afresh next time.
@@ -699,7 +799,7 @@ impl BucketStore {
             return Ok(o);
         }
         let meta = self.call(remote, |c| c.head(&l.key))?.ok_or(Failure::Missing)?;
-        let info = ObjectInfo { size: meta.size, etag: meta.etag, last_modified: meta.last_modified };
+        let info = self.said(remote, &l.key, &meta);
         self.learn(remote, &l.key, info.clone());
         self.flush_objects_if_due();
         Ok(info)
@@ -720,7 +820,8 @@ impl BucketStore {
             .labelled("list", || self.call(&remote, |c| c.list(prefix, delimiter, continuation)))
             .map_err(|f| f.text(&remote.reference.display(prefix)))?;
         for o in &page.objects {
-            self.learn(&remote, &o.key, ObjectInfo { size: o.size, etag: o.etag.clone(), last_modified: o.last_modified });
+            let info = self.listed(&remote, &o.key, o.size, &o.etag, o.last_modified);
+            self.learn(&remote, &o.key, info);
         }
         Ok(page)
     }
@@ -1000,13 +1101,19 @@ impl BucketStore {
         task.set_unit(Unit::Bytes);
         task.detail(l.file_name());
         let cancel = task.cancel_flag().unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-        let known_size = self.known(&remote, &l.key).map_or(0, |o| o.size);
+        let known = self.known(&remote, &l.key);
+        let known_size = known.as_ref().map_or(0, |o| o.size);
+        // hashed as it comes unless its SHA-256 is already known to be its content (the provider's always is): a
+        // writer's word is checked the first time the whole original is downloaded anyway, never by a download of
+        // its own
+        let hash = !known.is_some_and(|o| o.sha256.is_some_and(|s| s.verified));
         lock(&self.downloads).insert(path.to_string(), (0, known_size));
         task.progress(0, known_size);
         let label = label.map_or_else(|| format!("original:{}", l.extension()), str::to_string);
         // (into a name of this process's own, then renamed: two processes fetching one original never share a file)
         let tmp = super::cache::temp_for(&dest);
-        let opts = lightcraft_bucket::GetOptions { if_match: bound.and_then(|b| b.etag.as_deref()), max_bytes: bound.map(|b| b.max_bytes) };
+        let opts =
+            lightcraft_bucket::GetOptions { if_match: bound.and_then(|b| b.etag.as_deref()), max_bytes: bound.map(|b| b.max_bytes), sha256: hash };
         let got = self.labelled(&label, || {
             self.call(&remote, |c| {
                 c.get_to_file(
@@ -1040,7 +1147,21 @@ impl BucketStore {
             return Err(format!("{shown}: {}: {e}", dest.display()));
         }
         self.read_bytes.fetch_add(meta.size, Ordering::Relaxed);
-        self.learn(&remote, &l.key, ObjectInfo { size: meta.size, etag: meta.etag.clone(), last_modified: meta.last_modified });
+        let mut info = self.said(&remote, &l.key, &meta);
+        if let (Some(body), Some(said)) = (&meta.body_sha256, info.sha256.clone())
+            && !said.verified
+        {
+            if said.value.eq_ignore_ascii_case(body) {
+                info.sha256 = Some(Sha256Info { verified: true, ..said });
+            } else {
+                // the object isn't what its writer said: the claim is dropped for this version, and said so
+                log::warn!("bucket: {shown}: {}", refuted_text(said.source));
+                info.sha256 = None;
+                info.sha256_warning = Some(refuted_text(said.source));
+                info.sha256_refuted = Some(said.value);
+            }
+        }
+        self.learn(&remote, &l.key, info);
         self.flush_objects_if_due();
         // recorded and held in one step: no other download can evict it between the two
         let mut c = lock(&self.cache);
@@ -1496,7 +1617,7 @@ impl BucketStore {
 
     /// `item`'s upload was verified (its object has `size` and `etag`): its file goes into the cache of originals as an
     /// ordinary, evictable download (or is deleted when the cache can't take it), then its record is removed.
-    pub fn finish_pending(&self, item: &Item, held: ItemLock, size: u64, etag: &str) -> Result<(), String> {
+    pub fn finish_pending(&self, item: &Item, held: ItemLock, size: u64, etag: &str, sha256: Option<Sha256Info>) -> Result<(), String> {
         let dir = self.pending_dir().ok_or("no folder for originals waiting for upload")?;
         let path = item.record.path();
         let l = Location::new(&item.record.reference, &item.record.key);
@@ -1519,7 +1640,7 @@ impl BucketStore {
         })?;
         self.pending.write().unwrap_or_else(PoisonError::into_inner).items.remove(&path);
         if let Ok(remote) = self.remote(&l.reference) {
-            self.learn(&remote, &l.key, ObjectInfo { size, etag: etag.to_string(), last_modified: None });
+            self.learn(&remote, &l.key, ObjectInfo { size, etag: etag.to_string(), sha256, ..ObjectInfo::default() });
         }
         Ok(())
     }

@@ -580,7 +580,8 @@ impl BucketAdd {
                     e.1 += rt.bytes;
                     e.2 += rt.size;
                 }
-                json!({
+                let (sha256, warning) = store.sha256_of(path);
+                let mut file = json!({
                     "key": key,
                     "path": path,
                     "location": store.display(path),
@@ -588,7 +589,12 @@ impl BucketAdd {
                     "route": route.as_ref().map(|r| r.route),
                     "bytes": route.as_ref().map(|r| r.bytes),
                     "size": route.as_ref().map(|r| r.size),
-                })
+                    "sha256": sha256.map(|s| s.json()),
+                });
+                if let Some(w) = warning {
+                    file["sha256Warning"] = json!(w);
+                }
+                file
             })
             .collect();
         let routes: serde_json::Map<String, Value> = routes
@@ -1248,6 +1254,11 @@ fn status(s: &mut Session, p: &Value) -> Result<Value> {
             v["ref"] = json!(l.as_ref().map(|l| l.reference.clone()));
             v["key"] = json!(l.as_ref().map(|l| l.key.clone()));
             v["smartPreview"] = json!(smart);
+            let (sha256, warning) = store.sha256_of(path);
+            v["sha256"] = json!(sha256.map(|s| s.json()));
+            if let Some(w) = warning {
+                v["sha256Warning"] = json!(w);
+            }
             v
         })
         .collect();
@@ -1439,7 +1450,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Photos from a Bucket",
             [],
             None,
-            "{ref, keys?: [object key], prefix?: default the reference's prefix, recursive?: false, preset?: presetId, keywords?: [..], allowDownloads?: bool} — adds the named objects (else the photo objects under prefix, one level unless recursive, at most 10000) as photos at bucket://<ref>/<key>, in place (import mode add: duplicates by path skipped, presets and keywords applied, one undo step), each described from part of it where possible (ranged reads, done first for every object): `header` (HEIF boxes) or `planned` (a raw's headers), else `whole` (the original downloaded into the cache). Without allowDownloads: true, when the objects that need a whole download add up to more than one action downloads without asking (bucket.cache maxUnpromptedDownloadPerFolderMb, default 1024 MB) none of them is downloaded or added; else the ones larger than a single file may be (maxUnpromptedDownloadPerFileMb, default 250 MB) aren't: they come back in needsDownload and the rest is added; activity row bucketAdd (count and bytes read so far, cancellable) → {imported: [id], duplicates: [{path, existing, reason}], restored: [id], failed: [{path, location, error}], files: [{key, path, location, id | null, route: header|planned|whole|null, bytes: fetched | null, size | null}], routes: {header|planned|whole: {files, bytes, objectBytes}}, needsDownload: {files: [{key, size}], bytes, limit: perFile|perFolder|null} (left out, and the limit that did it: call again with these keys and allowDownloads: true), cancelled: bool}",
+            "{ref, keys?: [object key], prefix?: default the reference's prefix, recursive?: false, preset?: presetId, keywords?: [..], allowDownloads?: bool} — adds the named objects (else the photo objects under prefix, one level unless recursive, at most 10000) as photos at bucket://<ref>/<key>, in place (import mode add: duplicates by path skipped, presets and keywords applied, one undo step), each described from part of it where possible (ranged reads, done first for every object): `header` (HEIF boxes) or `planned` (a raw's headers), else `whole` (the original downloaded into the cache). Without allowDownloads: true, when the objects that need a whole download add up to more than one action downloads without asking (bucket.cache maxUnpromptedDownloadPerFolderMb, default 1024 MB) none of them is downloaded or added; else the ones larger than a single file may be (maxUnpromptedDownloadPerFileMb, default 250 MB) aren't: they come back in needsDownload and the rest is added; activity row bucketAdd (count and bytes read so far, cancellable) → {imported: [id], duplicates: [{path, existing, reason}], restored: [id], failed: [{path, location, error}], files: [{key, path, location, id | null, route: header|planned|whole|null, bytes: fetched | null, size | null, sha256: {value, source: provider|metadata|name, verified: bool}|null, sha256Warning?}], routes: {header|planned|whole: {files, bytes, objectBytes}}, needsDownload: {files: [{key, size}], bytes, limit: perFile|perFolder|null} (left out, and the limit that did it: call again with these keys and allowDownloads: true), cancelled: bool}",
             has_bucket,
             add
         ),
@@ -1466,7 +1477,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Bucket Status of Photos",
             [],
             None,
-            "{ids?: default the selection} → {photos: [{id, path, location: s3://bucket/key, ref, key, state: local|remote|downloading|pendingUpload|uploading|unreachable, done?, total? (downloading, uploading: bytes), smartPreview: bool}], notInBucket: [id]} — answered from memory and the smart previews folder: no request to the bucket",
+            "{ids?: default the selection} → {photos: [{id, path, location: s3://bucket/key, ref, key, state: local|remote|downloading|pendingUpload|uploading|unreachable, done?, total? (downloading, uploading: bytes), smartPreview: bool, sha256: {value, source: provider|metadata|name, verified: bool}|null (what the bucket holds of the object's SHA-256, as known here: no request), sha256Warning?}], notInBucket: [id]} — answered from memory and the smart previews folder: no request to the bucket",
             has_bucket,
             status
         ),

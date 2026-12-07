@@ -288,6 +288,64 @@ fn get_to_file_streams_reports_progress_and_renames() {
     assert_eq!(rec.bytes_down, data.len() as u64);
 }
 
+/// A client of `provider` at the test server (path-style, as the server reads requests).
+fn client_of(s: &Server, provider: Provider) -> Client {
+    let mut p = profile(s.endpoint());
+    p.provider = provider;
+    p.addressing = lightcraft_bucket::AddressingStyle::Path;
+    Client::with_config(p, config(), Arc::new(Counters::new())).unwrap()
+}
+
+/// Reads ask for the object's checksums (`x-amz-checksum-mode: ENABLED`) only where the provider is known to take
+/// the header, and only then is the answer's `x-amz-checksum-sha256` taken: the SHA-256 of the whole object, never a
+/// multipart upload's composite. An upload carries `x-amz-checksum-sha256` only when asked to. A download can hash
+/// what it writes.
+#[test]
+fn checksums_are_asked_for_and_sent_only_where_the_provider_takes_them() {
+    use lightcraft_bucket::{CHECKSUM_MODE, CHECKSUM_SHA256};
+    let data: Vec<u8> = (0..70_000u32).map(|i| (i % 249) as u8).collect();
+    let sha256 = lightcraft_bucket::sigv4::sha256_hex(&data);
+    for provider in [Provider::S3, Provider::R2, Provider::B2, Provider::Other] {
+        let asks = provider.capabilities().checksum_mode;
+        assert_eq!(asks, matches!(provider, Provider::S3 | Provider::R2), "{provider:?}");
+        assert_eq!(provider.capabilities().checksum_sha256_put, asks, "{provider:?}");
+        let s = Server::start();
+        let c = client_of(&s, provider);
+        let dir = tmp(&format!("checksum-{}", provider.name()));
+        let src = dir.join("f");
+        std::fs::write(&src, &data).unwrap();
+        let put = |key: &str, checksum_sha256: bool| {
+            let opts =
+                PutOptions { content_type: "image/x-test", metadata: &[], if_none_match: false, checksum_sha256, progress: None, cancel: None };
+            c.put_file_with(key, &src, &opts).unwrap();
+            s.requests().iter().rev().find(|q| q.method == "PUT").unwrap().header(CHECKSUM_SHA256).map(str::to_string)
+        };
+        assert_eq!(put("plain", false), None, "{provider:?}: not sent unless asked to");
+        let sent = put("k", true).expect("sent when the caller says the provider takes it");
+        // (what the server keeps is what was sent: the same value read back below is the body's SHA-256)
+        let head = c.head("k").unwrap().unwrap();
+        let dest = dir.join("out");
+        let got =
+            c.get_to_file_with("k", &dest, &GetOptions { sha256: true, ..GetOptions::default() }, &mut |_, _| {}, &AtomicBool::new(false)).unwrap();
+        assert_eq!(got.body_sha256.as_deref(), Some(sha256.as_str()), "{provider:?}: hashed as it was written");
+        assert_eq!(c.get_to_file("k", &dest, &mut |_, _| {}, &AtomicBool::new(false)).unwrap().body_sha256, None, "only when asked");
+        let reads: Vec<_> = s.requests().into_iter().filter(|q| q.method != "PUT").collect();
+        assert_eq!(reads.len(), 3);
+        for q in &reads {
+            assert_eq!(q.header(CHECKSUM_MODE), asks.then_some("ENABLED"), "{provider:?} {}", q.method);
+        }
+        let expected = asks.then(|| sha256.clone());
+        assert_eq!((head.checksum_sha256, got.checksum_sha256), (expected.clone(), expected), "{provider:?}");
+        // a multipart upload's checksum of checksums, by its type or by its `-<parts>`, is not the object's hash
+        for (value, kind) in
+            [(sent.clone(), "COMPOSITE"), (format!("{sent}-2"), "COMPOSITE"), (format!("{sent}-2"), ""), ("not base64".to_string(), "FULL_OBJECT")]
+        {
+            s.state.objects.lock().unwrap().get_mut("k").unwrap().checksum = Some((value.clone(), kind.to_string()));
+            assert_eq!(c.head("k").unwrap().unwrap().checksum_sha256, None, "{provider:?} {value} {kind}");
+        }
+    }
+}
+
 /// A bounded whole download takes only the object version it names (`If-Match`) and never more than its byte limit:
 /// a replaced or larger object is refused with nothing left behind.
 #[test]
@@ -298,14 +356,14 @@ fn a_bounded_download_takes_only_that_version_within_its_size() {
     let dir = tmp("bounded");
     let dest = dir.join("a.jpg");
     let get = |opts: GetOptions<'_>| c.get_to_file_with("a.jpg", &dest, &opts, &mut |_, _| {}, &AtomicBool::new(false));
-    let r = get(GetOptions { if_match: Some(&etag), max_bytes: Some(4999) });
+    let r = get(GetOptions { if_match: Some(&etag), max_bytes: Some(4999), sha256: false });
     assert!(r.is_err(), "over the limit: {r:?}");
     assert!(!dest.exists() && !dir.join("a.jpg.partial").exists());
     s.put("a.jpg", &[4u8; 5000]);
-    let r = get(GetOptions { if_match: Some(&etag), max_bytes: Some(5000) });
+    let r = get(GetOptions { if_match: Some(&etag), max_bytes: Some(5000), sha256: false });
     assert!(matches!(r, Err(Error::PreconditionFailed { .. })), "replaced since: {r:?}");
     assert!(!dest.exists() && !dir.join("a.jpg.partial").exists());
-    get(GetOptions { if_match: None, max_bytes: Some(5000) }).unwrap();
+    get(GetOptions { if_match: None, max_bytes: Some(5000), sha256: false }).unwrap();
     assert_eq!(std::fs::read(&dest).unwrap(), [4u8; 5000]);
 }
 
@@ -360,7 +418,14 @@ fn an_upload_reports_progress_and_a_cancel_leaves_no_object() {
             cancel.store(true, Ordering::Relaxed);
         }
     };
-    let opts = PutOptions { content_type: "image/x-test", metadata: &[], if_none_match: false, progress: Some(&progress), cancel: Some(&cancel) };
+    let opts = PutOptions {
+        content_type: "image/x-test",
+        metadata: &[],
+        if_none_match: false,
+        checksum_sha256: false,
+        progress: Some(&progress),
+        cancel: Some(&cancel),
+    };
     let start = Instant::now();
     let r = c.put_file_with("big", &src, &opts);
     assert!(matches!(r, Err(Error::Cancelled)), "{r:?}");
@@ -377,7 +442,14 @@ fn an_upload_reports_progress_and_a_cancel_leaves_no_object() {
     let done = std::sync::atomic::AtomicU64::new(0);
     let progress = |sent: u64, _: u64| done.store(sent, Ordering::Relaxed);
     let never = AtomicBool::new(false);
-    let opts = PutOptions { content_type: "image/x-test", metadata: &[], if_none_match: false, progress: Some(&progress), cancel: Some(&never) };
+    let opts = PutOptions {
+        content_type: "image/x-test",
+        metadata: &[],
+        if_none_match: false,
+        checksum_sha256: false,
+        progress: Some(&progress),
+        cancel: Some(&never),
+    };
     c.put_file_with("big", &src, &opts).unwrap();
     assert_eq!(done.load(Ordering::Relaxed), data.len() as u64);
     assert_eq!(s.object("big").map(|o| o.data.len()), Some(data.len()));

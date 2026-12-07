@@ -20,6 +20,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod checksum;
 mod client;
 mod counters;
 mod error;
@@ -28,6 +29,10 @@ mod profile;
 pub mod sigv4;
 mod xml;
 
+pub use checksum::{
+    CHECKSUM_MODE, CHECKSUM_MODE_ENABLED, CHECKSUM_SHA256, CHECKSUM_TYPE, ContentSha256, METADATA_SHA256, Sha256Claim, Sha256Source, content_sha256,
+    is_sha256_hex,
+};
 pub use client::{Client, Config, GetOptions, ListPage, ObjectMeta, ObjectSummary, PutOptions, PutResult, valid_bucket_name, valid_key};
 pub use counters::{Counters, LabelGuard, OpKind, Record, Snapshot};
 pub use error::Error;

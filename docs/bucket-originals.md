@@ -135,7 +135,8 @@ size in ranges; an interactive reader that asks for half of it or more gets the 
 
 ### The object index
 
-What the bucket says of an object (its size, ETag and modification time, from a listing, a `HEAD` or a download) is
+What the bucket says of an object (its size, ETag and modification time, from a listing, a `HEAD` or a download,
+and its SHA-256 where the bucket holds one: [below](#where-a-photos-sha-256-comes-from)) is
 kept for the session and on this computer: `objects.json` in the folder of the cache of originals, by reference id
 and key, never in a library. A later session reads a photo's ranges without asking for its size first.
 
@@ -150,6 +151,41 @@ and key, never in a library. A later session reads a photo's ranges without aski
   are kept, the ones seen longest ago dropped first.
 - On the window's thread, where no request is sent, sizes kept here are what the sum of a download is made from
   (below).
+
+### Where a photo's SHA-256 comes from
+
+The SHA-256 of the whole file is a photo's content identity. For a photo in a bucket it is taken from what the
+bucket already holds, never from a download made to hash it. Three sources, most trusted first:
+
+| `source` | From | Trust |
+|---|---|---|
+| `provider` | The service's own checksum of the whole object: response header `x-amz-checksum-sha256` (base64) of a `HEAD` or `GET` sent with `x-amz-checksum-mode: ENABLED` | The content, as long as the object's ETag is the one it was read with. Never hashed here. |
+| `metadata` | The object's `x-amz-meta-content-sha256`, when it is 64 hex digits (our uploader sets it) | Its writer's word: provisional |
+| `name` | The key, when it is in our uploader's layout `…originals/<2 hex>/<64 hex>[.<ext>]` and the folder is the hash's first two digits | Its writer's word: provisional |
+
+- A provider checksum counts only when it is of the whole object: `x-amz-checksum-type: FULL_OBJECT`, or no type
+  header and a value that is the base64 of 32 bytes. A multipart upload's composite checksum (`COMPOSITE`, or a
+  value ending `-<parts>`) is not the file's hash and is ignored.
+- The request header is sent, and the answer's checksum taken, only where the provider is known to take it
+  (`Capabilities::checksum_mode`: S3 and R2 yes; B2 and any other provider no).
+- The first source there is wins. When two are there and differ, none is used, and the result carries
+  `sha256Warning` naming the two sources (never a value).
+- A provisional value is checked the first time the whole original is downloaded for any reason (opening,
+  `bucket.fetch`, an export, an add that needs the whole file): the bytes are hashed as they are written. Agreeing,
+  it is `verified`; differing, it is dropped for that version of the object, with a `sha256Warning` and a line in
+  the log. No download is ever started to check one. A download isn't hashed when the SHA-256 is the provider's or
+  already verified.
+- An original this computer uploaded is known at once, without reading it back: by the provider's checksum where
+  the upload carried one, else by the metadata the upload sent (`verified`, because the object was shown to be the
+  file hashed here).
+- A listing gives no checksum: an object only listed so far has at most its `name`'s value until a `HEAD` or a
+  download says more (`bucket.add` with `keys` looks each object up; an object added from a listed folder isn't
+  looked up again).
+- It is kept in the object index with the ETag it belongs to, so a later session knows it without a request; a
+  changed ETag drops it with the rest of the entry.
+
+`bucket.status` and each file of `bucket.add` report `"sha256": {"value", "source", "verified"}` or `null`. The
+catalog itself has no SHA-256 field yet.
 
 ### Downloads that are asked about first
 
@@ -300,14 +336,17 @@ detail, cancellable) while any runs. For each original:
 - The upload is signed with the reference's write profile. On S3 and R2 it also carries `If-None-Match: *`, so the
   service itself refuses to replace an object; B2 answers that header with 501, so it is never sent there (the lookup
   before is what keeps an object on B2).
+- On S3 and R2 (`Capabilities::checksum_sha256_put`) it also carries the file's SHA-256 as `x-amz-checksum-sha256`
+  (base64): the service refuses a body that differs and keeps the checksum with the object.
 - After it, the object is checked by content, never by size alone: its size must be the file's, and then, in this
-  order, its ETag when it is the file's MD5 (a simple upload on S3, R2 and B2), else its
+  order, the service's own SHA-256 of it (`x-amz-checksum-sha256` of the lookup) when there is one, which is proof
+  by itself and a failure when it differs; else its ETag when it is the file's MD5 (a simple upload on S3, R2 and B2), else its
   `x-amz-meta-content-sha256` the file's SHA-256 (only when the object looked up is the one this upload sent: its
   ETag is the one the upload was answered with), else it is read back (up to 512 MiB, in 8 MiB ranges with
   `If-Match`) and hashed. An object that can only be checked by size is `failed` ("unverified … the original is
   kept"), never counted as uploaded.
-- An object found at the key before the upload (`skipped`) is the file only when its ETag is the file's MD5 or its
-  bytes read back as the file: metadata on it is whatever its writer put. An ETag of an MD5's shape that isn't the
+- An object found at the key before the upload (`skipped`) is the file only when the service's own SHA-256 of it
+  is the file's, its ETag is the file's MD5, or its bytes read back as the file: metadata on it is whatever its writer put. An ETag of an MD5's shape that isn't the
   file's MD5 (an SSE-KMS bucket's) is not a mismatch by itself: the object is read back and its bytes decide.
 - Requests are counted in `bucket.stats` under the labels `upload` (the uploads) and `upload:verify` (the lookups).
 
@@ -403,6 +442,11 @@ a later one).
   keep versions on the bucket.
 - **R2** has no write-only token: its read-and-write token can read too. The read profile still does the lookups.
 - **S3**: an upload key can be write-only (`s3:PutObject` on the prefix); the lookups use the read profile.
+- **Checksums**: S3 and R2 are sent `x-amz-checksum-mode: ENABLED` on reads and `x-amz-checksum-sha256` on uploads
+  (`Capabilities::checksum_mode`, `checksum_sha256_put`); B2 and other providers never are. For R2 this is from its
+  documentation, not yet from a live test. The MD5 is still computed everywhere: it is never sent (no
+  `Content-MD5`), only compared with an ETag, which is what verifies an upload on B2 and what recognises an object
+  uploaded before checksums were sent.
 
 ## Errors a frontend matches
 
@@ -543,6 +587,10 @@ per-folder limit in all, none of them; else all but the ones over the per-file l
 `needsDownload` (`files`: `{key, size}` each, `bytes` in all, and `limit`: `perFile` or `perFolder`), and added by the
 same call with those keys and `"allowDownloads": true`.
 
+Each file also has `"sha256"`: `{"value", "source": "provider" | "metadata" | "name", "verified"}` or `null`, and
+`"sha256Warning"` when the bucket says one that isn't used
+([Where a photo's SHA-256 comes from](#where-a-photos-sha-256-comes-from)).
+
 `route` is how the file was described: `header` (a HEIF's boxes, ranged), `planned` (a raw's headers, ranged),
 `whole` (downloaded into the cache), `null` when it was not read (a duplicate). `bytes` is what was read for it.
 
@@ -605,9 +653,14 @@ wait). `imports` lists the imports whose files were all tried in this session. S
 → {"ids": [41, 7]}
 ← {"photos": [{"id": 41, "state": "remote", "path": "bucket://main/adopt/…/DSC00001.ARW",
                "location": "s3://my-photos/adopt/…/DSC00001.ARW", "ref": "main",
-               "key": "adopt/…/DSC00001.ARW", "smartPreview": false}],
+               "key": "adopt/…/DSC00001.ARW", "smartPreview": false,
+               "sha256": {"value": "52a3…9645", "source": "provider", "verified": true}}],
    "notInBucket": [7]}
 ```
+
+`sha256` is what the bucket holds of the object's SHA-256 as this computer knows it (no request is made), or `null`;
+`sha256Warning` says why there is none when the bucket says one
+([Where a photo's SHA-256 comes from](#where-a-photos-sha-256-comes-from)).
 
 A downloading photo adds `"done"` and `"total"` (bytes).
 

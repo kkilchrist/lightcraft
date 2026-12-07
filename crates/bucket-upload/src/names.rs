@@ -30,6 +30,20 @@ pub fn object_key(prefix: &str, sha256: &str, file_name: &str) -> String {
     }
 }
 
+/// The SHA-256 (lower-case hex) that `key` says its object holds, when it is named as [`object_key`] names one:
+/// `…originals/<first 2 hex>/<64 hex>[.<extension>]`, the folder being the hash's first two digits. The name is its
+/// writer's word, not proof.
+pub fn sha256_of_key(key: &str) -> Option<String> {
+    let (folders, file) = key.rsplit_once('/')?;
+    let (rest, shard) = folders.rsplit_once('/')?;
+    let sha256 = file.split_once('.').map_or(file, |(stem, _)| stem);
+    let named = lightcraft_bucket::is_sha256_hex(sha256) && sha256.bytes().all(|b| !b.is_ascii_uppercase());
+    // (the same name `object_key` gives that hash under that prefix, extension and all)
+    let prefix = rest.strip_suffix(ORIGINALS.trim_end_matches('/'))?;
+    (named && sha256.get(..2) == Some(shard) && (prefix.is_empty() || prefix.ends_with('/')) && object_key(prefix, sha256, file) == key)
+        .then(|| sha256.to_string())
+}
+
 /// `s` with every byte outside printable ASCII, and `%` itself, written `%XX` (UTF-8 bytes): what S3 metadata can
 /// carry. Decoding gives `s` back.
 pub fn percent_encode(s: &str) -> String {
@@ -110,6 +124,30 @@ mod tests {
         // nothing of the name but a plain extension reaches the key
         for odd in ["noext", ".hidden", "a.b/c", "x.j pg", "x.ä", "x.", "../../etc/passwd", "x.abcdefghijklmnopq"] {
             assert_eq!(object_key("", SHA, odd), format!("originals/ab/{SHA}"), "{odd}");
+        }
+    }
+
+    /// A key says a SHA-256 only when it is exactly a name this crate gives.
+    #[test]
+    fn a_key_names_its_content_only_in_the_uploaders_layout() {
+        for prefix in ["", "photos/", "a/b/"] {
+            for name in ["x.ARW", "noext"] {
+                assert_eq!(sha256_of_key(&object_key(prefix, SHA, name)).as_deref(), Some(SHA), "{prefix} {name}");
+            }
+        }
+        let upper = SHA.to_uppercase();
+        for other in [
+            format!("originals/cd/{SHA}.arw"),
+            format!("ab/{SHA}.arw"),
+            format!("myoriginals/ab/{SHA}.arw"),
+            format!("originals/ab/{}.arw", &SHA[..63]),
+            format!("originals/ab/{upper}.arw"),
+            format!("originals/ab/{SHA}.tar.gz"),
+            format!("originals/ab/{SHA}/x.arw"),
+            format!("manifests/{SHA}.json"),
+            SHA.to_string(),
+        ] {
+            assert_eq!(sha256_of_key(&other), None, "{other}");
         }
     }
 

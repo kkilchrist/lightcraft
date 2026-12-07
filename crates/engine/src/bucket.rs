@@ -52,7 +52,7 @@ pub use object_store::{CREDENTIALS_ENV, Connector, ObjectStore, check_against_pr
 #[cfg(not(target_arch = "wasm32"))]
 pub use store::{
     BucketState, BucketStore, CacheReport, DownloadNeed, DownloadsAllowed, Lease, MAX_UNPROMPTED_DOWNLOAD_PER_FILE,
-    MAX_UNPROMPTED_DOWNLOAD_PER_FOLDER, OFFLINE_BACKOFF, ObjectInfo, ProbeRoute, RangedTally, UploadQueue,
+    MAX_UNPROMPTED_DOWNLOAD_PER_FOLDER, OFFLINE_BACKOFF, ObjectInfo, ProbeRoute, RangedTally, Sha256Info, UploadQueue,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use thumbs::{KeepThumbnails, merge_thumbnails};

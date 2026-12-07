@@ -1161,3 +1161,119 @@ fn two_writers_of_one_cache_file_never_share_a_temporary_file() {
     assert_eq!(std::fs::read(&dest).unwrap(), b"bytes");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// `bucket.status` of `ids`, by photo id.
+fn sha256_status(s: &mut Session, ids: &[u64]) -> Vec<Value> {
+    let out = s.execute("bucket.status", &json!({"ids": ids})).unwrap();
+    ids.iter().map(|id| out["photos"].as_array().unwrap().iter().find(|p| p["id"] == *id).unwrap().clone()).collect()
+}
+
+/// A photo's SHA-256 is what its bucket already holds, never computed here for the asking: the provider's own
+/// checksum of the object, else the `content-sha256` its writer set, else its name in the uploader's layout. Only the
+/// provider's counts as the content at once. Two sources that differ give none, and say so. `bucket.add` and
+/// `bucket.status` report it, and a later session knows it without a request.
+#[test]
+fn a_photos_sha256_is_taken_from_what_the_bucket_holds() {
+    let mut r = rig("sha256-sources");
+    let raw = |n: usize| raw_with_preview(3_000_000 + n);
+    let hex = |b: &[u8]| lightcraft_bucket::sigv4::sha256_hex(b);
+    let (other, named) = ("5".repeat(64), raw(3));
+    let named_key = lightcraft_bucket_upload::object_key("lib/", &hex(&named), "x.dng");
+    for (key, bytes) in
+        [("s/provider.dng", raw(0)), ("s/all.dng", raw(1)), ("s/metadata.dng", raw(2)), (named_key.as_str(), named), ("s/none.dng", raw(4))]
+    {
+        r.fake.put(key, bytes);
+    }
+    let sha = |key: &str| r.fake.sha256_of(key);
+    r.fake.set_checksum("s/provider.dng", &sha("s/provider.dng"));
+    r.fake.set_checksum("s/all.dng", &sha("s/all.dng"));
+    r.fake.set_metadata("s/all.dng", "content-sha256", &sha("s/all.dng").to_uppercase());
+    r.fake.set_metadata("s/metadata.dng", "content-sha256", &sha("s/metadata.dng"));
+    r.fake.set_metadata("s/none.dng", "content-sha256", "not a hash");
+    // two that differ: the provider's against the metadata's, and the metadata's against the name's
+    let (differ_a, differ_b) = ("s/differs.dng", lightcraft_bucket_upload::object_key("lib/", &other, "y.dng"));
+    r.fake.put(differ_a, raw(5));
+    r.fake.set_checksum(differ_a, &sha(differ_a));
+    r.fake.set_metadata(differ_a, "content-sha256", &other);
+    r.fake.put(&differ_b, raw(6));
+    r.fake.set_metadata(&differ_b, "content-sha256", &sha(&differ_b));
+
+    let keys = ["s/provider.dng", "s/all.dng", "s/metadata.dng", named_key.as_str(), "s/none.dng", differ_a, differ_b.as_str()];
+    let added = add(&mut r.s, &keys);
+    assert_eq!(added["imported"].as_array().unwrap().len(), keys.len(), "{added}");
+    assert_eq!(r.fake.whole_downloads(), 0, "nothing is downloaded to learn or to check a hash");
+    let said = |key: &str, source: &str, verified: bool| json!({"value": sha(key), "source": source, "verified": verified});
+    let expected = [
+        said("s/provider.dng", "provider", true),
+        said("s/all.dng", "provider", true),
+        said("s/metadata.dng", "metadata", false),
+        said(&named_key, "name", false),
+        Value::Null,
+        Value::Null,
+        Value::Null,
+    ];
+    let files = added["files"].as_array().unwrap();
+    let check = |what: &str, got: Vec<Value>| {
+        for ((key, expected), got) in keys.iter().zip(&expected).zip(&got) {
+            assert_eq!(&got["sha256"], expected, "{what} {key}: {got}");
+            let warned = got["sha256Warning"].as_str();
+            assert_eq!(warned.is_some(), *key == differ_a || *key == differ_b, "{what} {key}: {got}");
+            assert!(!warned.is_some_and(|w| w.contains(&other) || w.contains(&sha(key))), "a warning names the sources, never a value: {got}");
+        }
+    };
+    check("bucket.add", keys.iter().map(|k| files.iter().find(|f| f["key"] == *k).unwrap().clone()).collect());
+    let ids: Vec<u64> = keys.iter().map(|k| files.iter().find(|f| f["key"] == *k).unwrap()["id"].as_u64().unwrap()).collect();
+    check("bucket.status", sha256_status(&mut r.s, &ids));
+
+    // kept on this computer with the object's size and ETag: no request in a later session
+    let (_s, store) = reopened(&r);
+    r.fake.clear_calls();
+    for (key, expected) in keys.iter().zip(&expected) {
+        assert_eq!(&json!(store.sha256_of(&path(key)).0.map(|s| s.json())), expected, "{key}");
+    }
+    assert!(r.fake.calls().is_empty(), "{:?}", r.fake.calls());
+}
+
+/// What an object's writer says its SHA-256 is (metadata, name) is checked the first time the whole original is
+/// downloaded for any reason, by hashing it as it comes: confirmed, or dropped and said so. No download is ever
+/// started for the check, the provider's own checksum is never hashed against, and a confirmed one isn't hashed
+/// again.
+#[test]
+fn a_writers_sha256_is_checked_by_the_first_whole_download() {
+    let mut r = rig("sha256-verify");
+    let raw = |n: usize| raw_with_preview(3_000_000 + n);
+    r.fake.put("s/true.dng", raw(0));
+    r.fake.set_metadata("s/true.dng", "content-sha256", &r.fake.sha256_of("s/true.dng"));
+    // named as content it doesn't hold
+    let false_key = lightcraft_bucket_upload::object_key("lib/", &"7".repeat(64), "x.dng");
+    r.fake.put(&false_key, raw(1));
+    r.fake.put("s/provider.dng", raw(2));
+    r.fake.set_checksum("s/provider.dng", &r.fake.sha256_of("s/provider.dng"));
+    let keys = ["s/true.dng", false_key.as_str(), "s/provider.dng"];
+    let added = add(&mut r.s, &keys);
+    let ids: Vec<u64> = added["imported"].as_array().unwrap().iter().filter_map(Value::as_u64).collect();
+    assert_eq!(ids.len(), 3, "{added}");
+    let before = sha256_status(&mut r.s, &ids);
+    assert_eq!((before[0]["sha256"]["verified"].as_bool(), before[1]["sha256"]["verified"].as_bool()), (Some(false), Some(false)), "{before:?}");
+    assert_eq!((r.fake.whole_downloads(), r.fake.hashed_downloads.load(Ordering::Relaxed)), (0, 0), "no download to verify");
+
+    let fetched = r.s.execute("bucket.fetch", &json!({"ids": ids})).unwrap();
+    assert_eq!(fetched["fetched"].as_array().unwrap().len(), 3, "{fetched}");
+    assert_eq!(r.fake.hashed_downloads.load(Ordering::Relaxed), 2, "the provider's is never hashed against");
+    let after = sha256_status(&mut r.s, &ids);
+    assert_eq!(after[0]["sha256"], json!({"value": r.fake.sha256_of("s/true.dng"), "source": "metadata", "verified": true}));
+    assert_eq!(after[1]["sha256"], Value::Null, "the name's claim was false: dropped");
+    assert!(after[1]["sha256Warning"].as_str().is_some_and(|w| w.contains("isn't its content") && !w.contains(&"7".repeat(64))), "{}", after[1]);
+    assert_eq!(after[2]["sha256"]["source"], "provider");
+
+    // downloaded again: the confirmed one isn't hashed again; the false one stays dropped, here and in a later session
+    r.s.execute("bucket.evict", &json!({"ids": ids})).unwrap();
+    r.s.execute("bucket.fetch", &json!({"ids": [ids[0], ids[2]]})).unwrap();
+    assert_eq!(r.fake.whole_downloads(), 5);
+    assert_eq!(r.fake.hashed_downloads.load(Ordering::Relaxed), 2);
+    r.store.flush_objects();
+    let (_s, store) = reopened(&r);
+    assert_eq!(store.sha256_of(&path("s/true.dng")).0.map(|s| s.verified), Some(true));
+    let (dropped, why) = store.sha256_of(&path(&false_key));
+    assert!(dropped.is_none() && why.is_some(), "{dropped:?} {why:?}");
+}

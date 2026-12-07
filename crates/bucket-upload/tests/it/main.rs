@@ -36,7 +36,14 @@ fn client(s: &Server) -> Client {
 }
 
 fn opts(conditional_put: bool) -> Options {
-    Options { prefix: "lib/".into(), conditional_put, parallel: 3, work_dir: None, read_back_limit: lightcraft_bucket_upload::READ_BACK_LIMIT }
+    Options {
+        prefix: "lib/".into(),
+        conditional_put,
+        parallel: 3,
+        work_dir: None,
+        read_back_limit: lightcraft_bucket_upload::READ_BACK_LIMIT,
+        checksum_sha256: false,
+    }
 }
 
 fn tmp(name: &str) -> PathBuf {
@@ -284,6 +291,48 @@ fn the_secret_never_appears_in_errors_or_progress() {
     assert!(texts.len() > 6);
     for t in &texts {
         assert!(!t.contains(SECRET) && !t.contains("UploadSecret"), "{t}");
+    }
+}
+
+/// Where the provider takes it, the upload carries the file's SHA-256 (`x-amz-checksum-sha256`) and the bucket's own
+/// SHA-256 of the object, read with `HEAD`, is the proof: nothing is read back, whatever the ETag looks like. A
+/// provider that doesn't take the header never gets it. A bucket whose SHA-256 of the object differs fails.
+#[test]
+fn the_buckets_own_sha256_verifies_an_upload_where_the_provider_keeps_one() {
+    use lightcraft_bucket::CHECKSUM_SHA256;
+    for provider in [Provider::S3, Provider::R2, Provider::B2, Provider::Other] {
+        let allowed = Options::new(provider, "lib/").checksum_sha256;
+        assert_eq!(allowed, matches!(provider, Provider::S3 | Provider::R2), "{provider:?}");
+        let s = Server::start();
+        *s.state.etag_of.lock().unwrap() = Some(|b: &[u8]| format!("opaque-{}", b.len()));
+        let credentials = Credentials { key_id: "UPLOADKEYID".into(), secret: Secret::new(SECRET) };
+        let mut profile = Profile::new(provider, Some(s.endpoint()), "us-east-1", BUCKET, credentials);
+        profile.addressing = lightcraft_bucket::AddressingStyle::Path;
+        let c = Client::with_config(profile, Config { retries: 1, ..Config::default() }, Arc::new(Counters::new())).unwrap();
+        let dir = tmp(&format!("provider-sha-{}", provider.name()));
+        let sources = files(&dir);
+        let up = Uploader::new(&c, Some(&c), Options { conditional_put: false, ..Options::new(provider, "lib/") }).unwrap();
+        let sent = up.upload_file(&sources[0], &|_, _| {}, &AtomicBool::new(false)).unwrap();
+        let put = s.requests().into_iter().find(|q| q.method == "PUT").unwrap();
+        assert_eq!(put.header(CHECKSUM_SHA256).is_some(), allowed, "{provider:?}");
+        let expected = if allowed { Check::Sha256Provider } else { Check::Sha256Metadata };
+        assert_eq!((sent.outcome, sent.check, sent.verified), (Outcome::Uploaded, expected, true), "{provider:?}");
+        assert!(!s.requests().iter().any(|q| q.method == "GET"), "{provider:?}: nothing read back");
+        if !allowed {
+            continue;
+        }
+        // found there on a second run: the bucket's SHA-256 is proof for an object someone else wrote too
+        let again = up.upload_file(&sources[0], &|_, _| {}, &AtomicBool::new(false)).unwrap();
+        assert_eq!((again.outcome, again.check), (Outcome::Skipped, Check::Sha256Provider));
+        // a bucket that holds other content under the name says so by its own SHA-256
+        let other = s.object(&up.key_for(&hash_file(&sources[1].path, &AtomicBool::new(false)).unwrap().sha256, &sources[1].name));
+        assert!(other.is_none());
+        let key = sent.key.clone();
+        let theirs = s.object(&key).unwrap().checksum.unwrap().0;
+        let wrong = if theirs.starts_with('A') { theirs.replacen('A', "B", 1) } else { format!("A{}", &theirs[1..]) };
+        s.state.objects.lock().unwrap().get_mut(&key).unwrap().checksum = Some((wrong, "FULL_OBJECT".into()));
+        let refused = up.upload_file(&sources[0], &|_, _| {}, &AtomicBool::new(false));
+        assert!(matches!(refused, Err(UploadError::Conflict { .. })), "{refused:?}");
     }
 }
 

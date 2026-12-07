@@ -585,3 +585,43 @@ fn an_import_that_could_never_upload_is_refused_up_front() {
     drop(r);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// An upload carries the file's SHA-256 for the provider to keep (`x-amz-checksum-sha256`) only where the provider
+/// is known to take it; there the bucket's own SHA-256 of the object is the proof and what the photo's SHA-256 is
+/// taken from. Elsewhere the upload is verified as before, and the photo's SHA-256 is the metadata this upload sent,
+/// already known to be the content. Either way nothing is read back and nothing is hashed again.
+#[test]
+fn an_upload_carries_its_sha256_only_where_the_provider_keeps_one() {
+    for (provider, endpoint, carried) in [("s3", None, true), ("b2", Some("https://s3.us-west-004.backblazeb2.com"), false)] {
+        let dir = crate::tests_xmp::temp_dir(&format!("bucket-upload-sha-{provider}"));
+        let (fake, ok) = (FakeBucket::new(), Arc::new(AtomicBool::new(true)));
+        fake.keeps_checksums.store(true, Ordering::Relaxed);
+        if let Some(e) = endpoint {
+            *fake.identity.lock().unwrap() = Some(super::Destination { provider: provider.into(), endpoint: e.into(), bucket: "photos-1".into() });
+        }
+        let mut r = session(&dir, &fake, &ok);
+        r.s.bucket_refs = vec![BucketRef { provider: provider.into(), endpoint: endpoint.map(str::to_string), ..reference() }];
+        r.s.reload_buckets();
+        let src = photos(&dir, 2);
+        let out = import(&mut r.s, &[&src], json!({}));
+        let ids = ids(&out);
+        assert_eq!(ids.len(), 2, "{provider}: {out}");
+        let u = uploads(&mut r.s, json!({"wait": true}));
+        assert_eq!((u["pending"].as_u64(), u["finished"].as_bool()), (Some(0), Some(true)), "{provider}: {u}");
+        let puts = fake.put_checksums.lock().unwrap().clone();
+        let originals: Vec<_> = puts.iter().filter(|(k, _)| k.contains("/originals/")).collect();
+        assert_eq!(originals.len(), 2, "{provider}: {puts:?}");
+        assert!(originals.iter().all(|(_, with)| *with == carried), "{provider}: {puts:?}");
+        no_reads(&fake);
+        assert_eq!(fake.hashed_downloads.load(Ordering::Relaxed), 0);
+        let status = r.s.execute("bucket.status", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})).unwrap();
+        for photo in status["photos"].as_array().unwrap() {
+            let key = photo["key"].as_str().unwrap();
+            let expected = json!({"value": fake.sha256_of(key), "source": if carried { "provider" } else { "metadata" }, "verified": true});
+            assert_eq!(photo["sha256"], expected, "{provider}: {photo}");
+            assert!(key.contains(expected["value"].as_str().unwrap()), "{key}");
+        }
+        drop(r);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

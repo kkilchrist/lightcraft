@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use lightcraft_bucket::{Error, ObjectMeta, PutOptions, PutResult};
+use lightcraft_bucket::{Error, ObjectMeta, PutOptions, PutResult, Sha256Source};
 use lightcraft_bucket_upload::{Done, Hashed, Options, Outcome, Reader, Source, UploadError, Uploader, Writer, hash_file};
 use serde::Serialize;
 
@@ -541,11 +541,19 @@ impl Uploads {
     }
 
     fn uploader<'a>(&self, r: &BucketRef, w: &'a Store, rd: &'a Store) -> Result<Uploader<'a>, UploadError> {
-        let conditional_put = lightcraft_bucket::Provider::parse(&r.provider).is_some_and(|p| p.capabilities().conditional_put);
+        let capabilities = lightcraft_bucket::Provider::parse(&r.provider).map(|p| p.capabilities());
+        let conditional_put = capabilities.is_some_and(|c| c.conditional_put);
+        let checksum_sha256 = capabilities.is_some_and(|c| c.checksum_sha256_put);
         // (a temporary manifest goes where a crash's leftovers are cleaned: never the folder's root)
         let work_dir = self.inner.store.pending_dir().and_then(|d| d.work_dir().ok());
-        let opts =
-            Options { prefix: r.prefix.clone(), conditional_put, parallel: 1, work_dir, read_back_limit: lightcraft_bucket_upload::READ_BACK_LIMIT };
+        let opts = Options {
+            prefix: r.prefix.clone(),
+            conditional_put,
+            parallel: 1,
+            work_dir,
+            read_back_limit: lightcraft_bucket_upload::READ_BACK_LIMIT,
+            checksum_sha256,
+        };
         Ok(Uploader::new(w, Some(rd), opts)?.with_counters(self.inner.store.counters().clone()))
     }
 
@@ -614,7 +622,16 @@ impl Uploads {
                 log::warn!("bucket uploads: import {batch}: {e}");
             }
         }
-        store.finish_pending(&item, held, done.size, done.etag.as_deref().unwrap_or_default()).map_err(NotDone::Failed)?;
+        // the object was shown to hold the file this computer hashed: its SHA-256 is known without ever reading it
+        // back (by the provider's own checksum where it keeps one; else by the metadata this upload sent, or, for an
+        // object found there, by its name)
+        let source = match (done.check, done.outcome) {
+            (lightcraft_bucket_upload::Check::Sha256Provider, _) => Sha256Source::Provider,
+            (_, Outcome::Uploaded) => Sha256Source::Metadata,
+            (_, Outcome::Skipped) => Sha256Source::Name,
+        };
+        let sha256 = super::Sha256Info { value: done.sha256.clone(), source, verified: true };
+        store.finish_pending(&item, held, done.size, done.etag.as_deref().unwrap_or_default(), Some(sha256)).map_err(NotDone::Failed)?;
         Ok(done)
     }
 }
