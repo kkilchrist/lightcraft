@@ -65,6 +65,8 @@ pub struct State {
     pub no_conditional_put: AtomicBool,
     /// Keep one byte less of each uploaded body than was sent (a bucket that stored the wrong size).
     pub truncate_puts: AtomicBool,
+    /// Answer a GET or HEAD sent with `If-Match` as if the header weren't there (an endpoint that ignores it).
+    pub ignore_if_match: AtomicBool,
     /// Store whatever body a PUT carries, without comparing it with `x-amz-content-sha256` or
     /// `x-amz-checksum-sha256` (an S3-compatible endpoint that checks neither).
     pub accept_any_body: AtomicBool,
@@ -293,7 +295,7 @@ fn handle(c: &mut TcpStream, s: &State, rec: &Recorded, body: Vec<u8>) -> std::i
             if let Some(e) = s.lie_etag.lock().unwrap().clone() {
                 o.etag = e;
             }
-            if rec.header("if-match").is_some_and(|m| m.trim_matches('"') != o.etag) {
+            if !s.ignore_if_match.load(Ordering::SeqCst) && rec.header("if-match").is_some_and(|m| m.trim_matches('"') != o.etag) {
                 return respond(c, 412, &xml, xml_error("PreconditionFailed").as_bytes(), head_only);
             }
             let mut headers = vec![

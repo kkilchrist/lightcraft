@@ -539,6 +539,7 @@ impl Client {
             if r.status != 200 && r.status != 206 {
                 return Err(self.fail(r, Some(key), tally));
             }
+            other_version(&r, etag)?;
             let want = expected_range_len(r.status, r.header("content-range"), r.content_length(), offset, len)?;
             let body = r.read_to_end(max, &self.limits(&self.never)).map_err(http_error);
             tally.down += r.body_read;
@@ -578,6 +579,7 @@ impl Client {
             if r.status != 200 {
                 return Err(self.fail(r, Some(key), tally));
             }
+            other_version(&r, opts.if_match.filter(|e| !e.is_empty()))?;
             let mut meta = meta_of(&r, self.asks_checksums())?;
             if let Some(max) = opts.max_bytes
                 && meta.size > max
@@ -722,6 +724,19 @@ impl Client {
             self.pool.release(r);
             Ok(PutResult { etag, checksum_sha256 })
         })
+    }
+}
+
+/// A read sent with `If-Match: etag` was answered with the object: refused as [`Error::PreconditionFailed`] when the
+/// answer names another ETag. A service that honours `If-Match` never gets here with another version (it answers
+/// 412); one that ignores the header would otherwise hand over a replaced object's bytes as the version asked for,
+/// to be mixed with what was read of the old one. (An answer with no ETag can't be told either way and is taken.)
+fn other_version(r: &Response, etag: Option<&str>) -> Result<(), Error> {
+    match (etag, r.header("etag")) {
+        (Some(want), Some(got)) if xml::unquote_etag(got) != xml::unquote_etag(want) => {
+            Err(Error::PreconditionFailed { code: Some("the object's ETag is not the one asked for".into()) })
+        }
+        _ => Ok(()),
     }
 }
 

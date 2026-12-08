@@ -160,6 +160,31 @@ fn ranges_are_sent_and_checked() {
     assert!(matches!(c.get_range("missing", 0, 10), Err(Error::NotFound { .. })));
 }
 
+/// An endpoint that ignores `If-Match` answers a read of the old version with the new object. The client compares
+/// the answer's ETag with the one it asked for, so those bytes are never taken for the old version's: the read
+/// fails as a failed precondition, for a range and for a whole download (which leaves no file).
+#[test]
+fn a_replaced_object_is_detected_where_if_match_is_ignored() {
+    let s = Server::start();
+    s.state.ignore_if_match.store(true, Ordering::SeqCst);
+    let c = client(&s);
+    let etag = s.put("obj", b"first version");
+    assert_eq!(c.get_range_if_match("obj", &etag, 0, 5).unwrap(), b"first");
+    s.put("obj", b"other content");
+    assert!(matches!(c.get_range_if_match("obj", &etag, 0, 5), Err(Error::PreconditionFailed { .. })));
+    let dir = std::env::temp_dir().join(format!("lc-bucket-ifmatch-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dest = dir.join("obj");
+    let opts = lightcraft_bucket::GetOptions { if_match: Some(&etag), ..Default::default() };
+    let whole = c.get_to_file_with("obj", &dest, &opts, &mut |_, _| {}, &AtomicBool::new(false));
+    assert!(matches!(whole, Err(Error::PreconditionFailed { .. })), "{whole:?}");
+    assert!(!dest.exists() && std::fs::read_dir(&dir).unwrap().next().is_none(), "nothing is left of it");
+    // (the version that is there reads as before)
+    let now = c.head("obj").unwrap().unwrap().etag;
+    assert_eq!(c.get_range_if_match("obj", &now, 0, 5).unwrap(), b"other");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn if_match_detects_a_replaced_object() {
     let s = Server::start();

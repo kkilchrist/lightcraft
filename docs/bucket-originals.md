@@ -171,7 +171,11 @@ that has a Smart Preview, also right after a start or a Remove Download, while t
 files are there has not answered yet.
 
 A ranged read sends `If-Match` with the ETag first seen: an object replaced in between is an error, never a mix of
-two versions. Small reads are gathered into 256 KiB blocks. In the background a file is not read past 75 % of its
+two versions. The client doesn't rely on the endpoint for that: it compares the ETag of every answer to such a
+read (a range, and a whole download bound to a version) with the one it asked for, and treats another as the same
+failed precondition, so an endpoint that ignores `If-Match` can't serve a replaced object's bytes under the size
+and ETag this computer remembers. What was known of the object is then dropped and asked for afresh, and the read
+is tried once more. Blocks shared between readers are kept per ETag, so they are never mixed either. Small reads are gathered into 256 KiB blocks. In the background a file is not read past 75 % of its
 size in ranges; an interactive reader that asks for half of it or more gets the whole original downloaded instead.
 
 ### The object index
