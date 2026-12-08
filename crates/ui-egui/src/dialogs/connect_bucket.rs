@@ -274,6 +274,11 @@ fn facts(app: &mut LightcraftApp, profile: &str) -> Option<Result<Value, String>
 /// missing under each field), and no check running.
 pub(crate) fn can_confirm(app: &LightcraftApp, dlg: &Dialog) -> bool {
     let Dialog::ConnectBucket { name, read_profile, .. } = dlg else { return false };
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.ui.bucket.connect.typed.as_ref().is_some_and(|t| t.needs_address_confirmed() && !t.address_confirmed()) {
+        // (Add Keys… for another server: off until the person says its address is theirs)
+        return false;
+    }
     !app.ui.bucket.connect.checking && name_problem(name).is_none() && (typing(app) || !read_profile.is_empty())
 }
 

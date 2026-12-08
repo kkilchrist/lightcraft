@@ -478,6 +478,7 @@ fn the_form_is_set_for_the_connection(r: &mut Rig, _id: PhotoId) {
     for field in ["field:bucketBucket", "combo:bucketProvider", "field:bucketName", "field:bucketPrefix", "button:bucketSavedProfile"] {
         assert!(!has(h, field), "{field} is the connection's, not asked for");
     }
+    assert!(!has(h, "check:bucketAddressMine") && !has(h, "text:bucketKeysAddress"), "Amazon's own address: nothing to confirm");
     let form = h.app.ui.bucket.connect.typed.as_ref().unwrap();
     assert_eq!((form.bucket.as_str(), form.region.as_str()), ("photos-1", "us-east-1"), "filled from the connection");
     assert!(h.painted_text().iter().any(|t| t.contains("s3://photos-1/")), "the bucket, read only: {:?}", h.painted_text());
@@ -556,6 +557,7 @@ fn keys_must_reach_the_connections_bucket_and_a_file_edited_by_hand_is_noticed()
     let h = &mut r.h;
     assert_eq!(crate::dialogs::connect_bucket::adding_keys(&h.app).map(|b| b.id.as_str()), Some("films"));
     assert!(has(h, "field:bucketAccount") && !has(h, "field:bucketBucket") && !has(h, "check:bucketUploadSame"));
+    assert!(!has(h, "check:bucketAddressMine"), "Cloudflare's own address needs no such word");
     assert_eq!(h.app.ui.bucket.connect.typed.as_ref().unwrap().account, endpoint, "the address the library records");
     // (the address is the library's word: said in full, as something to check, before any key is typed)
     assert!(has(h, "text:bucketKeysAddress"));
@@ -595,6 +597,89 @@ fn keys_must_reach_the_connections_bucket_and_a_file_edited_by_hand_is_noticed()
     r.h.app.ui.bucket.keys_looked = None;
     assert!(r.h.step_until(T, |h| !has(h, "source:bucketKeys:films")), "the keys are found in the file");
     assert!(r.store.without_keys("films").is_none());
+}
+
+/// Add Keys… for a connection to another server (an address that is no known service's own, and the library's word):
+/// Connect is off and nothing is sent to the address, saved or approved until the person ticks that it is their
+/// server; editing the address unticks it, and an address that is no longer the connection's is refused before any
+/// request. Connections to S3, R2 and B2 have no such box (the other tests).
+#[test]
+fn another_servers_address_must_be_confirmed_before_anything_is_sent_to_it() {
+    let mut r = rig("no-keys-other", &["a.png"], &[], false);
+    let creds = r.dir.join("credentials");
+    let address = "https://storage.example.com";
+    r.h.app.session.bucket_refs = vec![BucketRef {
+        id: "vault".into(),
+        provider: "other".into(),
+        endpoint: Some(address.into()),
+        region: Some("us-east-1".into()),
+        bucket: "vault-1".into(),
+        read_profile: "vault-read".into(),
+        ..Default::default()
+    }];
+    r.h.app.session.bucket_unapproved = vec!["vault".into()];
+    r.h.app.session.reload_buckets();
+    on_a_second_computer(&mut r, None);
+    click(&mut r.h, "source:bucketApprove:vault");
+    let h = &mut r.h;
+    assert_eq!(crate::dialogs::connect_bucket::adding_keys(&h.app).map(|b| b.id.as_str()), Some("vault"));
+    assert!(has(h, "check:bucketAddressMine") && has(h, "text:bucketKeysAddress"), "the box, and the caution");
+    assert!(h.painted_text().iter().any(|t| t.contains("This address is my server: storage.example.com")), "{:?}", h.painted_text());
+    type_into(h, "field:bucketKeyId", TYPED_KEY);
+    type_into(h, "field:bucketSecret", TYPED_SECRET);
+
+    // unticked: Connect is off, and pressed anyway (automation) it is refused; nothing sent, saved or approved
+    let nothing_happened = |r: &Rig, what: &str| {
+        assert!(r.fake.calls().is_empty() && r.fake.typed.lock().unwrap().is_empty(), "{what}: no request: {:?}", r.fake.calls());
+        assert!(!creds.exists(), "{what}: nothing saved");
+        assert_eq!(r.h.app.session.bucket_unapproved, ["vault"], "{what}: not approved");
+    };
+    let dlg = h.app.ui.dialog.clone().unwrap();
+    assert!(!crate::dialogs::connect_bucket::can_confirm(&h.app, &dlg), "Connect is off until the box is ticked");
+    h.request("ui.dialog.confirm", json!({}), T);
+    assert!(h.settle(T));
+    h.step();
+    assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::ConnectBucket { .. })), "still open");
+    nothing_happened(&r, "unticked");
+
+    // ticked, then the address edited: unticked again, and still nothing sent
+    click(&mut r.h, "check:bucketAddressMine");
+    let h = &mut r.h;
+    let dlg = h.app.ui.dialog.clone().unwrap();
+    assert!(h.app.ui.bucket.connect.typed.as_ref().unwrap().address_confirmed());
+    assert!(crate::dialogs::connect_bucket::can_confirm(&h.app, &dlg), "Connect is on once it is ticked");
+    type_into(h, "field:bucketEndpoint", "x");
+    let form = h.app.ui.bucket.connect.typed.as_ref().unwrap();
+    assert_ne!(form.endpoint, address, "(the address was edited)");
+    assert!(!form.address_confirmed() && !crate::dialogs::connect_bucket::can_confirm(&h.app, &dlg), "an edit unticks it");
+    h.request("ui.dialog.confirm", json!({}), T);
+    assert!(h.settle(T));
+    nothing_happened(&r, "edited");
+
+    // the edited address ticked as theirs: it isn't the connection's, so it is refused before any request
+    click(&mut r.h, "check:bucketAddressMine");
+    let h = &mut r.h;
+    assert!(h.app.ui.bucket.connect.typed.as_ref().unwrap().address_confirmed());
+    h.request("ui.dialog.confirm", json!({}), T);
+    assert!(h.settle(T));
+    h.step();
+    assert!(h.painted_text().iter().any(|t| t.contains("isn't where the connection's bucket is")), "{:?}", h.painted_text());
+    nothing_happened(&r, "another address");
+
+    // the connection's address again, ticked: checked once, saved, and approved for that address
+    r.h.app.ui.bucket.connect.typed.as_mut().unwrap().endpoint = address.into();
+    r.h.step();
+    assert!(!r.h.app.ui.bucket.connect.typed.as_ref().unwrap().address_confirmed(), "the tick was for the other address");
+    click(&mut r.h, "check:bucketAddressMine");
+    let h = &mut r.h;
+    h.request("ui.dialog.confirm", json!({}), T);
+    assert!(h.settle(T));
+    assert!(h.app.ui.dialog.is_none(), "{:?}", h.app.ui.bucket.connect.error);
+    let typed_at = r.fake.typed.lock().unwrap().clone();
+    assert_eq!(typed_at.len(), 1, "one check, of the confirmed address: {typed_at:?}");
+    assert_eq!((typed_at[0].0.as_str(), typed_at[0].1.as_str()), ("other", address));
+    assert!(r.h.app.session.bucket_unapproved.is_empty(), "approved");
+    assert_eq!(run(&mut r.h, "bucket.profile", json!({"name": "vault-read"}))["endpoint"], address, "saved for the confirmed address");
 }
 
 /// A connection a copied library brought, on a computer with neither its approval nor its keys: Connect on This

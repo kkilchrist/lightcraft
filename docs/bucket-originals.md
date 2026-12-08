@@ -1064,7 +1064,9 @@ has none, so none of this shows there.
   library's word, and the keys typed are used with it (a signed request, which shows the key's ID and never the
   secret) and saved for it. The form says the address in full with "check that it is yours" before the keys are
   typed; only `https://` is accepted (plain `http://` to this computer only), and R2 and B2 addresses must be those
-  services' own. A person who types real keys into a form for a server they don't know, in a library from someone
+  services' own. For a connection to another server (`other`), Connect stays off and nothing at all is sent to the
+  address until the person ticks "This address is my server: <host>"; the box starts unticked each time, and editing
+  the address unticks it. A person who types real keys into a form for a server they don't know, in a library from someone
   else, sends that server signed requests.
 - **No read roots for `bucket.import`.** Its paths are not limited to the automation read root (as for
   `library.import`: LightCraft holds no session to folders yet).

@@ -41,6 +41,10 @@ pub(crate) struct Typed {
     pub(crate) upload: bool,
     /// Add Keys…: the connection of the library these keys are for (its service and bucket are not asked for).
     pub(crate) keys_for: Option<lightcraft_engine::bucket::BucketRef>,
+    /// Add Keys… for another server: the address the person said is their own server, as the field read when they
+    /// ticked the box. It counts only while the field still reads the same ([`Typed::address_confirmed`]), so an edit
+    /// unticks it; it starts unticked every time the form opens.
+    pub(crate) address_mine: Option<String>,
 }
 
 impl Typed {
@@ -56,7 +60,19 @@ impl Typed {
             virtual_hosted: false,
             upload: false,
             keys_for: None,
+            address_mine: None,
         }
+    }
+
+    /// Whether this form's address needs the person's word that it is their server before anything is sent to it:
+    /// Add Keys… for a connection to another server, whose address is the library's and no known service's own.
+    pub(crate) fn needs_address_confirmed(&self) -> bool {
+        self.keys_for.is_some() && self.provider == Provider::Other
+    }
+
+    /// Whether the person ticked "This address is my server" for the address as the field reads now.
+    pub(crate) fn address_confirmed(&self) -> bool {
+        self.address_mine.as_deref().is_some_and(|a| a == self.endpoint.trim())
     }
 
     /// The form for the keys of connection `r`: its service, its bucket, and what it records of where the bucket is
@@ -392,6 +408,12 @@ pub(super) fn confirm(app: &mut LightcraftApp, id: &str, prefix: String) -> Resu
 fn confirm_keys(app: &mut LightcraftApp, r: lightcraft_engine::bucket::BucketRef) -> Result<Value, String> {
     let state = &mut app.ui.bucket.connect;
     let Some(form) = state.typed.as_mut() else { return Ok(json!({"connected": false})) };
+    // another server's address is the library's word: nothing is sent to it until the person says it is theirs
+    if form.needs_address_confirmed() && !form.address_confirmed() {
+        let line = crate::i18n::tr("Tick the box to say this address is your server: nothing is sent to it before");
+        state.error = Some((Field::Endpoint, line.to_string()));
+        return Ok(json!({"connected": false}));
+    }
     let upload = form.upload;
     let profile = match form.build() {
         Ok(profile) => profile,
@@ -515,6 +537,28 @@ fn field_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, confirm: &
     }
 }
 
+/// "This address is my server: <host>", for Add Keys… to another server: unticked until the person ticks it for the
+/// address as it reads, and unticked again by any edit of the address.
+fn address_check(ui: &mut egui::Ui, form: &mut Typed, real: bool) {
+    use craft::ui::choice::Checkbox;
+    use craft::ui::contract::{Bind, Props as _, Show as _};
+    let address = form.endpoint.trim().to_string();
+    let host = address.split_once("://").map_or(address.as_str(), |(_, rest)| rest).split('/').next().unwrap_or_default().to_string();
+    // A measuring or disabled run edits a copy only.
+    let mut candidate = form.address_confirmed();
+    let shown = Checkbox::new(Bind::bound(&mut candidate))
+        .id_salt("bucketAddressMine")
+        .label(crate::i18n::tr_format!("This address is my server: {host}", host = host))
+        .tooltip(crate::i18n::tr("Connect stays off, and nothing is sent to this address, until you say it is yours").to_owned())
+        .show(ui);
+    if real && ui.is_enabled() {
+        form.address_mine = candidate.then_some(address);
+    }
+    if real {
+        crate::widgets::register_response("check:bucketAddressMine", shown.response.rect, &shown.response);
+    }
+}
+
 /// "Also upload with these credentials".
 fn upload_check(ui: &mut egui::Ui, form: &mut Typed, real: bool) {
     ui.add_space(6.0);
@@ -582,6 +626,9 @@ pub(super) fn keys_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, 
     ui.add_space(4.0);
     super::dim(ui, t, crate::i18n::tr(help(form.provider)));
     field_rows(app, ui, t, confirm, &mut form, real, true);
+    if form.needs_address_confirmed() {
+        address_check(ui, &mut form, real);
+    }
 
     // (uploads: only when the connection uploads with another profile, and that one isn't on this computer either)
     let profiles = &app.ui.bucket.connect.refs["profiles"];
