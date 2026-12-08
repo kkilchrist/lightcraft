@@ -1277,3 +1277,42 @@ fn a_writers_sha256_is_checked_by_the_first_whole_download() {
     let (dropped, why) = store.sha256_of(&path(&false_key));
     assert!(dropped.is_none() && why.is_some(), "{dropped:?} {why:?}");
 }
+
+/// Stopping a download stops it for every load that was waiting for that original: a load queued behind the
+/// download doesn't start it again by itself (the row would come straight back). A load that asks afterwards
+/// downloads.
+#[test]
+fn a_stopped_download_is_not_started_again_by_a_load_that_waited_for_it() {
+    let mut r = rig("cancel-waiters");
+    r.fake.put("s/a.dng", raw_with_preview(3_000_000));
+    add(&mut r.s, &["s/a.dng"]);
+    let p = path("s/a.dng");
+    r.fake.hold_downloads.store(true, Ordering::Relaxed);
+    let rows = || r.s.activity.list().into_iter().filter(|t| t.kind == "bucketDownload").collect::<Vec<_>>();
+    let (results, waiting) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| r.store.fetch(&p).map(|_| ()));
+        let t0 = std::time::Instant::now();
+        while r.fake.whole_downloads() == 0 && t0.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // a second load of the same original queues behind the first (no row of its own, no request)
+        let second = scope.spawn(|| r.store.fetch(&p).map(|_| ()));
+        while r.store.loads_waiting(&p) < 2 && t0.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let waiting = r.store.loads_waiting(&p);
+        for row in rows() {
+            r.s.activity.cancel(row.id).unwrap();
+        }
+        ([first.join().unwrap(), second.join().unwrap()], waiting)
+    });
+    assert_eq!(waiting, 2);
+    for got in &results {
+        assert_eq!(got.as_ref().err().map(String::as_str), Some(BUCKET_CANCELLED), "{results:?}");
+    }
+    assert_eq!(r.fake.whole_downloads(), 1, "the one that was stopped, and no other");
+    assert!(rows().is_empty());
+    r.fake.hold_downloads.store(false, Ordering::Relaxed);
+    r.store.fetch(&p).expect("asked for again: downloaded");
+    assert_eq!(r.fake.whole_downloads(), 2);
+}

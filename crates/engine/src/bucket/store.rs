@@ -335,7 +335,7 @@ pub struct BucketStore {
     /// Downloads in flight: bytes done and total, by catalog path.
     downloads: Mutex<HashMap<String, (u64, u64)>>,
     /// One download per photo at a time: a second load waits for the first and then finds the file cached.
-    inflight: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    inflight: Mutex<HashMap<String, Arc<Gate>>>,
     ranged: Mutex<BTreeMap<String, RangedTally>>,
     routes: Mutex<HashMap<String, ProbeRoute>>,
     backoff: Mutex<Duration>,
@@ -449,13 +449,30 @@ fn check_key(r: &BucketRef) -> String {
 struct Inflight<'a> {
     store: &'a BucketStore,
     path: String,
-    gate: Arc<Mutex<()>>,
+    gate: Arc<Gate>,
+    /// [`Gate::cancelled`] when this load joined.
+    cancelled_before: u64,
+}
+
+/// What the loads of one photo's original wait on.
+#[derive(Default)]
+struct Gate {
+    gate: Mutex<()>,
+    /// How many of this photo's downloads the person stopped while loads were waiting here.
+    cancelled: AtomicU64,
 }
 
 impl<'a> Inflight<'a> {
     fn join(store: &'a BucketStore, path: &str) -> Inflight<'a> {
         let gate = lock(&store.inflight).entry(path.to_string()).or_default().clone();
-        Inflight { store, path: path.to_string(), gate }
+        let cancelled_before = gate.cancelled.load(Ordering::Acquire);
+        Inflight { store, path: path.to_string(), gate, cancelled_before }
+    }
+
+    /// Whether the download this load waited behind was stopped by the person: the stop is for every load that was
+    /// waiting for that original then, so none of them starts it again (a load that asks later does).
+    fn cancelled_meanwhile(&self) -> bool {
+        self.gate.cancelled.load(Ordering::Acquire) != self.cancelled_before
     }
 }
 
@@ -1079,6 +1096,12 @@ impl BucketStore {
         self.fetch_as(path, None, bound.as_ref())
     }
 
+    /// How many loads are downloading or waiting for `path`'s original now.
+    #[cfg(test)]
+    pub(crate) fn loads_waiting(&self, path: &str) -> usize {
+        lock(&self.inflight).get(path).map_or(0, |g| Arc::strong_count(g) - 1)
+    }
+
     /// [`Self::fetch`], counted under `label` (else `original:<extension>`), within `bound` when given.
     fn fetch_as(self: &Arc<Self>, path: &str, label: Option<&str>, bound: Option<&Bound>) -> Result<(PathBuf, Lease), String> {
         super::off_window_thread("a download")?;
@@ -1088,9 +1111,12 @@ impl BucketStore {
             return Err(format!("{}: {UNSAFE_KEY}", remote.reference.display(&l.key)));
         }
         let gate = Inflight::join(self, path);
-        let _one = lock(&gate.gate);
+        let _one = lock(&gate.gate.gate);
         if let Some(local) = self.local_file(path) {
             return Ok(local);
+        }
+        if gate.cancelled_meanwhile() {
+            return Err(Failure::Cancelled.text(&remote.reference.display(&l.key)));
         }
         let shown = remote.reference.display(&l.key);
         let dest = lock(&self.cache).file_for(&l).ok_or("no folder for the bucket cache on this machine (bucket.cache sets one)")?;
@@ -1137,6 +1163,10 @@ impl BucketStore {
                 if matches!(f, Failure::Changed | Failure::Missing) {
                     // (a later download asks the bucket afresh)
                     self.forget(&remote, &l.key);
+                }
+                if matches!(f, Failure::Cancelled) {
+                    // (said while the gate is still held: the loads waiting behind this download see it)
+                    gate.gate.cancelled.fetch_add(1, Ordering::Release);
                 }
                 // (the client removes its partial file; a file at the destination is never half-written)
                 return Err(f.text(&shown));
