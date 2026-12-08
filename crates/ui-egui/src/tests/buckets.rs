@@ -211,6 +211,175 @@ fn the_connect_dialog_connects_or_keeps_the_refusal_under_its_field() {
     assert!(has(h, "source:bucket:second:"), "its row in Buckets");
 }
 
+fn type_into(h: &mut Headless, id: &str, text: &str) {
+    click(h, id);
+    assert_eq!(h.request("ui.text", json!({"text": text}), T)["ok"], true, "{id}");
+    for _ in 0..3 {
+        h.step();
+    }
+}
+
+/// Everything the window can be asked to show of itself while it is open: its saved state, `ui.inspect`, the widgets
+/// it registered, the text it painted, and the dialog's own state as `Debug` prints it.
+fn dumps(h: &mut Headless) -> String {
+    let mut all = serde_json::to_string(&h.app.ui).unwrap();
+    all.push_str(&h.request("ui.inspect", json!({}), T).to_string());
+    all.push_str(&h.request("ui.widgets", json!({}), T).to_string());
+    all.push_str(&h.painted_text().join("\n"));
+    all.push_str(&format!("{:?} {:#?} {:?}", h.app.ui.bucket, h.app.ui.bucket.connect, h.app.ui.dialog));
+    all
+}
+
+/// Every file under `dir` but `except`, read as text.
+fn files_text(dir: &std::path::Path, except: &std::path::Path, out: &mut String) {
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            files_text(&path, except, out);
+        } else if path != except {
+            out.push_str(&String::from_utf8_lossy(&std::fs::read(&path).unwrap_or_default()));
+        }
+    }
+}
+
+const TYPED_KEY: &str = "TYPED-NOT-A-KEY";
+const TYPED_SECRET: &str = "typed-not-a-secret";
+const ACCOUNT: &str = "0123456789abcdef0123456789abcdef";
+
+#[test]
+fn new_credentials_are_checked_before_they_are_saved_and_the_secret_shows_nowhere() {
+    let mut r = rig("typed", &["a.png"], &[], false);
+    r.store.set_profile_connector(r.fake.profile_connector());
+    let creds = r.dir.join("credentials");
+    let before = std::fs::read_to_string(&creds).unwrap();
+    let h = &mut r.h;
+    // the connection takes the name of a profile that is already there
+    let opened = run(h, "dialog.connectBucket", json!({"name": "test", "newCredentials": true, "provider": "r2"}));
+    assert_eq!(opened["newCredentials"], true);
+    h.step();
+    for field in ["field:bucketAccount", "field:bucketKeyId", "field:bucketSecret", "field:bucketBucket"] {
+        assert!(has(h, field), "Cloudflare R2 asks for {field}");
+    }
+    assert!(!has(h, "field:bucketRegion") && !has(h, "field:bucketEndpoint") && !has(h, "combo:bucketReadProfile"), "and for nothing else");
+
+    // the address pasted whole, and keys with the white space a paste brings
+    type_into(h, "field:bucketAccount", &format!("https://{ACCOUNT}.r2.cloudflarestorage.com/photos-1"));
+    type_into(h, "field:bucketKeyId", &format!(" {TYPED_KEY} "));
+    type_into(h, "field:bucketSecret", &format!(" {TYPED_SECRET} "));
+    type_into(h, "field:bucketBucket", "photos-1");
+    let typed = h.app.ui.bucket.connect.typed.as_ref().expect("the form");
+    assert!(!typed.secret.is_empty() && typed.key_id.contains(TYPED_KEY), "typed into the form");
+    let shown = dumps(h);
+    assert!(!shown.contains(TYPED_SECRET), "the secret is in nothing the window shows or reports of itself");
+    assert!(shown.contains("photos-1"), "(the dumps do hold the dialog)");
+
+    // the bucket refuses the key: said under the secret, nothing saved, and the refusal holds nothing typed
+    let refusal = refused_by_the_service("SignatureDoesNotMatch", "The request signature we calculated does not match the signature you provided.");
+    *r.fake.list_error.lock().unwrap() = Some(refusal);
+    let h = &mut r.h;
+    h.request("ui.dialog.confirm", json!({}), T);
+    assert!(h.settle(T));
+    h.step();
+    assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::ConnectBucket { .. })), "still open");
+    assert!(has(h, "text:bucketSecretError"), "{:?}", h.app.ui.bucket.connect.error);
+    assert_eq!(std::fs::read_to_string(&creds).unwrap(), before, "a refused key is not saved");
+    let typed_at = r.fake.typed.lock().unwrap().clone();
+    assert_eq!(typed_at, [("r2".to_string(), format!("https://{ACCOUNT}.r2.cloudflarestorage.com"), "auto".to_string(), "photos-1".to_string())]);
+    let h = &mut r.h;
+    let shown = dumps(h);
+    assert!(!shown.contains(TYPED_SECRET) && shown.contains("refused the credentials"), "the refusal shows, the secret doesn't");
+    assert!(!format!("{:?}", h.app.ui.bucket.connect).contains(TYPED_KEY), "nor the key in the refusal");
+    assert!(h.app.session.bucket_refs.iter().all(|b| b.id != "test"), "not connected");
+
+    // the bucket answers: saved as a new profile beside the one of that name, connected with it, and forgotten
+    *r.fake.list_error.lock().unwrap() = None;
+    let h = &mut r.h;
+    h.request("ui.dialog.confirm", json!({}), T);
+    assert!(h.settle(T));
+    assert!(h.app.ui.dialog.is_none(), "closed on success: {:?}", h.app.ui.bucket.connect.error);
+    assert!(h.app.ui.bucket.connect.typed.is_none(), "what was typed is gone with the dialog");
+    let connected = h.app.session.bucket_refs.iter().find(|b| b.id == "test").expect("connected").clone();
+    assert_eq!((connected.read_profile.as_str(), connected.provider.as_str()), ("test-2", "r2"), "the profile [test] was not overwritten");
+    assert_eq!(connected.write_profile, None);
+    let after = std::fs::read_to_string(&creds).unwrap();
+    assert!(after.starts_with(&before), "the file as it was, then the new section");
+    assert!(after.contains(&format!("key_id = {TYPED_KEY}\nsecret = {TYPED_SECRET}\n")), "trimmed, and only here");
+    let profile = run(h, "bucket.profile", json!({"name": "test-2"}));
+    assert_eq!(profile["endpoint"], format!("https://{ACCOUNT}.r2.cloudflarestorage.com"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(std::fs::metadata(&creds).unwrap().permissions().mode() & 0o777, 0o600, "the file is its owner's alone");
+    }
+    // nowhere else: not the library, its catalog or prefs, the cache, nor what the window reports
+    let mut elsewhere = dumps(&mut r.h);
+    files_text(&r.dir, &creds, &mut elsewhere);
+    assert!(!elsewhere.contains(TYPED_SECRET) && !elsewhere.contains(TYPED_KEY), "the keys are in the credentials file only");
+}
+
+fn refused_by_the_service(code: &str, message: &str) -> lightcraft_engine::bucket::fake::ListError {
+    lightcraft_engine::bucket::fake::ListError::AccessDenied { code: Some(code.into()), message: Some(message.into()) }
+}
+
+#[test]
+fn with_no_profile_the_dialog_takes_new_credentials_and_says_what_is_missing_under_each_field() {
+    let mut r = rig("typed-empty", &["a.png"], &[], false);
+    r.store.set_profile_connector(r.fake.profile_connector());
+    let creds = r.dir.join("credentials");
+    std::fs::write(&creds, "# no profile yet\n").unwrap();
+    let h = &mut r.h;
+    let opened = run(h, "dialog.connectBucket", json!({"name": "second"}));
+    assert_eq!(opened["newCredentials"], true, "nothing to pick: the form is what opens");
+    h.step();
+    // Amazon S3 first, with its own fields
+    for field in ["combo:bucketProvider", "field:bucketKeyId", "field:bucketSecret", "field:bucketRegion", "field:bucketBucket"] {
+        assert!(has(h, field), "{field}");
+    }
+    assert!(!has(h, "button:bucketSavedProfile"), "no saved profile to go back to");
+
+    // Connect with nothing typed: each field says so, and nothing is asked of any bucket
+    h.request("ui.dialog.confirm", json!({}), T);
+    assert!(h.settle(T));
+    h.step();
+    for reason in ["text:bucketKeyIdError", "text:bucketSecretError", "text:bucketRegionError", "text:bucketBucketError"] {
+        assert!(has(h, reason), "{reason}");
+    }
+    assert!(!h.app.ui.bucket.connect.checking);
+    // a field that is typed into stops saying so
+    type_into(h, "field:bucketRegion", "us-east-1");
+    h.step();
+    assert!(!has(h, "text:bucketRegionError") && has(h, "text:bucketBucketError"));
+    assert!(r.fake.typed.lock().unwrap().is_empty(), "no request");
+
+    // closed with a secret typed: it goes with the dialog, and the file is as it was
+    let h = &mut r.h;
+    type_into(h, "field:bucketSecret", TYPED_SECRET);
+    assert!(h.app.ui.bucket.connect.typed.as_ref().is_some_and(|t| !t.secret.is_empty()));
+    h.request("ui.dialog.cancel", json!({}), T);
+    h.step();
+    assert!(h.app.ui.bucket.connect.typed.is_none(), "forgotten on cancel");
+    assert_eq!(std::fs::read_to_string(&creds).unwrap(), "# no profile yet\n");
+    // opened again: a new form, nothing of the last one
+    run(h, "dialog.connectBucket", json!({"name": "second"}));
+    h.step();
+    assert!(h.app.ui.bucket.connect.typed.as_ref().is_some_and(|t| t.secret.is_empty()));
+}
+
+#[test]
+fn a_saved_profile_or_new_credentials_can_be_chosen_in_the_dialog() {
+    let mut r = rig("typed-switch", &["a.png"], &[], false);
+    let h = &mut r.h;
+    run(h, "dialog.connectBucket", json!({"name": "second"}));
+    h.step();
+    assert!(has(h, "combo:bucketReadProfile") && !has(h, "field:bucketSecret"), "a profile is there: it is offered first");
+    click(h, "button:bucketNewCredentials");
+    assert!(has(h, "field:bucketSecret") && !has(h, "combo:bucketReadProfile"));
+    type_into(h, "field:bucketSecret", TYPED_SECRET);
+    click(h, "button:bucketSavedProfile");
+    assert!(has(h, "combo:bucketReadProfile") && !has(h, "field:bucketSecret"));
+    assert!(h.app.ui.bucket.connect.typed.is_none(), "what was typed is forgotten when a saved profile is chosen instead");
+}
+
 #[test]
 fn a_photo_in_a_bucket_has_its_badge_its_info_and_no_file_features() {
     let mut r = rig("badges", &["a.png", "b.png"], &["a.png", "b.png"], false);

@@ -5,7 +5,10 @@ use std::sync::Arc;
 
 use egui::accesskit::{Live, Role};
 use egui::vec2;
-use egui_kittest::{Harness, kittest::NodeT};
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT, Queryable as _},
+};
 use lightcraft_engine::bucket::BucketStore;
 use lightcraft_engine::bucket::fake::FakeBucket;
 use lightcraft_ui_egui::{LightcraftApp, Services};
@@ -114,6 +117,48 @@ fn named_controls(h: &Harness<'static, LightcraftApp>) -> Vec<(Role, String)> {
         .filter(|n| matches!(n.role(), Role::Button | Role::ComboBox | Role::TextInput | Role::MultilineTextInput | Role::CheckBox) && !n.is_hidden())
         .map(|n| (n.role(), n.label().filter(|l| !l.trim().is_empty()).or_else(|| n.value()).unwrap_or_default()))
         .collect()
+}
+
+#[test]
+fn new_credentials_are_named_as_the_service_names_them_and_the_secret_is_not_read_out() {
+    const SECRET: &str = "typed-not-a-secret";
+    let mut session = lightcraft_engine::Session::with_demo();
+    let dir = give_bucket(&mut session, "a11y-typed");
+    let mut h = harness(session);
+    h.state_mut().run("dialog.connectBucket", serde_json::json!({"name": "second", "newCredentials": true, "provider": "b2"})).expect("it opens");
+    h.run_steps(6);
+    let controls = named_controls(&h);
+    assert!(controls.iter().all(|(_, name)| !name.trim().is_empty()), "every control is named: {controls:?}");
+    for field in ["keyID", "Bucket name", "Endpoint"] {
+        assert!(controls.iter().any(|(r, n)| *r == Role::TextInput && n.starts_with(field)), "Backblaze B2's {field}: {controls:?}");
+    }
+    // the secret's field is a password field by name, with no value to read
+    let secret = |h: &Harness<'static, LightcraftApp>| {
+        let found = h.root().children_recursive().map(|n| n.accesskit_node()).find(|n| n.role() == Role::PasswordInput);
+        found.map(|n| (n.label().unwrap_or_default(), n.value()))
+    };
+    assert_eq!(secret(&h), Some(("applicationKey".to_string(), None)));
+    assert!(controls.iter().any(|(r, n)| *r == Role::ComboBox && n.starts_with("Service")), "{controls:?}");
+    assert!(controls.iter().any(|(r, n)| *r == Role::CheckBox && n.starts_with("Also upload")), "{controls:?}");
+
+    // the secret is typed, then Return asks to connect: every other field says it is empty, as a live region
+    h.get_by_role_and_label(Role::PasswordInput, "applicationKey").focus();
+    h.run_steps(4);
+    h.get_by_role_and_label(Role::PasswordInput, "applicationKey").type_text(SECRET);
+    h.run_steps(4);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(6);
+    assert!(h.state().ui.dialog.is_some(), "the dialog stays open");
+    let nodes: Vec<_> = h.root().children_recursive().map(|n| n.accesskit_node()).collect();
+    let live: Vec<String> = nodes.iter().filter(|n| n.live() == Live::Polite).filter_map(|n| n.label().or_else(|| n.value())).collect();
+    assert!(live.iter().any(|l| l.contains("Enter the keyID")) && live.iter().any(|l| l.contains("Enter the Endpoint")), "{live:?}");
+    assert!(!live.iter().any(|l| l.contains("applicationKey")), "the secret was typed: {live:?}");
+    // and nothing a screen reader is given holds it
+    let read: Vec<String> = nodes.iter().flat_map(|n| [n.label(), n.value(), n.description()]).flatten().collect();
+    assert!(read.iter().all(|text| !text.contains(SECRET)), "the secret is not in the accessibility tree");
+    assert_eq!(secret(&h).and_then(|(_, value)| value), None, "its field still has no value");
+    assert!(read.iter().any(|text| text.contains("second")), "(which does hold what is typed in the other fields)");
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

@@ -7,6 +7,12 @@
 //! is picked (`bucket.profile`). Connect first lists the bucket on a worker thread, so a bucket that takes its time or
 //! can't be reached never freezes the window, then runs `bucket.connect`; a refusal stays in the dialog under the
 //! field it is about.
+//!
+//! New credentials… (what the dialog shows when this computer has no profile yet) takes the keys in the dialog instead
+//! ([`typed`]): they are checked the same way and saved as a new profile once the bucket answers.
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod typed;
 
 use std::collections::HashMap;
 
@@ -24,6 +30,14 @@ pub(crate) enum Field {
     Read,
     Write,
     Prefix,
+    /// New credentials ([`typed`]): Cloudflare R2's Account ID.
+    Account,
+    /// The address of a Backblaze B2 bucket or of another server.
+    Endpoint,
+    Region,
+    KeyId,
+    Secret,
+    Bucket,
 }
 
 /// What the open dialog knows besides its fields (session only).
@@ -37,14 +51,22 @@ pub struct ConnectState {
     pub(crate) checking: bool,
     /// The last refusal, and the field it is about.
     pub(crate) error: Option<(Field, String)>,
+    /// New credentials being typed instead of a saved profile being picked. It holds a secret while it is typed: it
+    /// never prints, is in no command, and goes with the dialog ([`typed::forget`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) typed: Option<typed::Typed>,
+    /// What Connect found wrong with what was typed, each under its field.
+    pub(crate) problems: Vec<(Field, String)>,
     /// The engine's whole refusal behind [`ConnectState::error`], when it came from the bucket (its tooltip).
     detail: Option<String>,
     /// Which press of Connect a check answers (one started before another is ignored).
     token: u64,
 }
 
-/// `dialog.connectBucket {name?, readProfile?, writeProfile?, prefix?}`: open the dialog, its fields filled from
-/// the params (the first profile is picked when there is only one).
+/// `dialog.connectBucket {name?, readProfile?, writeProfile?, prefix?, newCredentials?, provider?}`: open the dialog,
+/// its fields filled from the params (the first profile is picked when there is only one). `newCredentials: true`
+/// (and always when this computer has no profile) shows the form that takes new credentials, for the service
+/// `provider` (`s3`, `r2`, `b2`, `other`). A key is never a parameter: it is typed into the form.
 pub(crate) fn open(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     if !crate::bucket::reads_buckets(app) {
         return Err(crate::i18n::tr("This window doesn't read buckets").to_string());
@@ -57,13 +79,37 @@ pub(crate) fn open(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> 
     let taken: Vec<String> = app.session.bucket_refs.iter().map(|r| r.id.clone()).collect();
     let name = text("name").unwrap_or_else(|| suggested_name(&taken));
     app.ui.bucket.connect = ConnectState { refs, token: app.ui.bucket.connect.token + 1, ..Default::default() };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let asked = p.get("newCredentials").and_then(Value::as_bool).unwrap_or(false);
+        let provider = match text("provider") {
+            Some(name) => Some(lightcraft_engine::bucket::Provider::parse(&name).ok_or("dialog.connectBucket: `provider` is s3, r2, b2 or other")?),
+            None => None,
+        };
+        if asked || provider.is_some() || (profiles.is_empty() && read_profile.is_empty()) {
+            app.ui.bucket.connect.typed = Some(typed::Typed::new(provider.unwrap_or(lightcraft_engine::bucket::Provider::S3)));
+        }
+    }
     app.ui.dialog = Some(Dialog::ConnectBucket {
         name,
         read_profile,
         write_profile: text("writeProfile").unwrap_or_default(),
         prefix: text("prefix").unwrap_or_default(),
     });
-    Ok(json!({"profiles": profiles}))
+    Ok(json!({"profiles": profiles, "newCredentials": typing(app)}))
+}
+
+/// Whether new credentials are being typed, instead of a saved profile being picked.
+fn typing(app: &LightcraftApp) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        app.ui.bucket.connect.typed.is_some()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = app;
+        false
+    }
 }
 
 /// A name no reference has yet: `photos`, then `photos-2`…
@@ -91,6 +137,40 @@ fn normal_prefix(prefix: &str) -> String {
     p
 }
 
+/// What a bucket's refusal comes down to.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    Offline,
+    /// The service doesn't know the key.
+    KeyId,
+    /// The service knows the key and the signature made with its secret is wrong.
+    Credentials,
+    NoBucket,
+    Denied,
+    Other,
+}
+
+/// Read a refusal. A key the service doesn't know, or a signature it refuses, is told from a key that may not list:
+/// services answer all three as "access denied", with their own code.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn refusal_of(text: &str) -> Refusal {
+    let lower = text.to_lowercase();
+    if crate::bucket::sentinel(text) == Some(crate::bucket::Sentinel::Offline) {
+        Refusal::Offline
+    } else if lower.contains("invalidaccesskeyid") {
+        Refusal::KeyId
+    } else if lower.contains("signature") {
+        Refusal::Credentials
+    } else if lower.contains("nosuchbucket") || lower.contains("no such bucket") {
+        Refusal::NoBucket
+    } else if lower.contains("access denied") || lower.contains("accessdenied") || lower.contains("forbidden") {
+        Refusal::Denied
+    } else {
+        Refusal::Other
+    }
+}
+
 /// The field an engine refusal is about, and its text without the command's name.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn classify(error: &str) -> (Field, String) {
@@ -105,17 +185,12 @@ pub(crate) fn classify(error: &str) -> (Field, String) {
         Field::Read
     };
     // the service's own words (an account, a policy) stay out of the line: they are its tooltip ([`reason`])
-    let lower = text.to_lowercase();
-    let text = if crate::bucket::sentinel(&text) == Some(crate::bucket::Sentinel::Offline) {
-        crate::i18n::tr("The bucket can't be reached: check the connection, or the endpoint in the profile").to_string()
-    } else if lower.contains("access denied") || lower.contains("accessdenied") || lower.contains("forbidden") {
-        crate::i18n::tr("Access denied: these credentials can't list this folder of the bucket").to_string()
-    } else if lower.contains("nosuchbucket") || lower.contains("no such bucket") {
-        crate::i18n::tr("There is no such bucket: check the bucket and region in the profile").to_string()
-    } else if lower.contains("signature") || lower.contains("invalidaccesskeyid") {
-        crate::i18n::tr("The bucket refused the credentials: check the key in the profile").to_string()
-    } else {
-        text
+    let text = match refusal_of(&text) {
+        Refusal::Offline => crate::i18n::tr("The bucket can't be reached: check the connection, or the endpoint in the profile").to_string(),
+        Refusal::Denied => crate::i18n::tr("Access denied: these credentials can't list this folder of the bucket").to_string(),
+        Refusal::NoBucket => crate::i18n::tr("There is no such bucket: check the bucket and region in the profile").to_string(),
+        Refusal::KeyId | Refusal::Credentials => crate::i18n::tr("The bucket refused the credentials: check the key in the profile").to_string(),
+        Refusal::Other => text,
     };
     (field, text)
 }
@@ -138,10 +213,11 @@ fn facts(app: &mut LightcraftApp, profile: &str) -> Option<Result<Value, String>
     app.ui.bucket.connect.facts.get(profile).cloned()
 }
 
-/// Whether Connect can be pressed: a valid name and a profile, and no check running.
+/// Whether Connect can be pressed: a valid name and a profile (or new credentials being typed: Connect says what is
+/// missing under each field), and no check running.
 pub(crate) fn can_confirm(app: &LightcraftApp, dlg: &Dialog) -> bool {
     let Dialog::ConnectBucket { name, read_profile, .. } = dlg else { return false };
-    !app.ui.bucket.connect.checking && name_problem(name).is_none() && !read_profile.is_empty()
+    !app.ui.bucket.connect.checking && name_problem(name).is_none() && (typing(app) || !read_profile.is_empty())
 }
 
 /// Connect: check the form, then list the bucket on a worker thread; `bucket.connect` runs when it answers. The dialog
@@ -150,11 +226,12 @@ pub(crate) fn confirm(app: &mut LightcraftApp, dlg: &Dialog) -> Result<Value, St
     let Dialog::ConnectBucket { name, read_profile, write_profile, prefix } = dlg else { return Ok(Value::Null) };
     app.ui.bucket.connect.error = None;
     app.ui.bucket.connect.detail = None;
+    app.ui.bucket.connect.problems.clear();
     if let Some(why) = name_problem(name) {
         app.ui.bucket.connect.error = Some((Field::Name, crate::i18n::tr(why).to_string()));
         return Ok(json!({"connected": false}));
     }
-    if read_profile.is_empty() {
+    if !typing(app) && read_profile.is_empty() {
         app.ui.bucket.connect.error = Some((Field::Read, crate::i18n::tr("Choose the credentials to read the bucket with").to_string()));
         return Ok(json!({"connected": false}));
     }
@@ -162,6 +239,10 @@ pub(crate) fn confirm(app: &mut LightcraftApp, dlg: &Dialog) -> Result<Value, St
     if !lightcraft_engine::bucket::valid_prefix(&prefix) {
         app.ui.bucket.connect.error = Some((Field::Prefix, crate::i18n::tr("A folder can't hold “.” or “..” or control characters").to_string()));
         return Ok(json!({"connected": false}));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if typing(app) {
+        return typed::confirm(app, name.trim(), prefix);
     }
     let facts = match facts(app, read_profile) {
         Some(Ok(f)) => f,
@@ -206,16 +287,8 @@ fn check(app: &mut LightcraftApp, facts: Value, params: Value) {
             return;
         }
         app.ui.bucket.connect.checking = false;
-        let r = listed.and_then(|()| app.run("bucket.connect", params.clone()));
-        match r {
-            Ok(v) => {
-                app.ui.dialog = None;
-                let id = params["id"].as_str().unwrap_or_default();
-                crate::panels::left::forget_bucket_listings(ctx, Some(id));
-                app.ui.sidebar.reveal(crate::sidebar::SidebarSection::Buckets);
-                let shown = v["display"].as_str().unwrap_or(id).to_string();
-                app.toast(ctx, crate::i18n::tr_format!("Connected {shown}", shown = shown));
-            }
+        match listed {
+            Ok(()) => finish(app, ctx, &params),
             Err(e) => {
                 app.ui.bucket.connect.error = Some(classify(&e));
                 app.ui.bucket.connect.detail = Some(e);
@@ -225,6 +298,26 @@ fn check(app: &mut LightcraftApp, facts: Value, params: Value) {
     if let Err(e) = crate::tasks::spawn(app, crate::i18n::tr("Checking the bucket"), None, work, done) {
         app.ui.bucket.connect.checking = false;
         app.ui.bucket.connect.error = Some((Field::Read, e));
+    }
+}
+
+/// The bucket answered: run `bucket.connect` with `params`, then close the dialog and show the connection in Buckets,
+/// or keep the refusal under its field.
+#[cfg(not(target_arch = "wasm32"))]
+fn finish(app: &mut LightcraftApp, ctx: &egui::Context, params: &Value) {
+    match app.run("bucket.connect", params.clone()) {
+        Ok(v) => {
+            app.ui.dialog = None;
+            let id = params["id"].as_str().unwrap_or_default();
+            crate::panels::left::forget_bucket_listings(ctx, Some(id));
+            app.ui.sidebar.reveal(crate::sidebar::SidebarSection::Buckets);
+            let shown = v["display"].as_str().unwrap_or(id).to_string();
+            app.toast(ctx, crate::i18n::tr_format!("Connected {shown}", shown = shown));
+        }
+        Err(e) => {
+            app.ui.bucket.connect.error = Some(classify(&e));
+            app.ui.bucket.connect.detail = Some(e);
+        }
     }
 }
 
@@ -248,9 +341,13 @@ fn provider_name(p: &str) -> &'static str {
     }
 }
 
-/// The reason under a field, when the last refusal is about it.
+/// The reason under a field, when the last refusal (or what Connect found wrong with what was typed) is about it.
 fn reason(ui: &mut egui::Ui, t: &Tokens, app: &LightcraftApp, field: Field, widget: &str) {
-    if let Some((f, text)) = &app.ui.bucket.connect.error
+    if let Some((_, text)) = app.ui.bucket.connect.problems.iter().find(|(f, _)| *f == field) {
+        let r = ui.add(egui::Label::new(egui::RichText::new(text).color(t.caution)).wrap());
+        crate::widgets::register_response(widget, r.rect, &r);
+        crate::widgets::announce_live(&r);
+    } else if let Some((f, text)) = &app.ui.bucket.connect.error
         && *f == field
     {
         let r = ui.add(egui::Label::new(egui::RichText::new(text).color(t.caution)).wrap());
@@ -320,15 +417,16 @@ pub(crate) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, confi
         .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
         .unwrap_or_default();
     let file = app.ui.bucket.connect.refs["credentialsFile"].as_str().unwrap_or_default().to_string();
-    caption(ui, t, "Credentials");
-    if profiles.is_empty() {
-        ui.label(egui::RichText::new(crate::i18n::tr("No credentials profiles found on this computer")).color(t.caution));
-        dim(ui, t, crate::i18n::tr("LightCraft reads them from this file:"));
-        let r = ui.add(egui::Label::new(egui::RichText::new(&file).monospace().color(t.text_label)).selectable(true).wrap());
-        crate::widgets::register_response("text:bucketCredentialsFile", r.rect, &r);
-        dim(ui, t, crate::i18n::tr("Add a section like this to it, then open this window again:"));
-        let example = "[my-photos]\nprovider = s3\nregion = us-west-2\nbucket = my-photos\nkey_id = …\nsecret = …";
-        ui.add(egui::Label::new(egui::RichText::new(example).monospace().color(t.text_label)).selectable(true));
+    // (no profile to pick, and nothing typed yet: the form that takes new credentials is what there is to show)
+    #[cfg(not(target_arch = "wasm32"))]
+    if profiles.is_empty() && read_profile.is_empty() && app.ui.bucket.connect.typed.is_none() {
+        app.ui.bucket.connect.typed = Some(typed::Typed::new(lightcraft_engine::bucket::Provider::S3));
+    }
+    let typing = typing(app);
+    caption(ui, t, if typing { "New credentials" } else { "Credentials" });
+    if typing {
+        #[cfg(not(target_arch = "wasm32"))]
+        typed::body(app, ui, t, confirm, !profiles.is_empty(), &file);
     } else {
         let entries: Vec<craft::ui::contract::Entry<String>> =
             profiles.iter().map(|p| craft::ui::contract::Entry::new(p.clone(), p.clone())).collect();
@@ -370,10 +468,15 @@ pub(crate) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, confi
             }
             None => {}
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if crate::widgets::text_button(ui, "bucketNewCredentials", "New Credentials…", false).clicked() && ui.is_enabled() {
+            app.ui.bucket.connect.typed = Some(typed::Typed::new(lightcraft_engine::bucket::Provider::S3));
+            app.ui.bucket.connect.error = None;
+        }
     }
     reason(ui, t, app, Field::Read, "text:bucketReadError");
 
-    if !profiles.is_empty() {
+    if !profiles.is_empty() && !typing {
         caption(ui, t, "Uploads with");
         let mut entries = vec![craft::ui::contract::Entry::new(String::new(), crate::i18n::tr("None (read only)").to_string())];
         entries.extend(profiles.iter().map(|p| craft::ui::contract::Entry::new(p.clone(), p.clone())));

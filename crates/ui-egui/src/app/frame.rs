@@ -93,6 +93,8 @@ impl LightcraftApp {
         lightroom_import::tick(self, ctx);
         recheck::tick(self);
         crate::bucket::arrivals_tick(self);
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::dialogs::connect_bucket::typed::tick(self, ctx);
         tasks::poll(self, ctx);
         // after the poll: a lookup that just finished is cleared, so photos queued meanwhile are looked up now
         crate::lens_db::tick(self);
