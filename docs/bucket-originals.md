@@ -197,6 +197,7 @@ bucket already holds, never from a download made to hash it. Three sources, most
 | `source` | From | Trust |
 |---|---|---|
 | `provider` | The service's own checksum of the whole object: response header `x-amz-checksum-sha256` (base64) of a `HEAD` or `GET` sent with `x-amz-checksum-mode: ENABLED` | The content, as long as the object's ETag is the one it was read with. Never hashed here. |
+| `download` | This computer, hashing the whole object as it downloaded it, when the bucket says nothing of what it holds | The content (`verified`), for the ETag that was downloaded |
 | `metadata` | The object's `x-amz-meta-content-sha256`, when it is 64 hex digits (our uploader sets it) | Its writer's word: provisional |
 | `name` | The key, when it is in our uploader's layout `…originals/<2 hex>/<64 hex>[.<ext>]` and the folder is the hash's first two digits | Its writer's word: provisional |
 
@@ -212,6 +213,10 @@ bucket already holds, never from a download made to hash it. Three sources, most
   it is `verified`; differing, it is dropped for that version of the object, with a `sha256Warning` and a line in
   the log. No download is ever started to check one. A download isn't hashed when the SHA-256 is the provider's or
   already verified.
+- An object the bucket says nothing of (no provider checksum, no metadata, a name that isn't in our layout: one
+  adopted where it was) has no SHA-256 until its original is downloaded whole for any reason. That download is
+  hashed as it is written, and the value is kept as `download`, `verified`. No download is started for it, and the
+  file is not read again for it. (A writer's word a download showed false stays dropped, as above.)
 - An original this computer uploaded is known at once, without reading it back: by the provider's checksum where
   the upload carried one, else by the metadata the upload sent (`verified`, because the object was shown to be the
   file hashed here).
@@ -221,7 +226,8 @@ bucket already holds, never from a download made to hash it. Three sources, most
 - It is kept in the object index with the ETag it belongs to, so a later session knows it without a request; a
   changed ETag drops it with the rest of the entry.
 
-`bucket.status` and each file of `bucket.add` report `"sha256": {"value", "source", "verified"}` or `null`. The
+`bucket.status`, each file of `bucket.add` and each `fetched` entry of `bucket.fetch` report
+`"sha256": {"value", "source", "verified"}` or `null`. The
 catalog itself has no SHA-256 field yet.
 
 ### Downloads that are asked about first
@@ -641,7 +647,7 @@ per-folder limit in all, none of them; else all but the ones over the per-file l
 `needsDownload` (`files`: `{key, size}` each, `bytes` in all, and `limit`: `perFile` or `perFolder`), and added by the
 same call with those keys and `"allowDownloads": true`.
 
-Each file also has `"sha256"`: `{"value", "source": "provider" | "metadata" | "name", "verified"}` or `null`, and
+Each file also has `"sha256"`: `{"value", "source": "provider" | "download" | "metadata" | "name", "verified"}` or `null`, and
 `"sha256Warning"` when the bucket says one that isn't used
 ([Where a photo's SHA-256 comes from](#where-a-photos-sha-256-comes-from)).
 
@@ -726,7 +732,9 @@ Downloads the originals now, one after another, and returns when done. Each has 
 
 ```json
 → {"ids": [41, 42]}
-← {"fetched": [{"id": 41, "bytes": 41323520, "ms": 3120}], "alreadyLocal": [42], "failed": [], "notInBucket": []}
+← {"fetched": [{"id": 41, "bytes": 41323520, "ms": 3120,
+               "sha256": {"value": "52a3…9645", "source": "download", "verified": true}}],
+   "alreadyLocal": [42], "failed": [], "notInBucket": []}
 ```
 
 `failed` entries carry `error`, often one of the sentinels. When one of the originals not on this computer is over

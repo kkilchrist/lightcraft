@@ -1473,3 +1473,40 @@ fn a_smart_preview_is_used_before_anything_is_known_of_the_files() {
     assert!(r.fake.calls().is_empty(), "nor the render: {:?}", r.fake.calls());
     assert!(!r.store.is_local(&path("shoot/a.jpg")));
 }
+
+/// An object the bucket says nothing of (no provider checksum, no metadata, a name that isn't its content: one adopted
+/// where it was) has no SHA-256 until its original is downloaded whole for any reason. That download is hashed as it
+/// comes, so from then on its SHA-256 is known (`download`, verified), for that version of the object, in a later
+/// session too; nothing is downloaded or read a second time for it. An object with the provider's checksum is never
+/// hashed.
+#[test]
+fn a_whole_download_tells_the_sha256_of_an_object_the_bucket_says_nothing_of() {
+    let mut r = rig("sha256-download");
+    r.fake.put("adopt/a.dng", dng());
+    r.fake.put("adopt/p.dng", raw_with_preview(3_000_001));
+    r.fake.set_checksum("adopt/p.dng", &r.fake.sha256_of("adopt/p.dng"));
+    let added = add(&mut r.s, &["adopt/a.dng", "adopt/p.dng"]);
+    let ids: Vec<u64> = added["imported"].as_array().unwrap().iter().filter_map(Value::as_u64).collect();
+    assert_eq!(sha256_status(&mut r.s, &ids)[0]["sha256"], Value::Null, "nothing says it yet");
+    assert_eq!(r.fake.whole_downloads(), 0);
+
+    let fetched = r.s.execute("bucket.fetch", &json!({"ids": ids, "wait": true})).unwrap();
+    let want = json!({"value": r.fake.sha256_of("adopt/a.dng"), "source": "download", "verified": true});
+    assert_eq!(fetched["fetched"][0]["sha256"], want, "{fetched}");
+    assert_eq!(fetched["fetched"][1]["sha256"]["source"], "provider", "{fetched}");
+    assert_eq!(fetched["smartPreviews"]["hashed"][0], ids[0], "{fetched}");
+    let after = sha256_status(&mut r.s, &ids);
+    assert_eq!((&after[0]["sha256"], after[1]["sha256"]["source"].as_str()), (&want, Some("provider")), "{after:?}");
+    // one download each, hashed in its stream only where nothing was known; no second request for the hash
+    assert_eq!((r.fake.whole_downloads(), r.fake.hashed_downloads.load(Ordering::Relaxed)), (2, 1), "{:?}", r.fake.calls());
+
+    // asked of the bucket again (the same version): kept; and in a later session
+    r.s.execute("bucket.evict", &json!({})).unwrap();
+    r.store.forget_probed(&[path("adopt/a.dng")]);
+    let loader = r.s.media.preview_loader.clone().unwrap();
+    crate::memory::in_background(|| loader(&path("adopt/a.dng"), 256)).expect("read by ranges");
+    assert_eq!(sha256_status(&mut r.s, &ids)[0]["sha256"], want);
+    r.store.flush_objects();
+    let (_s, store) = reopened(&r);
+    assert_eq!(store.sha256_of(&path("adopt/a.dng")).0.map(|s| s.json()), Some(want));
+}

@@ -71,13 +71,15 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// An object's SHA-256 as its bucket holds it: nobody on this computer hashed the object to get it.
+/// An object's SHA-256: as its bucket holds it (nobody on this computer hashed the object to get it), or, for an
+/// object the bucket says nothing of, as this computer found it while downloading the object whole.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sha256Info {
     /// Lower-case hex.
     pub value: String,
-    /// Who says so: the provider (its own checksum of the whole object), or the object's writer (its
-    /// `content-sha256` metadata, or its name in the uploader's layout).
+    /// Who says so: the provider (its own checksum of the whole object), this computer (`download`: hashed as the
+    /// whole object came), or the object's writer (its `content-sha256` metadata, or its name in the uploader's
+    /// layout).
     pub source: Sha256Source,
     /// Known to be the content: always for the provider's; for a writer's word, once a download of the whole object
     /// was hashed as it came and agreed (or this computer uploaded the object and verified it).
@@ -670,6 +672,9 @@ impl BucketStore {
                 info.sha256_refuted = before.sha256_refuted;
             } else if let (Some(now), Some(was)) = (&mut info.sha256, &before.sha256) {
                 now.verified |= was.verified && was.value == now.value;
+            } else if info.sha256.is_none() && before.sha256.as_ref().is_some_and(|s| s.source == Sha256Source::Download) {
+                // (the bucket says nothing of it: what a whole download of this same version was hashed to stays)
+                info.sha256 = before.sha256;
             }
         }
         info
@@ -1215,6 +1220,14 @@ impl BucketStore {
                 info.sha256_warning = Some(refuted_text(said.source));
                 info.sha256_refuted = Some(said.value);
             }
+        }
+        if let Some(body) = &meta.body_sha256
+            && info.sha256.is_none()
+            && info.sha256_refuted.is_none()
+        {
+            // the bucket says nothing of what it holds: the whole object was hashed as it came, so its SHA-256 is known
+            // from here on, for this version (ETag) of it
+            info.sha256 = Some(Sha256Info { value: body.to_ascii_lowercase(), source: Sha256Source::Download, verified: true });
         }
         self.learn(&remote, &l.key, info);
         self.flush_objects_if_due();

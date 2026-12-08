@@ -23,6 +23,8 @@ pub const METADATA_SHA256: &str = "content-sha256";
 pub enum Sha256Source {
     /// The service computed it over the whole object.
     Provider,
+    /// This computer hashed the whole object as it downloaded it.
+    Download,
     /// The object's `content-sha256` metadata: its writer's word.
     Metadata,
     /// The object's name: its writer's word.
@@ -33,13 +35,14 @@ impl Sha256Source {
     pub fn name(self) -> &'static str {
         match self {
             Sha256Source::Provider => "provider",
+            Sha256Source::Download => "download",
             Sha256Source::Metadata => "metadata",
             Sha256Source::Name => "name",
         }
     }
 
     pub fn parse(s: &str) -> Option<Sha256Source> {
-        [Sha256Source::Provider, Sha256Source::Metadata, Sha256Source::Name].into_iter().find(|v| v.name() == s)
+        [Sha256Source::Provider, Sha256Source::Download, Sha256Source::Metadata, Sha256Source::Name].into_iter().find(|v| v.name() == s)
     }
 }
 

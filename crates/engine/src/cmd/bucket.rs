@@ -705,7 +705,9 @@ impl BucketFetch {
             match self.store.fetch(path) {
                 Ok((file, _lease)) => {
                     let bytes = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
-                    self.fetched.push(json!({"id": id.0, "bytes": bytes, "ms": start.elapsed().as_millis() as u64}));
+                    // (its SHA-256 as now known: the bucket's own, else what this download was hashed to)
+                    let sha256 = self.store.sha256_of(path).0.map(|s| s.json());
+                    self.fetched.push(json!({"id": id.0, "bytes": bytes, "ms": start.elapsed().as_millis() as u64, "sha256": sha256}));
                 }
                 Err(e) => self.failed.push(json!({"id": id.0, "error": e})),
             }
@@ -1473,7 +1475,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Photos from a Bucket",
             [],
             None,
-            "{ref, keys?: [object key], prefix?: default the reference's prefix, recursive?: false, preset?: presetId, keywords?: [..], allowDownloads?: bool} — adds the named objects (else the photo objects under prefix, one level unless recursive, at most 10000) as photos at bucket://<ref>/<key>, in place (import mode add: duplicates by path skipped, presets and keywords applied, one undo step), each described from part of it where possible (ranged reads, done first for every object): `header` (HEIF boxes) or `planned` (a raw's headers), else `whole` (the original downloaded into the cache). Without allowDownloads: true, when the objects that need a whole download add up to more than one action downloads without asking (bucket.cache maxUnpromptedDownloadPerFolderMb, default 1024 MB) none of them is downloaded or added; else the ones larger than a single file may be (maxUnpromptedDownloadPerFileMb, default 250 MB) aren't: they come back in needsDownload and the rest is added; activity row bucketAdd (count and bytes read so far, cancellable) → {imported: [id], duplicates: [{path, existing, reason}], restored: [id], failed: [{path, location, error}], files: [{key, path, location, id | null, route: header|planned|whole|null, bytes: fetched | null, size | null, sha256: {value, source: provider|metadata|name, verified: bool}|null, sha256Warning?}], routes: {header|planned|whole: {files, bytes, objectBytes}}, needsDownload: {files: [{key, size}], bytes, limit: perFile|perFolder|null} (left out, and the limit that did it: call again with these keys and allowDownloads: true), cancelled: bool}",
+            "{ref, keys?: [object key], prefix?: default the reference's prefix, recursive?: false, preset?: presetId, keywords?: [..], allowDownloads?: bool} — adds the named objects (else the photo objects under prefix, one level unless recursive, at most 10000) as photos at bucket://<ref>/<key>, in place (import mode add: duplicates by path skipped, presets and keywords applied, one undo step), each described from part of it where possible (ranged reads, done first for every object): `header` (HEIF boxes) or `planned` (a raw's headers), else `whole` (the original downloaded into the cache). Without allowDownloads: true, when the objects that need a whole download add up to more than one action downloads without asking (bucket.cache maxUnpromptedDownloadPerFolderMb, default 1024 MB) none of them is downloaded or added; else the ones larger than a single file may be (maxUnpromptedDownloadPerFileMb, default 250 MB) aren't: they come back in needsDownload and the rest is added; activity row bucketAdd (count and bytes read so far, cancellable) → {imported: [id], duplicates: [{path, existing, reason}], restored: [id], failed: [{path, location, error}], files: [{key, path, location, id | null, route: header|planned|whole|null, bytes: fetched | null, size | null, sha256: {value, source: provider|download|metadata|name, verified: bool}|null, sha256Warning?}], routes: {header|planned|whole: {files, bytes, objectBytes}}, needsDownload: {files: [{key, size}], bytes, limit: perFile|perFolder|null} (left out, and the limit that did it: call again with these keys and allowDownloads: true), cancelled: bool}",
             has_bucket,
             add
         ),
@@ -1500,7 +1502,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Bucket Status of Photos",
             [],
             None,
-            "{ids?: default the selection} → {photos: [{id, path, location: s3://bucket/key, ref, key, state: local|remote|downloading|pendingUpload|uploading|unreachable, done?, total? (downloading, uploading: bytes), smartPreview: bool, sha256: {value, source: provider|metadata|name, verified: bool}|null (what the bucket holds of the object's SHA-256, as known here: no request), sha256Warning?}], notInBucket: [id]} — answered from memory and the smart previews folder: no request to the bucket",
+            "{ids?: default the selection} → {photos: [{id, path, location: s3://bucket/key, ref, key, state: local|remote|downloading|pendingUpload|uploading|unreachable, done?, total? (downloading, uploading: bytes), smartPreview: bool, sha256: {value, source: provider|download|metadata|name, verified: bool}|null (what the bucket holds of the object's SHA-256, as known here: no request), sha256Warning?}], notInBucket: [id]} — answered from memory and the smart previews folder: no request to the bucket",
             has_bucket,
             status
         ),
@@ -1509,7 +1511,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Download Originals",
             [],
             None,
-            "{ids?: default the selection, allowDownloads?: bool} — downloads the originals of the photos in a bucket into the local cache now, one after another (each with an activity row bucketDownload in bytes, cancellable; an outer row bucketFetch counts photos); waits until done. When one of those not on this computer is larger than a single file downloaded without asking (bucket.cache maxUnpromptedDownloadPerFileMb, default 250 MB), or several add up to more than one action downloads so (maxUnpromptedDownloadPerFolderMb, default 1024 MB), and allowDownloads isn't true, nothing is downloaded and the error is `bucket.fetch: the originals need to be downloaded in full first: confirm the download (N originals, B bytes, limit perFile|perFolder)` → {fetched: [{id, bytes, ms}], alreadyLocal: [id], failed: [{id, error}], notInBucket: [id]}",
+            "{ids?: default the selection, allowDownloads?: bool} — downloads the originals of the photos in a bucket into the local cache now, one after another (each with an activity row bucketDownload in bytes, cancellable; an outer row bucketFetch counts photos); waits until done. When one of those not on this computer is larger than a single file downloaded without asking (bucket.cache maxUnpromptedDownloadPerFileMb, default 250 MB), or several add up to more than one action downloads so (maxUnpromptedDownloadPerFolderMb, default 1024 MB), and allowDownloads isn't true, nothing is downloaded and the error is `bucket.fetch: the originals need to be downloaded in full first: confirm the download (N originals, B bytes, limit perFile|perFolder)` → {fetched: [{id, bytes, ms, sha256: {value, source, verified}|null (as bucket.status; `download`: hashed as this download came, for an object the bucket says nothing of)}], alreadyLocal: [id], failed: [{id, error}], notInBucket: [id]}",
             has_bucket,
             fetch
         ),
