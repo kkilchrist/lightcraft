@@ -134,7 +134,9 @@ fn import_to_bucket_is_a_modal_dialog_with_named_controls_the_keyboard_in_it_and
     let controls = named_controls(&h);
     assert!(controls.iter().all(|(_, name)| !name.trim().is_empty()), "every control is named: {controls:?}");
     assert!(controls.iter().any(|(r, n)| *r == Role::ComboBox && n.starts_with("Bucket")), "the bucket choice: {controls:?}");
-    assert!(controls.iter().any(|(r, n)| *r == Role::CheckBox && n.starts_with("Build Smart Previews")), "{controls:?}");
+    // (no Smart Preview choice: they are made by themselves from the files being imported)
+    assert!(controls.iter().all(|(r, _)| *r != Role::CheckBox), "{controls:?}");
+    assert!(controls.iter().any(|(r, n)| *r == Role::Button && n.starts_with("Import")), "{controls:?}");
     // Escape in the field leaves it, and closes the dialog
     for _ in 0..2 {
         if h.state().ui.dialog.is_some() {
