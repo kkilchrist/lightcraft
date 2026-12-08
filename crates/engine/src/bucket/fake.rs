@@ -52,6 +52,8 @@ pub struct FakeBucket {
     pub put_checksums: Mutex<Vec<(String, bool)>>,
     /// Whole downloads that were asked to hash what they wrote.
     pub hashed_downloads: std::sync::atomic::AtomicUsize,
+    /// Sizes the bucket says some objects have, whatever bytes the fake holds ([`FakeBucket::claim_size`]).
+    claimed_sizes: Mutex<BTreeMap<String, u64>>,
 }
 
 impl FakeBucket {
@@ -69,6 +71,16 @@ impl FakeBucket {
     }
 
     /// Say that the provider's own SHA-256 of `key` is `sha256` (hex), as `HEAD` and `GET` then report.
+    /// From now on a listing and a `HEAD` say `key` is `size` bytes (a large original, without the fake holding
+    /// that many bytes). For tests of what is asked before a download: one is not made of it.
+    pub fn claim_size(&self, key: &str, size: u64) {
+        self.claimed_sizes.lock().unwrap_or_else(PoisonError::into_inner).insert(key.to_string(), size);
+    }
+
+    fn size_said(&self, key: &str, bytes: usize) -> u64 {
+        self.claimed_sizes.lock().unwrap_or_else(PoisonError::into_inner).get(key).copied().unwrap_or(bytes as u64)
+    }
+
     /// The object is gone from the bucket.
     pub fn remove(&self, key: &str) {
         self.objects.lock().unwrap_or_else(PoisonError::into_inner).remove(key);
@@ -147,7 +159,7 @@ impl FakeBucket {
 
     fn meta(&self, key: &str) -> Option<ObjectMeta> {
         self.objects.lock().unwrap_or_else(PoisonError::into_inner).get(key).map(|(b, e)| ObjectMeta {
-            size: b.len() as u64,
+            size: self.size_said(key, b.len()),
             etag: e.clone(),
             last_modified: None,
             content_type: None,
@@ -179,7 +191,7 @@ impl ObjectStore for FakeBucket {
                 }
                 continue;
             }
-            page.objects.push(ObjectSummary { key: k.clone(), size: b.len() as u64, etag: e.clone(), last_modified: None });
+            page.objects.push(ObjectSummary { key: k.clone(), size: self.size_said(k, b.len()), etag: e.clone(), last_modified: None });
         }
         Ok(page)
     }

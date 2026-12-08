@@ -528,6 +528,66 @@ fn text_that_holds_a_refusal_asks_nothing() {
     assert_eq!(crate::bucket::confirm_need("app.export", &bad), None, "another kind of error is never a refusal");
 }
 
+/// Opening a photo in the loupe with the limits as this computer has them by default (nothing set, nothing agreed
+/// to beforehand): a small original downloads by itself, nobody is asked, and the photo renders; one larger than the
+/// default per-file limit isn't downloaded, and its Download Original asks first, naming that limit.
+#[test]
+fn the_loupe_downloads_a_small_original_and_asks_for_a_large_one_by_default() {
+    let mut r = rig("loupe-default", &["a.png", "b.png"], &["a.png", "b.png"], false);
+    let (per_file, per_folder) = r.store.max_unprompted_download();
+    let default = lightcraft_engine::bucket::MAX_UNPROMPTED_DOWNLOAD_PER_FILE;
+    assert_eq!(per_file, default, "the default limits: {per_file} {per_folder}");
+    let at = |key: &str| lightcraft_engine::bucket::Location::new("main", key).to_path();
+    let by_key = |r: &Rig, key: &str| {
+        let path = at(key);
+        photos(&r.h)
+            .into_iter()
+            .find(|id| r.h.app.session.catalog.photo(*id).is_some_and(|p| crate::bucket::path_of(p) == Some(path.as_str())))
+            .unwrap()
+    };
+    let (small, large) = (by_key(&r, "a.png"), by_key(&r, "b.png"));
+    // (b.png is said to be larger than the limit: a listing tells this computer so, as browsing its folder does)
+    r.fake.claim_size("b.png", default + 1);
+    let listed = r.h.request("engine.execute", json!({"command": "bucket.list", "params": {"ref": "main"}}), T);
+    assert_eq!(listed["ok"], true, "{listed}");
+    assert!(matches!(state(&r, small), BucketState::Remote) && matches!(state(&r, large), BucketState::Remote));
+
+    // the small one, open in the loupe with no picture of it kept: downloaded, no question
+    let before = r.fake.whole_downloads();
+    run(&mut r.h, "library.select", json!({"ids": [small.0]}));
+    r.h.app.ui.view = crate::state::ViewMode::Detail;
+    run(&mut r.h, "library.clearPreviews", json!({}));
+    let shown = r.h.step_until(T, |h| {
+        !h.busy() && h.app.renderer.failure_of(Slot::Main, small).is_none() && h.app.session.bucket.as_ref().is_some_and(|b| b.is_local(&at("a.png")))
+    });
+    assert!(shown, "{:?} {:?}", r.h.app.renderer.failure_of(Slot::Main, small), r.fake.calls());
+    assert_eq!(state(&r, small), BucketState::Local);
+    assert!(r.fake.whole_downloads() > before && r.h.app.ui.dialog.is_none(), "downloaded without asking: {:?}", r.h.app.ui.dialog);
+
+    // the large one: not downloaded; the pill's Download Original asks, and names the per-file limit
+    let before = r.fake.whole_downloads();
+    run(&mut r.h, "library.select", json!({"ids": [large.0]}));
+    let refused = r.h.step_until(T, |h| {
+        has(h, "loupe:bucket") && h.app.renderer.failure_of(Slot::Main, large).is_some_and(|e| lightcraft_engine::bucket::confirm_of(e).is_some())
+    });
+    assert!(refused, "{:?}", r.h.app.renderer.failure_of(Slot::Main, large));
+    assert!(r.h.settle(T));
+    assert_eq!(r.fake.whole_downloads(), before, "not downloaded: {:?}", r.fake.calls());
+    assert!(r.h.app.ui.dialog.is_none(), "opening a photo doesn't open a dialog by itself");
+    click(&mut r.h, "loupe:bucket");
+    match &r.h.app.ui.dialog {
+        Some(crate::state::Dialog::ConfirmDownloads { files, bytes, limit, .. }) => {
+            assert_eq!((*files, *bytes, *limit), (1, default + 1, lightcraft_engine::bucket::DownloadLimit::PerFile));
+        }
+        other => panic!("the question: {other:?}"),
+    }
+    let cancelled = r.h.request("ui.dialog.cancel", json!({}), T);
+    assert_eq!(cancelled["ok"], true, "{cancelled}");
+    assert!(r.h.settle(T));
+    assert_eq!(r.fake.whole_downloads(), before, "{:?}", r.fake.calls());
+    assert_eq!(state(&r, large), BucketState::Remote);
+}
+
 /// A photo opened in the loupe whose original is larger than this computer downloads without asking isn't
 /// downloaded: the pill says its size, and its Download Original asks first.
 #[test]
