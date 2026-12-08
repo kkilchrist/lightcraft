@@ -192,20 +192,30 @@ size in ranges; an interactive reader that asks for half of it or more gets the 
 
 What the bucket says of an object (its size, ETag and modification time, from a listing, a `HEAD` or a download,
 and its SHA-256 where the bucket holds one: [below](#where-a-photos-sha-256-comes-from)) is
-kept for the session and on this computer: `objects.json` in the folder of the cache of originals, by reference id
-and key, never in a library. A later session reads a photo's ranges without asking for its size first.
+kept for the session and on this computer: `objects.json` in the folder of the cache of originals, by reference id,
+bucket and key, never in a library. A later session reads a photo's ranges without asking for its size first.
 
 - It is only a hint. A ranged read asks for the version kept (`If-Match`); when the bucket refuses (the object was
   replaced), the entry is dropped, the bucket is asked once what the object is now (`HEAD`), and the read is made
-  again. An entry is used only while its reference names the same provider, endpoint and bucket; an object with no
-  ETag is not kept.
-- It is written when an add, a listing or a thumbnail pass ends, and otherwise at most every 5 seconds, never on
-  the window's thread: under `index.lock` the file is read again and merged (the entry seen last wins), then
-  replaced atomically, so two processes sharing the folder keep each other's entries.
-- A file that is missing or doesn't read is an empty index (the next write replaces it). At most 200,000 entries
-  are kept, the ones seen longest ago dropped first.
-- On the window's thread, where no request is sent, sizes kept here are what the sum of a download is made from
-  (below).
+  again. An object with no ETag is not kept.
+- Entries are kept per reference id and bucket (provider, endpoint, bucket name). Two libraries on one computer
+  that use the same reference id for different buckets each have their own section: neither reads the other's
+  entries, and neither clears them. (A file from before this, with one section per id, still reads.)
+- It is written only when something in it changed (saying again what is known is not a change): when an add, a
+  listing or a thumbnail pass ends, and otherwise at most every 5 seconds, never on the window's thread. Under
+  `index.lock` the file is read again and merged (the entry seen last wins), then replaced atomically, so two
+  processes sharing the folder keep each other's entries. While an add learns new objects the whole file is
+  written again at that pace.
+- An entry that is dropped (its object changed or is gone) leaves the time it was dropped, in the file and in
+  memory, for 7 days. An older picture of the index never puts it back: not a write that read the file before
+  the drop and is taken in after it, not another process that still holds the entry as it saw it before. A write's
+  result is merged into what is in memory, never put in its place.
+- The file is not read where a library opens (in the window, its thread): a worker reads it, and until it has, a
+  size comes from the catalog and a read asks the bucket. A file that is missing or doesn't read is an empty index
+  (the next write replaces it), and so is one over 256 MB, which is never parsed (said in the log). At most
+  200,000 entries are kept, the ones seen longest ago dropped first.
+- On the window's thread, where no request is sent, sizes kept here are what the sum of a download is made from,
+  then the catalog's (below).
 
 ### Where a photo's SHA-256 comes from
 

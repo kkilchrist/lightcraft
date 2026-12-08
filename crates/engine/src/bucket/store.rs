@@ -67,6 +67,14 @@ fn refuted_text(source: Sha256Source) -> String {
     format!("the SHA-256 its {} gives isn't its content (hashed as it was downloaded): not used", source.name())
 }
 
+/// Read the object index's file, if it hasn't been ([`super::objects::ObjectIndex::open`] reads nothing). Off the
+/// window's thread; the index isn't held while the file is read.
+fn load_index(index: &Mutex<super::objects::ObjectIndex>) {
+    let Some(dir) = lock(index).to_load() else { return };
+    let disk = super::objects::read_file(&dir);
+    lock(index).loaded(&dir, disk);
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -368,7 +376,7 @@ pub struct BucketStore {
     /// ([`BucketStore::share_ranges`]).
     shared: Mutex<HashMap<String, SharedBlocks>>,
     /// This computer's object index ([`super::objects`]): what earlier sessions learned of the objects.
-    index: Mutex<super::objects::ObjectIndex>,
+    index: Arc<Mutex<super::objects::ObjectIndex>>,
     /// The paths whose kept entry turned out to be of an older version while they were being read, and was replaced
     /// by what the bucket says now: the read is worth one more try ([`BucketStore::take_refreshed`]).
     refreshed: Mutex<std::collections::HashSet<String>>,
@@ -550,7 +558,7 @@ impl BucketStore {
             probed: Mutex::new(HashMap::new()),
             read_bytes: AtomicU64::new(0),
             shared: Mutex::new(HashMap::new()),
-            index: Mutex::new(super::objects::ObjectIndex::default()),
+            index: Arc::new(Mutex::new(super::objects::ObjectIndex::default())),
             refreshed: Mutex::new(std::collections::HashSet::new()),
         }
     }
@@ -618,6 +626,18 @@ impl BucketStore {
         drop(c);
         if let Some(d) = used {
             lock(&self.index).open(&d);
+            // The index file (up to hundreds of MB) is never read or parsed on the window's thread, where a library
+            // opens: there a worker reads it, and until it has, a size not known here comes from the catalog
+            // ([`Self::download_need`]) and a read asks the bucket.
+            if super::on_window_thread() {
+                let index = self.index.clone();
+                let started = std::thread::Builder::new().name("lc-bucket-objects".into()).spawn(move || load_index(&index));
+                if let Err(e) = started {
+                    log::warn!("bucket cache: the object index is read later ({e})");
+                }
+            } else {
+                load_index(&self.index);
+            }
         }
         self.save_cache();
     }
@@ -721,6 +741,9 @@ impl BucketStore {
     /// Write this computer's object index now, when something in it changed: after an add, a listing, a download.
     /// The file work is done without the index's lock.
     pub fn flush_objects(&self) {
+        if !super::on_window_thread() {
+            load_index(&self.index);
+        }
         let plan = lock(&self.index).begin_write();
         if let Some(plan) = plan {
             let done = plan.run();
