@@ -1348,11 +1348,20 @@ impl BucketStore {
     /// for the import that follows (it takes each once; [`Self::forget_probed`] drops what it left). The paths that
     /// could not be described so and aren't on this computer: their import needs the whole original. Nothing is
     /// downloaded whole here (a small file, which a reader would otherwise fetch in one piece, is one of those).
+    /// Second, the paths whose read failed (the bucket couldn't be reached), with why: nothing is known of them, so
+    /// they are neither described nor counted in what a download would take, and the caller leaves them out of the
+    /// import (its reader would otherwise fetch each whole once the bucket answers again, outside any total).
     /// `progress` is told how many are done.
-    pub fn probe_ahead(self: &Arc<Self>, paths: &[String], cancel: &AtomicBool, progress: &(dyn Fn(usize) + Sync)) -> Vec<String> {
+    pub fn probe_ahead(
+        self: &Arc<Self>,
+        paths: &[String],
+        cancel: &AtomicBool,
+        progress: &(dyn Fn(usize) + Sync),
+    ) -> (Vec<String>, Vec<(String, String)>) {
         let next = std::sync::atomic::AtomicUsize::new(0);
         let done = std::sync::atomic::AtomicUsize::new(0);
         let whole: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
+        let failed: Mutex<Vec<(usize, String, String)>> = Mutex::new(Vec::new());
         std::thread::scope(|sc| {
             for _ in 0..PROBES_AHEAD.min(paths.len()) {
                 sc.spawn(|| {
@@ -1367,8 +1376,8 @@ impl BucketStore {
                             Some(Ok(info)) => {
                                 lock(&self.probed).insert(path.clone(), info);
                             }
-                            // (a failure is the import's to report: it asks again)
-                            Some(Err(_)) => {}
+                            Some(Err(_)) if self.is_local(path) => {}
+                            Some(Err(e)) => lock(&failed).push((i, path.clone(), e)),
                             None if self.is_local(path) => {}
                             None => lock(&whole).push((i, path.clone())),
                         }
@@ -1379,7 +1388,9 @@ impl BucketStore {
         });
         let mut whole = whole.into_inner().unwrap_or_else(PoisonError::into_inner);
         whole.sort();
-        whole.into_iter().map(|(_, p)| p).collect()
+        let mut failed = failed.into_inner().unwrap_or_else(PoisonError::into_inner);
+        failed.sort();
+        (whole.into_iter().map(|(_, p)| p).collect(), failed.into_iter().map(|(_, p, e)| (p, e)).collect())
     }
 
     /// Keep the blocks read of each of `paths` between its readers, until [`Self::release_shared`]: an add describes

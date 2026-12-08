@@ -385,6 +385,8 @@ pub struct BucketAdd {
     known: std::collections::HashSet<String>,
     /// The objects left out because they need a whole download nobody agreed to: key and size.
     needs_download: Vec<(String, Option<u64>)>,
+    /// Paths that could not be read (the bucket wasn't reachable), with why: left out of the import, and failed.
+    unread: Vec<(String, String)>,
     /// The limit that left them out.
     limit_hit: Option<crate::bucket::DownloadLimit>,
     /// The objects whose blocks are kept between this add's readers.
@@ -461,6 +463,7 @@ impl BucketAdd {
             agreed: downloads_agreed(p),
             known,
             needs_download: Vec::new(),
+            unread: Vec::new(),
             limit_hit: None,
         })
     }
@@ -498,10 +501,14 @@ impl BucketAdd {
             // (the row counts the files and says how much was read for them so far, ranged reads and downloads)
             let read0 = self.store.bytes_read();
             let read = || handle.bytes_read(self.store.bytes_read().saturating_sub(read0));
-            let whole = self.store.probe_ahead(&fresh, &self.cancel, &|done| {
+            let (whole, unread) = self.store.probe_ahead(&fresh, &self.cancel, &|done| {
                 handle.progress(done as u64, total);
                 read();
             });
+            // (nothing could be read of these: they are not handed to the import, whose reader would fetch each
+            // whole, outside the total asked about below, once the bucket answers again. They are failed)
+            let unreadable: std::collections::HashSet<String> = unread.iter().map(|(p, _)| p.clone()).collect();
+            self.unread = unread;
             // (nothing in the catalog yet: an object's size is the bucket's word, asked for here)
             let need = self.store.download_need(&whole, &|_| None);
             let mut held: std::collections::HashSet<&str> = std::collections::HashSet::new();
@@ -527,6 +534,9 @@ impl BucketAdd {
             };
             let (mut kept_keys, mut kept_paths) = (Vec::new(), Vec::new());
             for (key, path) in keys.into_iter().zip(&paths) {
+                if unreadable.contains(path) {
+                    continue;
+                }
                 if held.contains(path.as_str()) {
                     let size = need.files.iter().find(|(p, _)| p == path).and_then(|(_, n)| *n);
                     self.needs_download.push((key, size));
@@ -563,9 +573,10 @@ impl BucketAdd {
             "unknown": self.needs_download.iter().filter(|(_, size)| size.is_none()).count(),
             "limit": self.limit_hit.filter(|_| !self.needs_download.is_empty()).map(crate::bucket::DownloadLimit::name),
         });
+        let unread: Vec<Value> = self.unread.iter().map(|(path, e)| json!({"path": path, "location": store.display(path), "error": e})).collect();
         let Some(prepared) = self.import.take() else {
             self.task = None;
-            return Ok(json!({"imported": [], "duplicates": [], "failed": [], "files": [], "routes": {}, "needsDownload": needs_download}));
+            return Ok(json!({"imported": [], "duplicates": [], "failed": unread, "files": [], "routes": {}, "needsDownload": needs_download}));
         };
         let paths: Vec<String> = keys.iter().map(|k| Location::new(&self.r.id, k).to_path()).collect();
         let undo0 = s.undo.len();
@@ -573,7 +584,9 @@ impl BucketAdd {
         let cancelled = self.cancel.load(Ordering::Relaxed);
         self.task = None;
         let report = report?;
-        let failed: Vec<Value> = report.failed.iter().map(|(path, e)| json!({"path": path, "location": store.display(path), "error": e})).collect();
+        let mut failed: Vec<Value> =
+            report.failed.iter().map(|(path, e)| json!({"path": path, "location": store.display(path), "error": e})).collect();
+        failed.extend(unread);
         let report_json = super::library::import::import_batch_done(s, report, None, None)?;
         let imported: Vec<u64> = report_json["imported"].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
         let n = s.undo.len().saturating_sub(undo0);

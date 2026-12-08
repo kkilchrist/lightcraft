@@ -1717,3 +1717,27 @@ fn a_denoised_picture_follows_its_photo_when_the_hash_is_filled() {
     assert_eq!((kept.width, kept.height), (8, 6));
     assert!((kept.data[47][0] - img.data[47][0]).abs() < 1e-3, "{:?}", kept.data[47]);
 }
+
+/// An object whose description could not be read because the bucket wasn't reachable is not handed to the import:
+/// its reader would download it whole once the bucket answers again, outside what the add counted and asked about.
+/// It is left out and failed, with why; adding again when the bucket answers adds it.
+#[test]
+fn an_object_the_add_could_not_read_is_failed_not_downloaded_whole() {
+    let mut r = rig("add-unread");
+    r.store.set_backoff(Duration::ZERO);
+    r.fake.put("shoot/a.dng", dng());
+    r.fake.put("shoot/b.dng", dng());
+    r.fake.ranges_offline.store(true, Ordering::Relaxed);
+    let got = add(&mut r.s, &["shoot/a.dng", "shoot/b.dng"]);
+    assert_eq!(got["imported"], json!([]), "{got}");
+    let failed = got["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 2, "{got}");
+    assert!(failed.iter().all(|f| f["error"].as_str().is_some_and(|e| e.contains(BUCKET_OFFLINE))), "{got}");
+    assert_eq!(got["needsDownload"]["files"], json!([]), "not counted as a download to agree to either: {got}");
+    assert_eq!(r.fake.whole_downloads(), 0, "nothing was downloaded whole");
+    assert!(!r.store.is_local(&path("shoot/a.dng")) && !r.store.is_local(&path("shoot/b.dng")));
+
+    r.fake.ranges_offline.store(false, Ordering::Relaxed);
+    let got = add(&mut r.s, &["shoot/a.dng", "shoot/b.dng"]);
+    assert_eq!((got["imported"].as_array().map(Vec::len), &got["failed"]), (Some(2), &json!([])), "{got}");
+}

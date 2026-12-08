@@ -25,6 +25,8 @@ pub struct FakeBucket {
     objects: Mutex<BTreeMap<String, (Vec<u8>, String)>>,
     pub calls: Mutex<Vec<Call>>,
     pub offline: AtomicBool,
+    /// Ranged reads fail as unreachable; every other request is answered.
+    pub ranges_offline: AtomicBool,
     /// A whole-object download sends its first chunk and then waits for its cancel flag.
     pub hold_downloads: AtomicBool,
     /// An upload reports half its bytes and then waits until this is lowered or it is cancelled.
@@ -203,6 +205,9 @@ impl ObjectStore for FakeBucket {
 
     fn get_range_if_match(&self, key: &str, etag: &str, offset: u64, len: u64) -> Result<Vec<u8>, Error> {
         self.log(Call::Range { key: key.to_string(), offset, len })?;
+        if self.ranges_offline.load(Ordering::Relaxed) {
+            return Err(Error::Offline("read: connection reset".into()));
+        }
         let objects = self.objects.lock().unwrap_or_else(PoisonError::into_inner);
         let (b, e) = objects.get(key).ok_or_else(|| Error::NotFound { key: key.to_string() })?;
         if e != etag {
