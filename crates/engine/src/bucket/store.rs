@@ -14,7 +14,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::cache::{Cache, DEFAULT_LIMIT_MB, Destination, Pin};
-use super::object_store::{Connector, ObjectStore, default_connector};
+use super::object_store::{Connector, ObjectStore, ProfileConnector, default_connector, default_profile_connector};
 use super::pending::{Claim, Item, ItemLock, Kept, PendingDir, Record, Staged};
 use super::{BUCKET_CANCELLED, BUCKET_OFFLINE, BUCKET_REMOTE, BucketRef, Location};
 use crate::activity::{Activity, Cancel, Unit};
@@ -339,6 +339,9 @@ pub(crate) fn current_label() -> String {
 pub struct BucketStore {
     refs: RwLock<HashMap<String, Arc<Remote>>>,
     connector: RwLock<Connector>,
+    /// How a profile that isn't saved yet is reached ([`Self::check_profile`]). `None` once the connector was replaced
+    /// (tests: an in-memory bucket): such a store never makes a real request with typed credentials.
+    profile_connector: RwLock<Option<ProfileConnector>>,
     cache: Mutex<Cache>,
     counters: Arc<Counters>,
     activity: Activity,
@@ -529,7 +532,9 @@ impl Drop for Lease {
 impl BucketStore {
     /// A store reporting its downloads on `activity`, reaching buckets through the credentials file.
     pub fn new(activity: Activity) -> BucketStore {
-        BucketStore::with_connector(activity, default_connector())
+        let store = BucketStore::with_connector(activity, default_connector());
+        store.set_profile_connector(default_profile_connector());
+        store
     }
 
     pub fn with_connector(activity: Activity, connector: Connector) -> BucketStore {
@@ -538,6 +543,7 @@ impl BucketStore {
         BucketStore {
             refs: RwLock::new(HashMap::new()),
             connector: RwLock::new(connector),
+            profile_connector: RwLock::new(None),
             cache: Mutex::new(cache),
             counters: Arc::new(Counters::new()),
             activity,
@@ -563,9 +569,11 @@ impl BucketStore {
         }
     }
 
-    /// Replace how references are reached (tests: an in-memory bucket). Connections made before are dropped.
+    /// Replace how references are reached (tests: an in-memory bucket). Connections made before are dropped, and typed
+    /// credentials are no longer checked against a real service ([`Self::set_profile_connector`] says how instead).
     pub fn set_connector(&self, connector: Connector) {
         *self.connector.write().unwrap_or_else(PoisonError::into_inner) = connector;
+        *self.profile_connector.write().unwrap_or_else(PoisonError::into_inner) = None;
         for r in self.refs.read().unwrap_or_else(PoisonError::into_inner).values() {
             *lock(&r.client) = None;
         }
@@ -576,6 +584,12 @@ impl BucketStore {
     pub fn set_credentials_file(&self, file: PathBuf) {
         *lock(&self.credentials) = Some(file.clone());
         self.set_connector(super::object_store::connector_with_file(Some(file)));
+        self.set_profile_connector(default_profile_connector());
+    }
+
+    /// How a profile that isn't in the credentials file yet is reached ([`Self::check_profile`]).
+    pub fn set_profile_connector(&self, connector: ProfileConnector) {
+        *self.profile_connector.write().unwrap_or_else(PoisonError::into_inner) = Some(connector);
     }
 
     /// The credentials file the store reads: the one set, else [`super::credentials_path`].
@@ -933,6 +947,46 @@ impl BucketStore {
         })?;
         lock(&self.checked).insert(check_key(r), (Instant::now(), page.common_prefixes.len(), page.objects.len()));
         Ok(page)
+    }
+
+    /// Check credentials a person typed, before they are saved anywhere: one page of the listing of `profile`'s bucket
+    /// at `prefix`, with a connection of its own. The folders and objects seen. The profile is used for this one
+    /// request and kept nowhere; a refusal names the bucket as people see it and never a key.
+    pub fn check_profile(&self, profile: &lightcraft_bucket::Profile, prefix: &str) -> Result<(usize, usize), String> {
+        super::off_window_thread("a check of credentials")?;
+        let connector = self.profile_connector.read().unwrap_or_else(PoisonError::into_inner).clone();
+        let connector = connector.ok_or("this session's buckets are not reached with typed credentials")?;
+        let client = connector(profile, &self.counters).map_err(|e| sanitize(&e))?;
+        let shown = format!("{}{}/{prefix}", profile.provider.capabilities().display_scheme, profile.bucket);
+        let page = self.labelled("list", || client.list(prefix, Some('/'), None)).map_err(|e| match Failure::of(e) {
+            Failure::Offline => BUCKET_OFFLINE.to_string(),
+            f => f.text(&shown),
+        })?;
+        Ok((page.common_prefixes.len(), page.objects.len()))
+    }
+
+    /// Save `profile` (credentials a person typed, checked with [`Self::check_profile`]) in the credentials file this
+    /// store reads, as a new section named after `wanted` (`wanted-2`… when that name is taken: a section there is
+    /// never overwritten), and answer the section's name. `seen` is what the check listed for the connection `id` at
+    /// `prefix`: `bucket.connect` with the new profile then lists nothing again ([`Self::take_recent_check`]).
+    ///
+    /// A plain function on purpose, not a command: commands are logged, recorded and open to automation, and a
+    /// secret goes through none of them.
+    pub fn save_profile(
+        &self,
+        wanted: &str,
+        profile: &lightcraft_bucket::Profile,
+        id: &str,
+        prefix: &str,
+        seen: (usize, usize),
+    ) -> Result<String, String> {
+        let file = self.credentials_file().ok_or("no credentials file: set LIGHTCRAFT_BUCKET_CREDENTIALS")?;
+        let name = lightcraft_bucket::profile_name_from(wanted);
+        // (the error names the file and the profile, never a value)
+        let saved = lightcraft_bucket::save_profile(&file, &name, profile, lightcraft_bucket::IfTaken::Rename).map_err(|e| e.to_string())?;
+        let r = BucketRef { id: id.to_string(), read_profile: saved.clone(), prefix: prefix.to_string(), ..Default::default() };
+        lock(&self.checked).insert(check_key(&r), (Instant::now(), seen.0, seen.1));
+        Ok(saved)
     }
 
     /// A check of `r` ([`Self::check_reference`], with its read profile, bucket and prefix) that succeeded in the last

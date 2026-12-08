@@ -8,7 +8,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use lightcraft_bucket::{Error, ListPage, ObjectMeta, ObjectSummary, PutOptions, PutResult};
 
-use super::{BucketRef, Connector, ObjectStore};
+use super::{BucketRef, Connector, ObjectStore, ProfileConnector};
+
+/// What a listing can be made to fail with ([`FakeBucket::list_error`]): the bucket client's own error.
+pub use lightcraft_bucket::Error as ListError;
 
 /// One request the fake answered (or refused).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,6 +57,11 @@ pub struct FakeBucket {
     pub put_checksums: Mutex<Vec<(String, bool)>>,
     /// Whole downloads that were asked to hash what they wrote.
     pub hashed_downloads: std::sync::atomic::AtomicUsize,
+    /// Listings fail with this (after being logged): a key the service refuses, a bucket it doesn't have.
+    pub list_error: Mutex<Option<Error>>,
+    /// The buckets typed credentials were checked against ([`FakeBucket::profile_connector`]): provider, endpoint in
+    /// use, region and bucket. Never a key.
+    pub typed: Mutex<Vec<(String, String, String, String)>>,
     /// Sizes the bucket says some objects have, whatever bytes the fake holds ([`FakeBucket::claim_size`]).
     claimed_sizes: Mutex<BTreeMap<String, u64>>,
 }
@@ -159,6 +167,22 @@ impl FakeBucket {
         Arc::new(move |_: &BucketRef, _| Ok(me.clone() as Arc<dyn ObjectStore>))
     }
 
+    /// A connector handing out this bucket for credentials a person typed, noting where they point
+    /// ([`FakeBucket::typed`]).
+    pub fn profile_connector(self: &Arc<Self>) -> ProfileConnector {
+        let me = self.clone();
+        Arc::new(move |p: &lightcraft_bucket::Profile, _| {
+            let endpoint = p.endpoint_url().map_err(|e| e.to_string())?;
+            me.typed.lock().unwrap_or_else(PoisonError::into_inner).push((
+                p.provider.name().to_string(),
+                endpoint,
+                p.region.clone(),
+                p.bucket.clone(),
+            ));
+            Ok(me.clone() as Arc<dyn ObjectStore>)
+        })
+    }
+
     fn meta(&self, key: &str) -> Option<ObjectMeta> {
         self.objects.lock().unwrap_or_else(PoisonError::into_inner).get(key).map(|(b, e)| ObjectMeta {
             size: self.size_said(key, b.len()),
@@ -175,6 +199,9 @@ impl FakeBucket {
 impl ObjectStore for FakeBucket {
     fn list(&self, prefix: &str, delimiter: Option<char>, _continuation: Option<&str>) -> Result<ListPage, Error> {
         self.log(Call::List(prefix.to_string()))?;
+        if let Some(e) = self.list_error.lock().unwrap_or_else(PoisonError::into_inner).clone() {
+            return Err(e);
+        }
         if let Some(repeat) = *self.endless_listing.lock().unwrap_or_else(PoisonError::into_inner) {
             let n = self.pages_listed.fetch_add(1, Ordering::Relaxed);
             let common_prefixes = (0..1000).map(|i| format!("{prefix}p{n}-{i}/")).collect();

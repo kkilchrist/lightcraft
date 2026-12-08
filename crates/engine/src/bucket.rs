@@ -51,8 +51,16 @@ pub use crate::cmd::bucket::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use cache::{Destination, Pin};
+/// What a form that takes credentials from a person builds a profile with (`lightcraft-bucket`'s own).
 #[cfg(not(target_arch = "wasm32"))]
-pub use object_store::{CREDENTIALS_ENV, Connector, ObjectStore, check_against_profile, connector_with_file, credentials_path, default_connector};
+pub use lightcraft_bucket::{
+    AddressingStyle, Credentials, Profile, Provider, Secret, b2_endpoint, check_profile, r2_endpoint, typed_endpoint, valid_bucket_name,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use object_store::{
+    CREDENTIALS_ENV, Connector, ObjectStore, ProfileConnector, check_against_profile, connector_with_file, credentials_path, default_connector,
+    default_profile_connector,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use store::{
     BucketState, BucketStore, CacheReport, DownloadNeed, DownloadsAllowed, Lease, MAX_UNPROMPTED_DOWNLOAD_PER_FILE,

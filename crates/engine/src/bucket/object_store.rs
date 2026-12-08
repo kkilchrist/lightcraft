@@ -79,6 +79,19 @@ impl ObjectStore for Client {
 /// never hold a secret.
 pub type Connector = Arc<dyn Fn(&BucketRef, &Arc<Counters>) -> Result<Arc<dyn ObjectStore>, String> + Send + Sync>;
 
+/// Makes the [`ObjectStore`] of a profile that is not in the credentials file yet (credentials a person typed, to be
+/// checked before they are saved), counting its requests in the counters given. Errors are for people and never hold
+/// a secret.
+pub type ProfileConnector = Arc<dyn Fn(&lightcraft_bucket::Profile, &Arc<Counters>) -> Result<Arc<dyn ObjectStore>, String> + Send + Sync>;
+
+/// The [`ProfileConnector`] of a real session: a [`lightcraft_bucket::Client`] with default timeouts.
+pub fn default_profile_connector() -> ProfileConnector {
+    Arc::new(|profile: &lightcraft_bucket::Profile, counters: &Arc<Counters>| {
+        let client = Client::with_config(profile.clone(), lightcraft_bucket::Config::default(), counters.clone()).map_err(|e| e.to_string())?;
+        Ok(Arc::new(client) as Arc<dyn ObjectStore>)
+    })
+}
+
 /// The environment variable naming the credentials file.
 pub const CREDENTIALS_ENV: &str = "LIGHTCRAFT_BUCKET_CREDENTIALS";
 

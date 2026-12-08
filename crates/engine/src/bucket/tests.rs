@@ -668,6 +668,51 @@ fn connect_after_a_check_lists_the_bucket_once() {
     assert_eq!(r.fake.calls().len(), 1, "a check is used once");
 }
 
+/// Credentials a person typed are checked before anything is saved; saved, they are a new section under a free name
+/// with the rest of the file as it was, and `bucket.connect` with it lists nothing again. A store that reaches a test
+/// bucket never checks typed credentials against a real service, and a refusal never holds the key.
+#[test]
+fn typed_credentials_are_checked_then_saved_under_a_free_name() {
+    use lightcraft_bucket::{Credentials, Error, Profile, Provider, Secret};
+    let mut r = rig("typed");
+    let creds = r.lib.join("credentials");
+    let old = "# by hand\n[second]\nprovider = s3\nregion = us-east-1\nbucket = photos-1\nkey_id = k\nsecret = s\n";
+    std::fs::write(&creds, old).unwrap();
+    r.store.set_credentials_file(creds.clone());
+    r.store.set_connector(r.fake.connector());
+    let typed = Credentials { key_id: "TYPED-NOT-A-KEY".into(), secret: Secret::new("typed-not-a-secret") };
+    let profile = Profile::new(Provider::S3, None, "us-east-1", "photos-1", typed);
+
+    let e = r.store.check_profile(&profile, "").unwrap_err();
+    assert!(e.contains("typed credentials"), "a replaced connector is never bypassed for a real request: {e}");
+    assert!(r.fake.calls().is_empty());
+
+    r.store.set_profile_connector(r.fake.profile_connector());
+    let refusal = Error::AccessDenied { code: Some("SignatureDoesNotMatch".into()), message: Some("the signature does not match".into()) };
+    *r.fake.list_error.lock().unwrap() = Some(refusal);
+    let e = r.store.check_profile(&profile, "").unwrap_err();
+    assert!(e.contains("SignatureDoesNotMatch") && e.contains("s3://photos-1/"), "{e}");
+    assert!(!e.contains("typed-not-a-secret") && !e.contains("TYPED-NOT-A-KEY"), "{e}");
+    *r.fake.list_error.lock().unwrap() = None;
+
+    let seen = r.store.check_profile(&profile, "").unwrap();
+    assert_eq!(std::fs::read_to_string(&creds).unwrap(), old, "a check saves nothing");
+    let saved = r.store.save_profile("second", &profile, "second", "", seen).unwrap();
+    assert_eq!(saved, "second-2", "the section already there is not overwritten");
+    assert!(std::fs::read_to_string(&creds).unwrap().starts_with(old));
+    assert_eq!(lightcraft_bucket::load_profile(Some(&creds), &saved).unwrap(), profile);
+
+    r.fake.clear_calls();
+    let v = r.s.execute("bucket.connect", &json!({"id": "second", "readProfile": saved})).unwrap();
+    assert!(r.fake.calls().is_empty(), "the check stands for the listing: {:?}", r.fake.calls());
+    assert_eq!(v["reference"]["readProfile"], "second-2");
+    let prefs = std::fs::read_to_string(r.lib.join("Library").join("prefs.json")).unwrap();
+    assert!(
+        prefs.contains("second-2") && !prefs.contains("typed-not-a-secret") && !prefs.contains("TYPED-NOT-A-KEY"),
+        "the library names the profile only"
+    );
+}
+
 /// A bucket that can't be reached (or refuses, or lacks what was asked) is not the caller's parameters: its error kind
 /// isn't BadParams, and the bucket's words (the sentinel) stay whole in the message.
 #[test]
