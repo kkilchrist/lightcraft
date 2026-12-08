@@ -32,6 +32,9 @@ pub(crate) enum Where {
     UploadStopped,
     /// Not downloaded, and the bucket couldn't be reached a moment ago.
     Unreachable,
+    /// Not downloaded, and this computer has no keys for its bucket (a library opened on a second computer): Add
+    /// Keys… takes them ([`supply_keys`]).
+    NoKeys,
     /// Not downloaded, and the folder of originals waiting to upload can't be read: it may wait there.
     Unknown,
 }
@@ -45,6 +48,10 @@ pub struct BucketUi {
     pub(crate) fetching: Vec<PhotoId>,
     /// A worker is reading the originals that arrived ([`arrivals_tick`]): one at a time.
     pub(crate) arrivals_checking: bool,
+    /// When the credentials file was last looked at for the connections without keys ([`keys_tick`]), and whether
+    /// a worker is looking now.
+    pub(crate) keys_looked: Option<std::time::Instant>,
+    pub(crate) keys_looking: bool,
     /// The Connect Bucket dialog's state besides its fields.
     pub(crate) connect: crate::dialogs::connect_bucket::ConnectState,
     /// The Import to Bucket dialog's state besides its fields, and whether such an import is running.
@@ -119,6 +126,7 @@ pub(crate) fn state_of(app: &LightcraftApp, photo: &Photo) -> Option<Where> {
             },
             S::Uploading { done, total } => Where::Uploading { done, total },
             S::Unreachable => Where::Unreachable,
+            S::NoKeys => Where::NoKeys,
             S::Unknown => Where::Unknown,
         })
     }
@@ -261,6 +269,7 @@ pub(crate) fn headline(state: Where) -> String {
         Where::Uploading { done, total } if total > 0 => tr_format!("Uploading original… {done} of {total} MB", done = mb(done), total = mb(total)),
         Where::Uploading { .. } => tr("Uploading original…").to_string(),
         Where::Unreachable => tr("Bucket can't be reached").to_string(),
+        Where::NoKeys => tr("No keys for the bucket on this computer").to_string(),
         Where::Unknown => tr("Upload unknown").to_string(),
     }
 }
@@ -279,6 +288,7 @@ pub(crate) fn hint(state: Where) -> &'static str {
         }
         Where::UploadStopped => "Not in the bucket yet: the original is only on this computer. Info and Bucket Uploads say why and try again.",
         Where::Unreachable => "Photos with a Smart Preview can still be edited; LightCraft tries the bucket again shortly.",
+        Where::NoKeys => "Photos with a Smart Preview can still be edited. Add Keys… in Info or in the Buckets section takes the bucket's keys.",
         Where::Unknown => {
             "The folder of originals waiting to upload can't be read, so whether this original is in the bucket yet is unknown: it may be only in that folder. Keep the card until the folder is back."
         }
@@ -329,6 +339,8 @@ pub(crate) enum Sentinel {
     Remote,
     /// The bucket can't be reached.
     Offline,
+    /// This computer has no keys for the bucket.
+    NoKeys,
     /// The download was cancelled.
     Cancelled,
     /// More than this computer downloads without asking: how many originals and bytes.
@@ -336,11 +348,13 @@ pub(crate) enum Sentinel {
 }
 
 pub(crate) fn sentinel(error: &str) -> Option<Sentinel> {
-    use lightcraft_engine::bucket::{BUCKET_CANCELLED, BUCKET_OFFLINE, BUCKET_REMOTE};
+    use lightcraft_engine::bucket::{BUCKET_CANCELLED, BUCKET_NO_KEYS, BUCKET_OFFLINE, BUCKET_REMOTE};
     if error == BUCKET_REMOTE {
         Some(Sentinel::Remote)
     } else if error == BUCKET_OFFLINE {
         Some(Sentinel::Offline)
+    } else if error == BUCKET_NO_KEYS {
+        Some(Sentinel::NoKeys)
     } else if error == BUCKET_CANCELLED {
         Some(Sentinel::Cancelled)
     } else {
@@ -353,6 +367,7 @@ pub(crate) fn error_text(error: &str) -> String {
     match sentinel(error) {
         Some(Sentinel::Remote) => crate::i18n::tr("The original is in the bucket").to_string(),
         Some(Sentinel::Offline) => crate::i18n::tr("The bucket can't be reached").to_string(),
+        Some(Sentinel::NoKeys) => crate::i18n::tr("This computer has no keys for the bucket").to_string(),
         Some(Sentinel::Cancelled) => crate::i18n::tr("Download cancelled").to_string(),
         Some(Sentinel::Confirm { files, bytes, unknown, .. }) => downloads_question(files, bytes, unknown),
         None => error.to_string(),
@@ -591,6 +606,84 @@ pub(crate) fn arrivals_tick(app: &mut LightcraftApp) {
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn arrivals_tick(_app: &mut LightcraftApp) {}
+
+/// How often the credentials file is looked at while a connection has no keys ([`keys_tick`]).
+#[cfg(not(target_arch = "wasm32"))]
+const KEYS_LOOK_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// While a connection has no keys on this computer: look at the credentials file every couple of seconds, on a
+/// worker (its date and length; it is read only when they changed), so keys put there by hand are found without a
+/// restart. Nothing runs while every connection has its keys.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn keys_tick(app: &mut LightcraftApp, ctx: &egui::Context) {
+    let Some(store) = app.session.bucket.clone() else { return };
+    if app.ui.bucket.keys_looking || !store.any_without_keys() {
+        return;
+    }
+    if app.ui.bucket.keys_looked.is_some_and(|at| at.elapsed() < KEYS_LOOK_EVERY) {
+        ctx.request_repaint_after(KEYS_LOOK_EVERY);
+        return;
+    }
+    let done = |app: &mut LightcraftApp, ctx: &egui::Context, found: bool| {
+        app.ui.bucket.keys_looking = false;
+        app.ui.bucket.keys_looked = Some(std::time::Instant::now());
+        if found {
+            keys_arrived(app, ctx, None);
+        }
+    };
+    match crate::tasks::spawn(app, crate::i18n::tr("Looking for the bucket's keys"), None, move || store.refresh_keys(), done) {
+        Ok(()) => app.ui.bucket.keys_looking = true,
+        Err(e) => log::warn!("{e}"),
+    }
+}
+
+/// A connection's keys are on this computer now (`id`; `None`: whichever): its folders are listed again and its
+/// photos asked for again.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn keys_arrived(app: &mut LightcraftApp, ctx: &egui::Context, id: Option<&str>) {
+    crate::panels::left::forget_bucket_listings(ctx, id);
+    originals_changed(app);
+    app.renderer.retry_bucket(None);
+    app.renderer.forget(crate::render::Slot::Main);
+    ctx.request_repaint();
+}
+
+/// Why this computer has no keys for connection `id`, when it has none (from memory: found when the connection was
+/// first asked for).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn without_keys(app: &LightcraftApp, id: &str) -> Option<lightcraft_engine::bucket::KeysMissing> {
+    app.session.bucket.as_ref()?.without_keys(id)
+}
+
+/// The headline of a connection without keys: "This computer has no keys for the bucket “main”".
+pub(crate) fn no_keys_headline(id: &str) -> String {
+    crate::i18n::tr_format!("This computer has no keys for the bucket “{name}”", name = id)
+}
+
+/// Where the keys of connection `id` were looked for (a tooltip's second line: the file and the profile's name, never
+/// a value of the file).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn no_keys_detail(app: &LightcraftApp, id: &str) -> Option<String> {
+    use lightcraft_engine::bucket::NoKeys;
+    let k = without_keys(app, id)?;
+    let file = k.file.to_string_lossy().into_owned();
+    Some(match k.why {
+        NoKeys::NoFile => crate::i18n::tr_format!("There is no credentials file at {file}", file = file),
+        NoKeys::NoSection => crate::i18n::tr_format!("{file} has no profile “{profile}”", file = file, profile = k.profile),
+    })
+}
+
+/// Add Keys…: open the form that takes the keys of connection `id` (`dialog.connectBucket {reference}`).
+pub(crate) fn supply_keys(app: &mut LightcraftApp, ctx: &egui::Context, id: &str) {
+    if let Err(e) = app.run("dialog.connectBucket", serde_json::json!({"reference": id})) {
+        app.toast(ctx, e);
+    }
+}
+
+/// The connection a photo's original is under, when it is in a bucket.
+pub(crate) fn connection_of(photo: &Photo) -> Option<String> {
+    path_of(photo).and_then(ref_id)
+}
 
 /// Try the photo again now (the loupe's Try Again and Download Original): its reference is asked again at once even
 /// in its backoff, and its render is requested again: opening a photo downloads its original, with its row on the

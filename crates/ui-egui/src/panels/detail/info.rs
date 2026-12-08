@@ -387,6 +387,9 @@ pub(crate) fn bucket_pill(
             (crate::bucket::headline(state), None)
         }
         (_, Some(Sentinel::Offline)) => (crate::i18n::tr("Bucket can't be reached · Try Again").to_string(), Some(crate::i18n::tr("Try Again"))),
+        (_, Some(Sentinel::NoKeys)) => {
+            (crate::i18n::tr("No keys for the bucket on this computer · Add Keys…").to_string(), Some(crate::i18n::tr("Add Keys…")))
+        }
         (_, Some(Sentinel::Cancelled)) => {
             (crate::i18n::tr("Download cancelled · Download Original").to_string(), Some(crate::i18n::tr("Download Original")))
         }
@@ -409,6 +412,10 @@ pub(crate) fn bucket_pill(
     if action.is_some() && out.clicked() {
         if matches!(why, Some(Sentinel::Confirm { .. })) {
             crate::bucket::download(app, ui.ctx(), &[photo.id]);
+        } else if matches!(why, Some(Sentinel::NoKeys)) {
+            if let Some(id) = crate::bucket::connection_of(photo) {
+                crate::bucket::supply_keys(app, ui.ctx(), &id);
+            }
         } else {
             crate::bucket::try_again(app, photo);
         }

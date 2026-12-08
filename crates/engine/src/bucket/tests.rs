@@ -784,28 +784,33 @@ fn a_connection_without_keys_on_this_computer_says_so_once_and_asks_nothing() {
     assert_eq!(r.s.execute("bucket.references", &json!({})).unwrap()["references"][0]["keys"], "noSection");
     assert_eq!(r.store.keys_logged(), 2, "asking again logs nothing");
     assert!(r.fake.calls().is_empty(), "{:?}", r.fake.calls());
+    keys_for_the_bucket_clear_it(&mut r, &creds, &b);
+}
 
-    // keys for another bucket are refused before any request, and nothing is saved
-    let before = std::fs::read_to_string(&creds).unwrap();
+/// Keys for another bucket are refused before any request and nothing is saved; the connection's own are saved as the
+/// section it reads with, and its photos load.
+fn keys_for_the_bucket_clear_it(r: &mut Rig, creds: &Path, b: &str) {
+    let full = r.s.media.file_loader.clone().unwrap();
+    let before = std::fs::read_to_string(creds).unwrap();
     let e = r.store.save_keys(&reference(), &typed_keys("other-photos"), false).unwrap_err();
     assert!(e.contains("doesn't match") && e.contains("(bucket)"), "{e}");
     assert!(!e.contains("typed-not-a-secret") && !e.contains("TYPED-NOT-A-KEY"), "{e}");
-    assert_eq!(std::fs::read_to_string(&creds).unwrap(), before);
+    assert_eq!(std::fs::read_to_string(creds).unwrap(), before);
     assert!(r.fake.calls().is_empty(), "{:?}", r.fake.calls());
-    assert_eq!(r.store.state(&b), BucketState::NoKeys);
+    assert_eq!(r.store.state(b), BucketState::NoKeys);
 
     // the keys, saved as the section the connection reads with: the rest of the file as it was, and the photos load
     let keys = typed_keys("photos-1");
     r.store.check_profile(&keys, "").unwrap();
     r.store.save_keys(&reference(), &keys, false).unwrap();
-    let text = std::fs::read_to_string(&creds).unwrap();
+    let text = std::fs::read_to_string(creds).unwrap();
     assert!(text.starts_with(&before), "every other section is kept");
-    assert_eq!(lightcraft_bucket::load_profile(Some(&creds), "test").unwrap(), keys);
+    assert_eq!(lightcraft_bucket::load_profile(Some(creds), "test").unwrap(), keys);
     assert_eq!(r.store.without_keys("main"), None);
-    assert_eq!(r.store.state(&b), BucketState::Remote, "cleared without a restart");
+    assert_eq!(r.store.state(b), BucketState::Remote, "cleared without a restart");
     assert_eq!(r.s.execute("bucket.references", &json!({})).unwrap()["references"][0]["keys"], "present");
     // (the store reaches the test bucket through its fake connector; the file only says the keys are here)
-    full(&b, 64, RawDecode::default()).expect("loads now");
+    full(b, 64, RawDecode::default()).expect("loads now");
     assert_eq!(r.store.keys_logged(), 2);
 }
 

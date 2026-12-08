@@ -879,6 +879,7 @@ fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
         Dialog::MovePhotos { .. } => "Move Photos",
         Dialog::LightroomCatalog { .. } => "Lightroom Classic Catalog",
         Dialog::LightroomDestination { .. } => "Import Lightroom Catalog",
+        Dialog::ConnectBucket { .. } if crate::dialogs::connect_bucket::adding_keys(app).is_some() => "Add Keys",
         Dialog::ConnectBucket { .. } => "Connect Bucket",
         Dialog::DisconnectBucket { .. } => "Disconnect Bucket",
         Dialog::ConfirmDownloads { .. } => "Download Originals",

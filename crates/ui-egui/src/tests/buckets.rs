@@ -380,6 +380,253 @@ fn a_saved_profile_or_new_credentials_can_be_chosen_in_the_dialog() {
     assert!(h.app.ui.bucket.connect.typed.is_none(), "what was typed is forgotten when a saved profile is chosen instead");
 }
 
+/// The rig's library as a second computer finds it: the connection is there, and the credentials file is `creds`
+/// (`None`: there is none). No connection made yet, nothing listed, and no picture of the photos kept.
+fn on_a_second_computer(r: &mut Rig, creds: Option<&str>) {
+    let file = r.dir.join("credentials");
+    match creds {
+        Some(text) => std::fs::write(&file, text).unwrap(),
+        None => std::fs::remove_file(&file).unwrap(),
+    }
+    r.store.set_connector(r.fake.connector());
+    r.store.set_profile_connector(r.fake.profile_connector());
+    r.store.set_keys_checked(true);
+    run(&mut r.h, "library.clearPreviews", json!({}));
+    crate::panels::left::forget_bucket_listings(&r.h.view.ctx, None);
+    r.fake.clear_calls();
+    r.fake.typed.lock().unwrap().clear();
+    assert!(r.h.settle(T));
+    r.h.step();
+}
+
+/// A library opened on a computer that has no keys for its bucket: Buckets, the photo's cell, Info and the loupe say
+/// so and offer Add Keys…, nothing is asked of the bucket, and the form opens for that connection with its service
+/// and bucket set. The keys are checked, saved as the profile the connection reads with, and the photos load, with
+/// no restart; the secret is in nothing the window shows, reports or writes but the credentials file.
+#[test]
+fn a_connection_without_keys_says_so_and_takes_them_in_the_window() {
+    let mut r = rig("no-keys", &["a.png", "b.png"], &["a.png", "b.png"], false);
+    let creds = r.dir.join("credentials");
+    let ids = photos(&r.h);
+    on_a_second_computer(&mut r, None);
+    the_window_says_there_are_no_keys(&mut r, ids[0]);
+    the_form_is_set_for_the_connection(&mut r, ids[0]);
+
+    // the bucket refuses the key: said under the secret, and nothing is saved
+    let refusal = refused_by_the_service("SignatureDoesNotMatch", "The request signature we calculated does not match the signature you provided.");
+    *r.fake.list_error.lock().unwrap() = Some(refusal);
+    let h = &mut r.h;
+    h.request("ui.dialog.confirm", json!({}), T);
+    assert!(h.settle(T));
+    h.step();
+    assert!(has(h, "text:bucketSecretError"), "{:?}", h.app.ui.bucket.connect.error);
+    assert!(!creds.exists(), "a refused key is not saved");
+    let shown = dumps(h);
+    assert!(!shown.contains(TYPED_SECRET) && shown.contains("refused the credentials"), "the refusal shows, the secret doesn't");
+    assert_eq!(state(&r, ids[0]), BucketState::NoKeys);
+    the_keys_are_saved_and_the_photo_loads(&mut r, ids[0]);
+}
+
+/// Buckets, the photo's cell, Info and the loupe say this computer has no keys for the bucket, with Add Keys…, and
+/// nothing is asked of the bucket.
+fn the_window_says_there_are_no_keys(r: &mut Rig, id: PhotoId) {
+    let ids = [id];
+    // Buckets: the state under the connection, and the way on; nothing listed, nothing asked
+    assert!(has(&r.h, "source:bucketKeys:main"), "Add Keys… under the connection");
+    assert!(!has(&r.h, "source:bucketRetry:main:"), "not Try Again: the bucket was never asked");
+    assert!(r.h.painted_text().iter().any(|t| t.starts_with("No keys on this computer")), "{:?}", r.h.painted_text());
+    assert!(r.fake.calls().is_empty(), "no request without keys: {:?}", r.fake.calls());
+    assert_eq!(run(&mut r.h, "bucket.references", json!({}))["references"][0]["keys"], "noFile");
+    let status = run(&mut r.h, "bucket.status", json!({"ids": [ids[0].0]}));
+    assert_eq!(status["photos"][0]["state"], "noKeys", "{status}");
+
+    // the photo: its state, said to a screen reader, and in Info with the button
+    assert_eq!(state(r, ids[0]), BucketState::NoKeys);
+    let p = r.h.app.session.catalog.photo(ids[0]).unwrap().clone();
+    assert!(crate::panels::grid::cell_description(&r.h.app, &p).contains("no keys for the bucket on this computer"));
+    run(&mut r.h, "library.select", json!({"ids": [ids[0].0]}));
+    run(&mut r.h, "panel.info", json!({}));
+    assert!(r.h.settle(T));
+    r.h.step();
+    assert!(has(&r.h, "text:infoBucketState") && has(&r.h, "button:infoBucketAddKeys"), "Info says it, with Add Keys…");
+    assert!(!has(&r.h, "button:infoBucketDownload"), "nothing to download with");
+    let said = r.h.painted_text().join("\n");
+    assert!(said.contains("This computer has no keys for the bucket “main”"), "{said}");
+    assert!(!said.contains("os error") && !said.contains("credentials:"), "no raw error: {said}");
+
+    // the loupe: the same, on the photo
+    r.h.app.ui.view = crate::state::ViewMode::Detail;
+    let told = r.h.step_until(T, |h| {
+        h.app.renderer.failure_of(Slot::Main, ids[0]) == Some(lightcraft_engine::bucket::BUCKET_NO_KEYS) && has(h, "loupe:bucket")
+    });
+    assert!(told, "{:?}", r.h.app.renderer.failure_of(Slot::Main, ids[0]));
+    assert!(r.h.painted_text().iter().any(|t| t.contains("Add Keys…")), "{:?}", r.h.painted_text());
+    assert!(r.fake.calls().is_empty(), "still nothing asked: {:?}", r.fake.calls());
+}
+
+/// Add Keys… on the photo opens the form for its connection: the service and bucket are the connection's, the region
+/// it records is filled in, and the keys are typed.
+fn the_form_is_set_for_the_connection(r: &mut Rig, _id: PhotoId) {
+    // Add Keys…: the form for this connection, its service and bucket not asked for
+    click(&mut r.h, "loupe:bucket");
+    let h = &mut r.h;
+    assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::ConnectBucket { .. })), "the form opens");
+    assert_eq!(crate::dialogs::connect_bucket::adding_keys(&h.app).map(|b| b.id.as_str()), Some("main"));
+    for field in ["field:bucketKeyId", "field:bucketSecret", "field:bucketRegion", "text:bucketFact:bucket", "text:bucketKeysFor"] {
+        assert!(has(h, field), "{field}");
+    }
+    for field in ["field:bucketBucket", "combo:bucketProvider", "field:bucketName", "field:bucketPrefix", "button:bucketSavedProfile"] {
+        assert!(!has(h, field), "{field} is the connection's, not asked for");
+    }
+    let form = h.app.ui.bucket.connect.typed.as_ref().unwrap();
+    assert_eq!((form.bucket.as_str(), form.region.as_str()), ("photos-1", "us-east-1"), "filled from the connection");
+    assert!(h.painted_text().iter().any(|t| t.contains("s3://photos-1/")), "the bucket, read only: {:?}", h.painted_text());
+
+    type_into(h, "field:bucketKeyId", TYPED_KEY);
+    type_into(h, "field:bucketSecret", TYPED_SECRET);
+    assert!(!dumps(h).contains(TYPED_SECRET), "the secret is in nothing the window shows or reports of itself");
+}
+
+/// The bucket answers: the keys are saved as the profile the connection reads with, the photo loads with no restart,
+/// and the keys are nowhere but the credentials file.
+fn the_keys_are_saved_and_the_photo_loads(r: &mut Rig, id: PhotoId) {
+    let ids = [id];
+    let creds = r.dir.join("credentials");
+    *r.fake.list_error.lock().unwrap() = None;
+    let h = &mut r.h;
+    h.request("ui.dialog.confirm", json!({}), T);
+    assert!(h.settle(T));
+    assert!(h.app.ui.dialog.is_none(), "closed on success: {:?}", h.app.ui.bucket.connect.error);
+    assert!(h.app.ui.bucket.connect.typed.is_none(), "what was typed is gone with the dialog");
+    let saved = std::fs::read_to_string(&creds).unwrap();
+    assert!(saved.contains("[test]") && saved.contains(&format!("key_id = {TYPED_KEY}\nsecret = {TYPED_SECRET}\n")), "saved as [test]");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(std::fs::metadata(&creds).unwrap().permissions().mode() & 0o777, 0o600, "the file is its owner's alone");
+    }
+    assert_eq!(run(h, "bucket.references", json!({}))["references"][0]["keys"], "present");
+    let loaded = h.step_until(T, |h| h.app.renderer.failure_of(Slot::Main, ids[0]).is_none() && !h.busy());
+    assert!(loaded, "the photo loads without a restart: {:?}", r.h.app.renderer.failure_of(Slot::Main, ids[0]));
+    assert_ne!(state(r, ids[0]), BucketState::NoKeys);
+    r.h.app.ui.view = crate::state::ViewMode::PhotoGrid;
+    assert!(r.h.settle(T));
+    r.h.step();
+    assert!(!has(&r.h, "source:bucketKeys:main"), "Add Keys… is gone");
+    assert!(!r.h.painted_text().iter().any(|t| t.starts_with("No keys on this computer")));
+
+    // there is nothing to add now: the form isn't offered over a profile that is there
+    let again = r.h.request("engine.execute", json!({"command": "dialog.connectBucket", "params": {"reference": "main"}}), T);
+    assert_eq!(again["ok"], false, "{again}");
+    assert!(again.to_string().contains("already has a profile") && r.h.app.ui.dialog.is_none(), "{again}");
+    // the keys are nowhere else: not the library, its catalog or prefs, the cache, nor what the window reports
+    let mut elsewhere = dumps(&mut r.h);
+    files_text(&r.dir, &creds, &mut elsewhere);
+    assert!(!elsewhere.contains(TYPED_SECRET) && !elsewhere.contains(TYPED_KEY), "the keys are in the credentials file only");
+}
+
+/// A credentials file without the connection's profile is the same state; keys for another address than the
+/// connection records are refused before anything is asked of a bucket or saved; and a profile put in the file by hand
+/// is found without a restart.
+#[test]
+fn keys_must_reach_the_connections_bucket_and_a_file_edited_by_hand_is_noticed() {
+    let mut r = rig("no-keys-r2", &["a.png"], &[], false);
+    let creds = r.dir.join("credentials");
+    let endpoint = format!("https://{ACCOUNT}.r2.cloudflarestorage.com");
+    // (a second connection, to a Cloudflare R2 bucket: the library records its address)
+    r.h.app.session.bucket_refs.push(BucketRef {
+        id: "films".into(),
+        provider: "r2".into(),
+        endpoint: Some(endpoint.clone()),
+        region: Some("auto".into()),
+        bucket: "films-1".into(),
+        read_profile: "r2-read".into(),
+        ..Default::default()
+    });
+    r.h.app.session.reload_buckets();
+    let before = "# mine\n[test]\nprovider = s3\nregion = us-east-1\nbucket = photos-1\nkey_id = TEST-NOT-A-KEY\nsecret = test-not-a-secret\n";
+    on_a_second_computer(&mut r, Some(before));
+    assert!(has(&r.h, "source:bucketKeys:films"), "the connection without its profile");
+    assert!(!has(&r.h, "source:bucketKeys:main"), "the other has its keys");
+    let listed = run(&mut r.h, "bucket.references", json!({}));
+    let keys = |id: &str| listed["references"].as_array().unwrap().iter().find(|v| v["id"] == id).map(|v| v["keys"].clone());
+    assert_eq!((keys("films"), keys("main")), (Some(json!("noSection")), Some(json!("present"))), "{listed}");
+
+    click(&mut r.h, "source:bucketKeys:films");
+    let h = &mut r.h;
+    assert_eq!(crate::dialogs::connect_bucket::adding_keys(&h.app).map(|b| b.id.as_str()), Some("films"));
+    assert!(has(h, "field:bucketAccount") && !has(h, "field:bucketBucket") && !has(h, "check:bucketUploadSame"));
+    assert_eq!(h.app.ui.bucket.connect.typed.as_ref().unwrap().account, endpoint, "the address the library records");
+    type_into(h, "field:bucketKeyId", TYPED_KEY);
+    type_into(h, "field:bucketSecret", TYPED_SECRET);
+
+    // another account: not the connection's bucket, so nothing is asked and nothing saved
+    h.app.ui.bucket.connect.typed.as_mut().unwrap().account = "f".repeat(32);
+    h.request("ui.dialog.confirm", json!({}), T);
+    assert!(h.settle(T));
+    h.step();
+    assert!(has(h, "text:bucketReadError"), "{:?}", h.app.ui.bucket.connect.error);
+    assert!(h.painted_text().iter().any(|t| t.contains("isn't where the connection's bucket is")), "{:?}", h.painted_text());
+    // (the other connection lists its own folder meanwhile: what counts is that nothing was asked with what was typed)
+    assert!(r.fake.typed.lock().unwrap().is_empty(), "refused before any request");
+    assert_eq!(std::fs::read_to_string(&creds).unwrap(), before);
+    assert!(!dumps(&mut r.h).contains(TYPED_SECRET));
+
+    // the connection's own address: checked, then saved under its profile's name beside the rest of the file
+    let h = &mut r.h;
+    h.app.ui.bucket.connect.typed.as_mut().unwrap().account = endpoint.clone();
+    h.request("ui.dialog.confirm", json!({}), T);
+    assert!(h.settle(T));
+    assert!(h.app.ui.dialog.is_none(), "{:?}", h.app.ui.bucket.connect.error);
+    let after = std::fs::read_to_string(&creds).unwrap();
+    assert!(after.starts_with(before) && after.contains("[r2-read]"), "the file as it was, then the section");
+    assert_eq!(run(h, "bucket.profile", json!({"name": "r2-read"}))["endpoint"], endpoint);
+    assert_eq!(r.fake.typed.lock().unwrap().len(), 1, "checked once, with what was typed");
+    h.step();
+    assert!(!has(h, "source:bucketKeys:films"));
+
+    // the file loses the profile again, then gets it back by hand: noticed, with no restart and no dialog
+    on_a_second_computer(&mut r, Some(before));
+    assert!(has(&r.h, "source:bucketKeys:films"));
+    std::fs::write(&creds, &after).unwrap();
+    r.h.app.ui.bucket.keys_looked = None;
+    assert!(r.h.step_until(T, |h| !has(h, "source:bucketKeys:films")), "the keys are found in the file");
+    assert!(r.store.without_keys("films").is_none());
+}
+
+/// A connection a copied library brought, on a computer with neither its approval nor its keys: Connect on This
+/// Computer… opens the form for its keys, nothing is asked of the bucket before they are typed and checked, and
+/// typing them there is this computer's approval of it.
+#[test]
+fn an_unapproved_connection_without_keys_takes_them_and_is_approved_by_the_person() {
+    let mut r = rig("no-keys-approve", &["a.png"], &[], false);
+    let creds = r.dir.join("credentials");
+    r.h.app.session.bucket_unapproved = vec!["main".into()];
+    r.h.app.session.reload_buckets();
+    on_a_second_computer(&mut r, None);
+    assert!(has(&r.h, "source:bucketApprove:main"), "Connect on This Computer…");
+    assert!(r.fake.calls().is_empty(), "{:?}", r.fake.calls());
+
+    click(&mut r.h, "source:bucketApprove:main");
+    let h = &mut r.h;
+    assert_eq!(h.app.session.bucket_unapproved, ["main"], "not approved by the click: there are no keys to check it against");
+    assert_eq!(crate::dialogs::connect_bucket::adding_keys(&h.app).map(|b| b.id.as_str()), Some("main"), "the form for its keys");
+    type_into(h, "field:bucketKeyId", TYPED_KEY);
+    type_into(h, "field:bucketSecret", TYPED_SECRET);
+    assert!(r.fake.calls().is_empty() && r.fake.typed.lock().unwrap().is_empty(), "nothing asked while they are typed");
+    assert!(!creds.exists());
+
+    let h = &mut r.h;
+    h.request("ui.dialog.confirm", json!({}), T);
+    assert!(h.settle(T));
+    assert!(h.app.ui.dialog.is_none(), "{:?}", h.app.ui.bucket.connect.error);
+    assert!(h.app.session.bucket_unapproved.is_empty(), "approved by the person who typed its keys");
+    assert!(creds.exists());
+    h.step();
+    assert!(!has(h, "source:bucketApprove:main") && !has(h, "source:bucketKeys:main"));
+    assert!(has(h, "source:bucketAdd:main:") || !r.fake.calls().is_empty(), "listed once it has its keys: {:?}", r.fake.calls());
+}
+
 #[test]
 fn a_photo_in_a_bucket_has_its_badge_its_info_and_no_file_features() {
     let mut r = rig("badges", &["a.png", "b.png"], &["a.png", "b.png"], false);

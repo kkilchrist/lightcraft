@@ -385,6 +385,11 @@ pub(crate) fn failure_text(offline: bool, error: &str) -> String {
             let hint = crate::i18n::tr("LightCraft tries the bucket again shortly; Try Again in the Buckets section does it now.");
             return format!("{head}\n{hint}");
         }
+        Some(crate::bucket::Sentinel::NoKeys) => {
+            let head = crate::i18n::tr("No keys for the bucket on this computer · no preview kept");
+            let hint = crate::i18n::tr("Add Keys… in Info or in the Buckets section takes the bucket's keys.");
+            return format!("{head}\n{hint}");
+        }
         Some(_) => {
             let head = crate::i18n::tr("Original in the bucket · no preview kept");
             let hint = crate::i18n::tr("Open the photo to download its original, or build its Smart Preview.");
@@ -500,11 +505,8 @@ fn failure_mark(app: &LightcraftApp, ui: &mut egui::Ui, th: &Thumb, t: &Tokens, 
     let side = (th.rect.width().min(th.rect.height()) * 0.4).clamp(12.0, 22.0);
     let icon = Rect::from_center_size(th.rect.center(), vec2(side, side));
     // (the text colour: it stands 3:1 on every theme's placeholder, which the amber does not on the light ones)
-    let mark = if online_only(error) || crate::bucket::sentinel(error).is_some_and(|s| s != crate::bucket::Sentinel::Offline) {
-        Icon::Cloud
-    } else {
-        Icon::Warning
-    };
+    let waits = |s: crate::bucket::Sentinel| !matches!(s, crate::bucket::Sentinel::Offline | crate::bucket::Sentinel::NoKeys);
+    let mark = if online_only(error) || crate::bucket::sentinel(error).is_some_and(waits) { Icon::Cloud } else { Icon::Warning };
     paint(&clipped(ui, th), icon, mark, t.text);
     let target = icon.expand(4.0).intersect(th.rect);
     register(ui, th.surface.widget(Mark::Failed, id), target);
@@ -693,7 +695,7 @@ fn bucket_badge(ui: &mut egui::Ui, th: &Thumb, state: crate::bucket::Where, copy
         Where::Remote => paint(&p, icon, Icon::Cloud, Color32::WHITE),
         Where::Local => paint(&p, icon, Icon::Check, Color32::WHITE),
         Where::PendingUpload => paint(&p, icon, Icon::Clock, Color32::WHITE),
-        Where::Unreachable => paint(&p, icon, Icon::Warning, Color32::WHITE),
+        Where::Unreachable | Where::NoKeys => paint(&p, icon, Icon::Warning, Color32::WHITE),
         // (its own shape: an upload that stopped, the reason in its tooltip and in Info)
         Where::UploadStopped | Where::UploadWaiting | Where::Unknown => paint(&p, icon, Icon::Info, Color32::WHITE),
         Where::Downloading { done, total } | Where::Uploading { done, total } => {

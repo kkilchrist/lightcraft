@@ -10,6 +10,10 @@
 //!
 //! New credentials… (what the dialog shows when this computer has no profile yet) takes the keys in the dialog instead
 //! ([`typed`]): they are checked the same way and saved as a new profile once the bucket answers.
+//!
+//! Add Keys… (`dialog.connectBucket {reference}`) is the same form for a connection the library already has and this
+//! computer has no keys for: the service and the bucket are the connection's, and the keys are saved as the profile it
+//! reads with.
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod typed;
@@ -73,11 +77,18 @@ pub struct ConnectState {
 /// its fields filled from the params (the first profile is picked when there is only one). `newCredentials: true`
 /// (and always when this computer has no profile) shows the form that takes new credentials, for the service
 /// `provider` (`s3`, `r2`, `b2`, `other`). A key is never a parameter: it is typed into the form.
+///
+/// `dialog.connectBucket {reference}`: the form that takes the keys of connection `reference`, which this computer
+/// has none for ([`typed::Typed::for_reference`]); refused when its profile is on this computer already.
 pub(crate) fn open(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     if !crate::bucket::reads_buckets(app) {
         return Err(crate::i18n::tr("This window doesn't read buckets").to_string());
     }
     let refs = app.run("bucket.references", json!({}))?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(id) = p.get("reference").and_then(Value::as_str) {
+        return open_for(app, id, refs);
+    }
     let profiles: Vec<String> =
         refs["profiles"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
     let text = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_string);
@@ -103,6 +114,46 @@ pub(crate) fn open(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> 
         prefix: text("prefix").unwrap_or_default(),
     });
     Ok(json!({"profiles": profiles, "newCredentials": typing(app)}))
+}
+
+/// Open the form that takes the keys of connection `id` (Add Keys…).
+#[cfg(not(target_arch = "wasm32"))]
+fn open_for(app: &mut LightcraftApp, id: &str, refs: Value) -> Result<Value, String> {
+    use crate::i18n::tr_format;
+    let r = app.session.bucket_refs.iter().find(|r| r.id == id).cloned();
+    let r = r.ok_or_else(|| tr_format!("This library has no bucket connected as “{name}”", name = id))?;
+    let form = typed::Typed::for_reference(&r)
+        .ok_or_else(|| tr_format!("The connection “{name}” doesn't say which service its bucket is with", name = id))?;
+    let listed = &refs["references"].as_array().and_then(|a| a.iter().find(|v| v["id"] == id)).map(|v| v["keys"].clone());
+    if listed.as_ref().is_some_and(|k| k == "present") {
+        let file = refs["credentialsFile"].as_str().unwrap_or_default().to_string();
+        return Err(tr_format!(
+            "This computer already has a profile “{profile}” in {file}: there are no keys to add. Edit the file to change it.",
+            profile = r.read_profile,
+            file = file
+        ));
+    }
+    app.ui.bucket.connect = ConnectState { refs, token: app.ui.bucket.connect.token + 1, typed: Some(form), ..Default::default() };
+    app.ui.dialog = Some(Dialog::ConnectBucket {
+        name: r.id.clone(),
+        read_profile: r.read_profile.clone(),
+        write_profile: r.write_profile.clone().unwrap_or_default(),
+        prefix: r.prefix.clone(),
+    });
+    Ok(json!({"reference": r.id, "provider": r.provider, "bucket": r.bucket, "profile": r.read_profile, "newCredentials": true}))
+}
+
+/// The connection whose keys the open form takes (Add Keys…), when it isn't making a new connection.
+pub(crate) fn adding_keys(app: &LightcraftApp) -> Option<&lightcraft_engine::bucket::BucketRef> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        app.ui.bucket.connect.typed.as_ref().and_then(|t| t.keys_for.as_ref())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = app;
+        None
+    }
 }
 
 /// Whether new credentials are being typed, instead of a saved profile being picked.
@@ -380,6 +431,13 @@ fn dim(ui: &mut egui::Ui, t: &Tokens, text: &str) {
 pub(crate) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, confirm: &mut bool, dlg: &mut Dialog) {
     let Dialog::ConnectBucket { name, read_profile, write_profile, prefix } = dlg else { return };
     let checking = app.ui.bucket.connect.checking;
+    #[cfg(not(target_arch = "wasm32"))]
+    if adding_keys(app).is_some() {
+        typed::keys_body(app, ui, t, confirm);
+        reason(ui, t, app, Field::Read, "text:bucketReadError");
+        checking_row(ui, t, checking);
+        return;
+    }
     dim(
         ui,
         t,
@@ -513,7 +571,11 @@ pub(crate) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, confi
         super::field_escape_closes(ui);
     }
     reason(ui, t, app, Field::Prefix, "text:bucketPrefixError");
+    checking_row(ui, t, checking);
+}
 
+/// "Checking the bucket…", while Connect's check runs.
+fn checking_row(ui: &mut egui::Ui, t: &Tokens, checking: bool) {
     if checking {
         ui.add_space(6.0);
         ui.horizontal(|ui| {

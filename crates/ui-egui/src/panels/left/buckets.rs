@@ -197,6 +197,9 @@ enum Meta {
     Retry { id: String, prefix: String },
     /// Approve a reference the library brought (`bucket.approve`): until then nothing is asked of its bucket.
     Approve { id: String },
+    /// Type the keys of a connection this computer has none for ([`crate::bucket::supply_keys`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    Keys { id: String },
 }
 
 fn open_key(id: &str, prefix: &str) -> egui::Id {
@@ -228,7 +231,18 @@ fn folder_rows(app: &LightcraftApp, ui: &egui::Ui, cx: &mut Ctx<'_>, r: &lightcr
     let unreachable = top && app.session.bucket.as_ref().is_some_and(|s| s.in_backoff(&r.id));
     #[cfg(target_arch = "wasm32")]
     let unreachable = false;
-    row = row.tip(if unreachable { format!("{display}\n{}", crate::i18n::tr("Bucket can't be reached")) } else { display.clone() });
+    // (no keys on this computer: known once the connection was asked for something, from memory after that)
+    #[cfg(not(target_arch = "wasm32"))]
+    let keyless = top && crate::bucket::without_keys(app, &r.id).is_some();
+    #[cfg(target_arch = "wasm32")]
+    let keyless = false;
+    row = row.tip(if keyless {
+        format!("{display}\n{}", crate::bucket::no_keys_headline(&r.id))
+    } else if unreachable {
+        format!("{display}\n{}", crate::i18n::tr("Bucket can't be reached"))
+    } else {
+        display.clone()
+    });
     cx.rows.push(row);
     cx.meta.insert(key, Meta::Folder { id: r.id.clone(), prefix: prefix.to_string(), top, display });
     if !open {
@@ -261,6 +275,20 @@ fn folder_rows(app: &LightcraftApp, ui: &egui::Ui, cx: &mut Ctx<'_>, r: &lightcr
                 .tip(crate::i18n::tr("Use this bucket on this computer with the credentials profile the library names")),
         );
         cx.meta.insert(key, Meta::Approve { id: r.id.clone() });
+        return;
+    }
+    // a connection this computer has no keys for: nothing is listed (no request) until they are added
+    #[cfg(not(target_arch = "wasm32"))]
+    if keyless {
+        note(cx, "NoKeys", crate::i18n::tr("No keys on this computer").to_string(), Some(no_keys_tip(app, &r.id)));
+        let key = format!("bucketKeys:{}", r.id);
+        cx.rows.push(
+            SideRow::new(format!("bucketKeys:{}", r.id), "plus", crate::i18n::tr("Add Keys…"))
+                .key(key.clone())
+                .depth(inner)
+                .tip(crate::i18n::tr("Type the bucket's keys: they are checked, then saved on this computer only")),
+        );
+        cx.meta.insert(key, Meta::Keys { id: r.id.clone() });
         return;
     }
     match listing(ui.ctx(), app, &r.id, prefix) {
@@ -407,6 +435,8 @@ fn apply_events(
                 Some(Meta::Add { id, prefix }) => add_folder(app, ui.ctx(), id, prefix),
                 Some(Meta::Retry { id, prefix }) => retry(app, ui.ctx(), id, Some(prefix)),
                 Some(Meta::Approve { id }) => approve(app, ui.ctx(), id),
+                #[cfg(not(target_arch = "wasm32"))]
+                Some(Meta::Keys { id }) => crate::bucket::supply_keys(app, ui.ctx(), id),
                 None => {}
             },
             SideEvent::Menu { key, at } => {
@@ -419,6 +449,16 @@ fn apply_events(
     request
 }
 
+/// What the "No keys on this computer" row says on hover: the headline, then where the keys were looked for.
+#[cfg(not(target_arch = "wasm32"))]
+fn no_keys_tip(app: &LightcraftApp, id: &str) -> String {
+    let head = crate::bucket::no_keys_headline(id);
+    match crate::bucket::no_keys_detail(app, id) {
+        Some(detail) => format!("{head}\n{detail}"),
+        None => head,
+    }
+}
+
 /// Approve reference `id` on this computer (`bucket.approve`: no request), then list it. A refusal (its profile isn't
 /// in this computer's credentials file, or names another bucket) opens Connect Bucket for it, with the reason.
 fn approve(app: &mut LightcraftApp, ctx: &egui::Context, id: &str) {
@@ -429,6 +469,16 @@ fn approve(app: &mut LightcraftApp, ctx: &egui::Context, id: &str) {
             app.renderer.retry_bucket(None);
         }
         Err(e) => {
+            // this computer has no keys for it at all (a library opened on a second computer): the form that takes them
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let known = app.session.bucket_refs.iter().find(|r| r.id == id).cloned();
+                let keyless = known.zip(app.session.bucket.clone()).is_some_and(|(r, store)| store.look_for_keys(&r).is_some());
+                if keyless {
+                    crate::bucket::supply_keys(app, ctx, id);
+                    return;
+                }
+            }
             let e = e.strip_prefix("bucket.approve: ").unwrap_or(&e).to_string();
             let r = app.session.bucket_refs.iter().find(|r| r.id == id).cloned();
             let params =

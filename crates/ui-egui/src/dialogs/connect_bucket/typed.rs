@@ -7,6 +7,11 @@
 //! when the dialog closes, when a saved profile is chosen instead, and once it is saved ([`forget`]). It is never a
 //! parameter of a command (commands are logged, recorded and open to automation): the check and the save are plain
 //! functions of the session's bucket store. [`Typed`] is not part of the window's saved or reported state.
+//!
+//! Add Keys… ([`Typed::for_reference`], [`keys_body`]) is this form for a connection the library has and this computer
+//! has no keys for: the service and the bucket are the connection's, what it records of the address is filled in, and
+//! the keys are saved as the profile the connection reads with, never over one that is there. The person typing them
+//! is this computer's approval of the connection (`bucket.approve`, run once they are saved).
 
 use std::hash::{Hash as _, Hasher as _};
 
@@ -34,6 +39,8 @@ pub(crate) struct Typed {
     pub(crate) virtual_hosted: bool,
     /// The connection also uploads with these credentials.
     pub(crate) upload: bool,
+    /// Add Keys…: the connection of the library these keys are for (its service and bucket are not asked for).
+    pub(crate) keys_for: Option<lightcraft_engine::bucket::BucketRef>,
 }
 
 impl Typed {
@@ -48,7 +55,25 @@ impl Typed {
             bucket: String::new(),
             virtual_hosted: false,
             upload: false,
+            keys_for: None,
         }
+    }
+
+    /// The form for the keys of connection `r`: its service, its bucket, and what it records of where the bucket is
+    /// (S3's region, R2's address in Account ID, B2's and another server's endpoint). `None` when it names no
+    /// service LightCraft knows.
+    pub(crate) fn for_reference(r: &lightcraft_engine::bucket::BucketRef) -> Option<Typed> {
+        let mut form = Typed::new(Provider::parse(r.provider.trim())?);
+        form.bucket = r.bucket.trim().to_string();
+        form.region = r.region.clone().unwrap_or_default();
+        let endpoint = r.endpoint.clone().unwrap_or_default();
+        match form.provider {
+            Provider::R2 => form.account = endpoint,
+            Provider::B2 | Provider::Other => form.endpoint = endpoint,
+            Provider::S3 => {}
+        }
+        form.keys_for = Some(r.clone());
+        Some(form)
     }
 }
 
@@ -61,6 +86,7 @@ impl std::fmt::Debug for Typed {
             .field("region", &self.region)
             .field("bucket", &self.bucket)
             .field("upload", &self.upload)
+            .field("keys_for", &self.keys_for.as_ref().map(|r| r.id.as_str()))
             .finish_non_exhaustive()
     }
 }
@@ -291,6 +317,9 @@ pub(crate) fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
 pub(super) fn confirm(app: &mut LightcraftApp, id: &str, prefix: String) -> Result<Value, String> {
     let state = &mut app.ui.bucket.connect;
     let Some(form) = state.typed.as_mut() else { return Ok(json!({"connected": false})) };
+    if let Some(r) = form.keys_for.clone() {
+        return confirm_keys(app, r);
+    }
     let upload = form.upload;
     let profile = match form.build() {
         Ok(profile) => profile,
@@ -355,40 +384,93 @@ pub(super) fn confirm(app: &mut LightcraftApp, id: &str, prefix: String) -> Resu
     Ok(json!({"checking": true}))
 }
 
+/// Connect, in Add Keys…: check the fields and that they reach the bucket connection `r` records (the rule every
+/// connection is made under, before any request), then list the bucket with them on a worker thread. When it answers
+/// they are saved as the profile `r` reads with (never over one that is there), and the connection is approved on this
+/// computer as the library records it (`bucket.approve`: the person who typed its keys here agreed to it). A refusal
+/// stays in the dialog and nothing is saved.
+fn confirm_keys(app: &mut LightcraftApp, r: lightcraft_engine::bucket::BucketRef) -> Result<Value, String> {
+    let state = &mut app.ui.bucket.connect;
+    let Some(form) = state.typed.as_mut() else { return Ok(json!({"connected": false})) };
+    let upload = form.upload;
+    let profile = match form.build() {
+        Ok(profile) => profile,
+        Err(problems) => {
+            state.problems = problems;
+            return Ok(json!({"connected": false}));
+        }
+    };
+    if let Err(e) = lightcraft_engine::bucket::profile_matches(&r, &r.read_profile, &profile) {
+        let line =
+            crate::i18n::tr("This isn't where the connection's bucket is: check the address above against the one the library was connected with");
+        state.error = Some((Field::Read, line.to_string()));
+        state.detail = Some(e);
+        return Ok(json!({"connected": false}));
+    }
+    let Some(store) = app.session.bucket.clone() else { return Ok(json!({"connected": false})) };
+    state.checking = true;
+    state.token += 1;
+    let token = state.token;
+    let (checked, at) = (profile.clone(), r.prefix.clone());
+    let work = move || store.check_profile(&checked, &at).map(|_| ());
+    let done = move |app: &mut LightcraftApp, ctx: &egui::Context, listed: Result<(), String>| {
+        let ours = app.ui.bucket.connect.token == token && matches!(app.ui.dialog, Some(Dialog::ConnectBucket { .. }));
+        if !ours {
+            return;
+        }
+        app.ui.bucket.connect.checking = false;
+        if let Err(e) = listed {
+            app.ui.bucket.connect.error = Some(classify(&e));
+            app.ui.bucket.connect.detail = Some(e);
+            return;
+        }
+        // a plain function of the store, not a command: the secret goes from this form to the file and nowhere else
+        let saved = app.session.bucket.as_ref().ok_or_else(|| "no bucket store".to_string()).and_then(|s| s.save_keys(&r, &profile, upload));
+        if let Err(e) = saved {
+            let line = if e.contains("already has a profile") {
+                crate::i18n::tr("This computer already has a profile of that name. It was left as it is, and nothing was saved.")
+            } else {
+                crate::i18n::tr("The bucket answered, but the keys couldn't be saved on this computer")
+            };
+            app.ui.bucket.connect.error = Some((Field::Read, line.to_string()));
+            app.ui.bucket.connect.detail = Some(e);
+            return;
+        }
+        // saved: from here it is a profile like any other, and what was typed is forgotten
+        forget(app, ctx);
+        app.ui.dialog = None;
+        app.ui.sidebar.reveal(crate::sidebar::SidebarSection::Buckets);
+        match app.run("bucket.approve", json!({"ref": r.id})) {
+            Ok(v) => {
+                let shown = v["display"].as_str().unwrap_or(&r.id).to_string();
+                app.toast(ctx, crate::i18n::tr_format!("Keys added for {shown}", shown = shown));
+            }
+            Err(e) => {
+                let e = e.strip_prefix("bucket.approve: ").unwrap_or(&e).to_string();
+                app.toast(ctx, crate::i18n::tr_format!("The keys were saved, but the bucket can't be used on this computer yet: {e}", e = e));
+            }
+        }
+        crate::bucket::keys_arrived(app, ctx, Some(&r.id));
+    };
+    if let Err(e) = crate::tasks::spawn(app, crate::i18n::tr("Checking the bucket"), None, work, done) {
+        app.ui.bucket.connect.checking = false;
+        app.ui.bucket.connect.error = Some((Field::Read, e));
+    }
+    Ok(json!({"checking": true}))
+}
+
 fn digest(text: &str) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut h);
     h.finish()
 }
 
-/// The form: the service, its help, its fields with the reasons under them, and whether to upload with the same
-/// credentials. `saved`: there are saved profiles to go back to. `file`: where the credentials will be saved.
-pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, confirm: &mut bool, saved: bool, file: &str) {
+/// The fields of the form's service, each with the reason under it, and how another server is addressed.
+/// `fixed_bucket`: the bucket is the connection's and isn't asked for (Add Keys…).
+fn field_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, confirm: &mut bool, form: &mut Typed, real: bool, fixed_bucket: bool) {
     use craft::ui::contract::Entry;
-    let Some(mut form) = app.ui.bucket.connect.typed.take() else { return };
-    let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
-    let services = [Provider::S3, Provider::R2, Provider::B2, Provider::Other];
-    let entries: Vec<Entry<String>> =
-        services.iter().map(|p| Entry::new(p.name().to_string(), crate::i18n::tr(super::provider_name(p.name())).to_string())).collect();
-    let picked = crate::widgets::select(
-        ui,
-        "combo:bucketProvider",
-        crate::i18n::tr("Service"),
-        form.provider.name().to_string(),
-        &entries,
-        None,
-        Some(ui.available_width()),
-    );
-    if let Some(next) = picked.and_then(|name| Provider::parse(&name)) {
-        // (what was typed stays: the same key is tried under another service)
-        form.provider = next;
-        app.ui.bucket.connect.problems.clear();
-        app.ui.bucket.connect.error = None;
-    }
     let provider = form.provider;
-    super::dim(ui, t, crate::i18n::tr(help(provider)));
-
-    for field in fields(provider) {
+    for field in fields(provider).iter().filter(|f| !(fixed_bucket && **f == Field::Bucket)) {
         let name = crate::i18n::tr(label(provider, *field));
         super::caption(ui, t, label(provider, *field));
         let show = |ui: &mut egui::Ui, text: &mut String| {
@@ -431,7 +513,10 @@ pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, confi
             form.virtual_hosted = next;
         }
     }
+}
 
+/// "Also upload with these credentials".
+fn upload_check(ui: &mut egui::Ui, form: &mut Typed, real: bool) {
     ui.add_space(6.0);
     {
         use craft::ui::choice::Checkbox;
@@ -450,6 +535,88 @@ pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, confi
             crate::widgets::register_response("check:bucketUploadSame", shown.response.rect, &shown.response);
         }
     }
+}
+
+/// Add Keys…: which connection and bucket the keys are for (read only: they are the library's), the service's help,
+/// its key fields (and what the connection doesn't record of the address), and where they will be saved.
+pub(super) fn keys_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, confirm: &mut bool) {
+    let Some(mut form) = app.ui.bucket.connect.typed.take() else { return };
+    let Some(r) = form.keys_for.clone() else {
+        app.ui.bucket.connect.typed = Some(form);
+        return;
+    };
+    let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
+    let head = ui.add(egui::Label::new(egui::RichText::new(crate::bucket::no_keys_headline(&r.id)).color(t.text_label)).wrap());
+    if real {
+        crate::widgets::register_response("text:bucketKeysFor", head.rect, &head);
+    }
+    super::dim(
+        ui,
+        t,
+        crate::i18n::tr("The library says where its originals are, and never holds a key. Type this bucket's keys to use it from this computer."),
+    );
+    let rows = [("Service", crate::i18n::tr(super::provider_name(form.provider.name())).to_string()), ("Bucket", r.display(&r.prefix))];
+    ui.add_space(4.0);
+    egui::Grid::new("bucket-keys-facts").num_columns(2).spacing([12.0, 2.0]).show(ui, |ui| {
+        for (k, v) in rows {
+            ui.label(egui::RichText::new(crate::i18n::tr(k)).color(t.text_dim).size(11.5));
+            let shown = ui.add(egui::Label::new(egui::RichText::new(&v).color(t.text_label).size(11.5)).selectable(true).truncate());
+            if real {
+                crate::widgets::register_response(format!("text:bucketFact:{}", k.to_lowercase()), shown.rect, &shown);
+            }
+            ui.end_row();
+        }
+    });
+    ui.add_space(4.0);
+    super::dim(ui, t, crate::i18n::tr(help(form.provider)));
+    field_rows(app, ui, t, confirm, &mut form, real, true);
+
+    // (uploads: only when the connection uploads with another profile, and that one isn't on this computer either)
+    let profiles = &app.ui.bucket.connect.refs["profiles"];
+    let here = |name: &str| profiles.as_array().is_some_and(|a| a.iter().any(|p| p == name));
+    let uploads = r.write_profile.as_deref().filter(|w| !w.trim().is_empty() && *w != r.read_profile && !here(w));
+    match uploads {
+        Some(_) => upload_check(ui, &mut form, real),
+        None => form.upload = false,
+    }
+    let file = app.ui.bucket.connect.refs["credentialsFile"].as_str().unwrap_or_default().to_string();
+    let note = crate::i18n::tr_format!(
+        "Saved on this computer once the bucket answers, as the profile “{profile}” in {file}.",
+        profile = r.read_profile,
+        file = file
+    );
+    super::dim(ui, t, &note);
+    app.ui.bucket.connect.typed = Some(form);
+}
+
+/// The form: the service, its help, its fields with the reasons under them, and whether to upload with the same
+/// credentials. `saved`: there are saved profiles to go back to. `file`: where the credentials will be saved.
+pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, confirm: &mut bool, saved: bool, file: &str) {
+    use craft::ui::contract::Entry;
+    let Some(mut form) = app.ui.bucket.connect.typed.take() else { return };
+    let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
+    let services = [Provider::S3, Provider::R2, Provider::B2, Provider::Other];
+    let entries: Vec<Entry<String>> =
+        services.iter().map(|p| Entry::new(p.name().to_string(), crate::i18n::tr(super::provider_name(p.name())).to_string())).collect();
+    let picked = crate::widgets::select(
+        ui,
+        "combo:bucketProvider",
+        crate::i18n::tr("Service"),
+        form.provider.name().to_string(),
+        &entries,
+        None,
+        Some(ui.available_width()),
+    );
+    if let Some(next) = picked.and_then(|name| Provider::parse(&name)) {
+        // (what was typed stays: the same key is tried under another service)
+        form.provider = next;
+        app.ui.bucket.connect.problems.clear();
+        app.ui.bucket.connect.error = None;
+    }
+    super::dim(ui, t, crate::i18n::tr(help(form.provider)));
+    field_rows(app, ui, t, confirm, &mut form, real, false);
+
+    upload_check(ui, &mut form, real);
     let note = crate::i18n::tr_format!(
         "Saved on this computer once the bucket answers, as a profile in {file}. The library never holds a key.",
         file = file

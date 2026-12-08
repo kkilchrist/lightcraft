@@ -317,6 +317,12 @@ fn bucket_lines(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, p: &ligh
         Where::Remote => crate::i18n::tr("Original in the bucket · no Smart Preview").to_string(),
         Where::Unreachable if smart => crate::i18n::tr("Bucket can't be reached · editing the Smart Preview").to_string(),
         Where::Unreachable => crate::i18n::tr("Bucket can't be reached · no Smart Preview").to_string(),
+        Where::NoKeys => {
+            let head =
+                crate::bucket::connection_of(p).map(|id| crate::bucket::no_keys_headline(&id)).unwrap_or_else(|| crate::bucket::headline(state));
+            let rest = crate::i18n::tr(if smart { "editing the Smart Preview" } else { "no Smart Preview" });
+            format!("{head} · {rest}")
+        }
         Where::Local => crate::i18n::tr("Original in the bucket · a copy is on this computer").to_string(),
         // not in the bucket yet: what its upload is doing, read from the queue in memory
         Where::PendingUpload | Where::Uploading { .. } | Where::UploadWaiting | Where::UploadStopped => match (state, upload.as_ref()) {
@@ -327,7 +333,7 @@ fn bucket_lines(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, p: &ligh
         other => crate::bucket::headline(other),
     };
     ui.add_space(6.0);
-    let caution = matches!(state, Where::Unreachable | Where::UploadWaiting | Where::UploadStopped | Where::Unknown)
+    let caution = matches!(state, Where::Unreachable | Where::NoKeys | Where::UploadWaiting | Where::UploadStopped | Where::Unknown)
         || (matches!(state, Where::Remote) && !smart);
     let line = ui.add(egui::Label::new(egui::RichText::new(&text).color(if caution { t.caution } else { t.text_label })).wrap());
     crate::widgets::register_response("text:infoBucketState", line.rect, &line);
@@ -399,6 +405,15 @@ fn bucket_lines(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, p: &ligh
                 && let Err(e) = app.run("dialog.bucketUploads", json!({}))
             {
                 app.toast(ui.ctx(), e);
+            }
+        }
+        Where::NoKeys => {
+            if text_button(ui, "infoBucketAddKeys", crate::i18n::tr("Add Keys…"), false)
+                .on_hover_text(crate::i18n::tr("Type the bucket's keys: they are checked, then saved on this computer only"))
+                .clicked()
+                && let Some(id) = crate::bucket::connection_of(p)
+            {
+                crate::bucket::supply_keys(app, ui.ctx(), &id);
             }
         }
         Where::PendingUpload | Where::Uploading { .. } | Where::UploadWaiting | Where::UploadStopped => {

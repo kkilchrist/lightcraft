@@ -1707,7 +1707,7 @@ impl Renderer {
                         let message = render_failure_message(slot, r.photo, source.as_ref(), &e);
                         #[cfg(test)]
                         self.failure_messages.push(message.clone());
-                        log::warn!("{message}");
+                        log_failure(&message, &e);
                         // (the newest answer wins: an older online-only quick one no longer hides this error)
                         if let Slot::Thumb(id) = slot {
                             self.failed.remove(&Slot::ThumbQuick(id));
@@ -1935,12 +1935,13 @@ impl Renderer {
     /// download cancelled: the whole error is one of the engine's sentinels): an original downloaded or a bucket back
     /// changes nothing in the catalog, so the failure remembered for it would stand. `photo`: only that photo's.
     pub fn retry_bucket(&mut self, photo: Option<PhotoId>) {
-        use lightcraft_engine::bucket::{BUCKET_CANCELLED, BUCKET_OFFLINE, BUCKET_REMOTE};
+        use lightcraft_engine::bucket::{BUCKET_CANCELLED, BUCKET_NO_KEYS, BUCKET_OFFLINE, BUCKET_REMOTE};
         let slots: Vec<Slot> = self
             .failed
             .iter()
             .filter(|(_, f)| {
-                ([BUCKET_REMOTE, BUCKET_OFFLINE, BUCKET_CANCELLED].contains(&f.1.as_str()) || lightcraft_engine::bucket::confirm_of(&f.1).is_some())
+                ([BUCKET_REMOTE, BUCKET_OFFLINE, BUCKET_CANCELLED, BUCKET_NO_KEYS].contains(&f.1.as_str())
+                    || lightcraft_engine::bucket::confirm_of(&f.1).is_some())
                     && photo.is_none_or(|p| f.3 == p)
             })
             .map(|(s, _)| *s)
@@ -2080,6 +2081,16 @@ fn render_subject(slot: Slot, photo: PhotoId, source: Option<&lightcraft_catalog
         Some(lightcraft_catalog::Source::File { path }) => format!("render {slot:?}, {photo:?}, file {path:?}"),
         Some(lightcraft_catalog::Source::Demo { scene }) => format!("render {slot:?}, {photo:?}, demo scene {scene}"),
         None => format!("render {slot:?}, {photo:?}, source unavailable"),
+    }
+}
+
+/// Log a render that failed. One that failed because this computer has no keys for the photo's bucket is not a
+/// warning per photo: the bucket store said it once for the connection.
+fn log_failure(message: &str, error: &str) {
+    if error == lightcraft_engine::media::BUCKET_NO_KEYS {
+        log::debug!("{message}");
+    } else {
+        log::warn!("{message}");
     }
 }
 
