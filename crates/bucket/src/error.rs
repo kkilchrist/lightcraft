@@ -25,6 +25,9 @@ pub enum Error {
     Protocol(String),
     /// A local file could not be read or written.
     Io(String),
+    /// The local file to upload is not the content its SHA-256 says (it changed since it was hashed): found while
+    /// its bytes were read to be sent, before the last of them went, so no complete object was sent.
+    Damaged(String),
     /// The profile or an argument can't be used.
     Config(String),
 }
@@ -58,6 +61,7 @@ impl std::fmt::Display for Error {
             Error::Http { status, code, message } => write!(f, "HTTP {status}{}", detail(code, message)),
             Error::Protocol(e) => write!(f, "unexpected response: {e}"),
             Error::Io(e) => write!(f, "{e}"),
+            Error::Damaged(e) => write!(f, "{e}"),
             Error::Config(e) => write!(f, "{e}"),
         }
     }

@@ -315,8 +315,10 @@ impl<'a> Uploader<'a> {
             progress: Some(progress),
             cancel: Some(cancel),
         };
-        // the file isn't hashed again for the upload: its size is looked at, and the service compares the body with
-        // the SHA-256 the request is signed with (and, where it takes one, the checksum sent)
+        // the file isn't read a second time for the upload: its size is looked at, and the one read that sends it
+        // hashes it too, holding back its last bytes unless it is still the content hashed (`Error::Damaged`). So a
+        // complete body is only ever sent of those bytes, whatever the service checks; a service that compares the
+        // body with the SHA-256 the request is signed with (or the checksum sent) refuses a wrong one as well.
         let size_now = std::fs::metadata(&src.path).map_err(|e| UploadError::Read(format!("{}: {e}", src.path.display())))?.len();
         if size_now != hashed.size {
             return Err(UploadError::Damaged { key: key.to_string(), what: format!("{size_now} bytes, not {}", hashed.size) });
@@ -339,6 +341,7 @@ impl<'a> Uploader<'a> {
                     None => Err(UploadError::Verify { key: key.to_string(), what: "refused as existing, but not found".into() }),
                 };
             }
+            Err(Error::Damaged(what)) => return Err(UploadError::Damaged { key: key.to_string(), what }),
             Err(Error::Http { status: 400, code: Some(code), .. }) if code == "BadDigest" || code == "XAmzContentSHA256Mismatch" => {
                 return Err(UploadError::Damaged { key: key.to_string(), what: format!("the bucket answered {code}") });
             }

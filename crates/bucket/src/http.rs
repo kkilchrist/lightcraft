@@ -36,6 +36,8 @@ pub(crate) enum HttpError {
     Protocol(String),
     /// The local file being sent could not be read (or changed size).
     File(String),
+    /// The local file being sent is not the content it was said to be; the request was cut short.
+    Changed(String),
 }
 
 /// Where requests go: scheme, host and port (the pool's key).
@@ -74,10 +76,13 @@ pub(crate) struct Request<'a> {
 pub(crate) enum Body<'a> {
     Empty,
     /// The whole file, which must be `len` bytes long. `progress` is told the bytes sent so far as they go.
+    /// With `sha256` (lower-case hex) the bytes are hashed as they are read to be sent, and the last of them are
+    /// sent only when the file is that content: one that isn't is never sent whole ([`HttpError::Changed`]).
     File {
         path: &'a Path,
         len: u64,
         progress: Option<&'a dyn Fn(u64)>,
+        sha256: Option<&'a str>,
     },
 }
 
@@ -593,8 +598,8 @@ fn exchange(mut conn: Conn, t: &Target, head: &[u8], body: &Body, is_head: bool,
         e => Fail::Final(e),
     };
     conn.stream.write_all(head, limits).map_err(stale)?;
-    if let Body::File { path, len, progress } = body
-        && let Err(e) = send_file(&mut conn, path, *len, limits, sent, *progress)
+    if let Body::File { path, len, progress, sha256 } = body
+        && let Err(e) = send_file(&mut conn, path, *len, limits, sent, *progress, *sha256)
     {
         // the server may have answered early (403, 412) and closed: that answer is the result
         if matches!(e, HttpError::Closed(_))
@@ -616,14 +621,35 @@ fn exchange(mut conn: Conn, t: &Target, head: &[u8], body: &Body, is_head: bool,
     read_head(conn, t, is_head, limits).map_err(Fail::Final)
 }
 
-fn send_file(conn: &mut Conn, path: &Path, len: u64, limits: &Limits, sent: &mut u64, progress: Option<&dyn Fn(u64)>) -> Result<(), HttpError> {
+fn send_file(
+    conn: &mut Conn,
+    path: &Path,
+    len: u64,
+    limits: &Limits,
+    sent: &mut u64,
+    progress: Option<&dyn Fn(u64)>,
+    sha256: Option<&str>,
+) -> Result<(), HttpError> {
+    use sha2::Digest;
     let mut f = File::open(path).map_err(|e| HttpError::File(format!("{}: {e}", path.display())))?;
     let mut buf = vec![0u8; 256 * 1024];
+    let mut hasher = sha256.map(|_| sha2::Sha256::new());
     while *sent < len {
         let want = usize::try_from(len - *sent).unwrap_or(usize::MAX).min(buf.len());
         let n = f.read(buf.get_mut(..want).unwrap_or_default()).map_err(|e| HttpError::File(format!("{}: {e}", path.display())))?;
         if n == 0 {
             return Err(HttpError::File(format!("{} got shorter while it was sent", path.display())));
+        }
+        if let Some(h) = hasher.as_mut() {
+            h.update(buf.get(..n).unwrap_or_default());
+        }
+        // the last bytes: the whole file has been read and hashed, and none of these has been sent. A file that is
+        // not the content named is cut short here, so the server has no complete body to store, whatever it checks.
+        if *sent + n as u64 == len
+            && let (Some(h), Some(want)) = (hasher.take(), sha256)
+            && !crate::sigv4::hex(&h.finalize()).eq_ignore_ascii_case(want)
+        {
+            return Err(HttpError::Changed(format!("{} is no longer the content that was hashed", path.display())));
         }
         conn.stream.write_all(buf.get(..n).unwrap_or_default(), limits)?;
         *sent += n as u64;

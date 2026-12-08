@@ -636,14 +636,18 @@ fn files_in(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 /// The SHA-256 taken when an original was copied into the folder of waiting uploads is the one its upload is sent
-/// with: the copy isn't hashed again. A copy damaged since is refused by the bucket (its checksum isn't the body's):
-/// the upload fails once, saying the copy is damaged, nothing is stored, and it isn't tried again by itself. For a
-/// provider that is sent no checksum the copy is still hashed before the upload, and a damaged one isn't sent.
+/// with: the copy isn't read a second time to hash it. A copy damaged since (the same size) is caught by the read that
+/// sends it: the upload fails once, saying the copy is damaged, nothing is stored, the copy and its record are kept,
+/// and it isn't tried again by itself. That is so for every kind of provider, also an S3-compatible endpoint that
+/// checks no body and returns no checksum (where the object's own metadata would otherwise have "proved" it).
 #[test]
 fn a_damaged_waiting_original_is_refused_and_not_retried() {
-    for (provider, endpoint, sent) in [("s3", None, 1), ("other", Some("https://objects.example.com"), 0)] {
-        let dir = crate::tests_xmp::temp_dir(&format!("bucket-upload-damaged-{provider}"));
+    for (provider, endpoint, checks) in
+        [("s3", None, true), ("s3", Some("https://objects.example.com"), false), ("other", Some("https://objects.example.com"), false)]
+    {
+        let dir = crate::tests_xmp::temp_dir(&format!("bucket-upload-damaged-{provider}-{checks}"));
         let (fake, ok) = (FakeBucket::new(), Arc::new(AtomicBool::new(false)));
+        fake.keeps_checksums.store(checks, Ordering::Relaxed);
         if let Some(e) = endpoint {
             *fake.identity.lock().unwrap() = Some(super::Destination { provider: provider.into(), endpoint: e.into(), bucket: "photos-1".into() });
         }
@@ -669,13 +673,14 @@ fn a_damaged_waiting_original_is_refused_and_not_retried() {
         let u = uploads(&mut r.s, json!({"retry": true, "wait": true}));
         assert_eq!(u["uploads"][0]["state"], "failed", "{provider}: {u}");
         let error = u["uploads"][0]["error"].as_str().unwrap();
-        assert!(error.contains(if sent == 1 { "damaged" } else { "isn't the content its key was made from" }), "{provider}: {error}");
+        assert!(error.contains("damaged"), "{provider}: {error}");
         std::thread::sleep(Duration::from_millis(150));
         let originals = fake.calls().iter().filter(|c| matches!(c, Call::Put(k) if k.contains("/originals/"))).count();
-        assert_eq!(originals, sent, "{provider}: sent at most once, never again by itself: {:?}", fake.calls());
+        assert_eq!(originals, 1, "{provider}: tried once, never again by itself: {:?}", fake.calls());
         let key = super::Location::parse(&path_of(&r.s, id)).unwrap().key;
         assert!(!fake.has(&key), "{provider}: nothing is stored");
         assert_eq!(r.store.state(&path_of(&r.s, id)), BucketState::PendingUpload, "{provider}: the copy is kept");
+        assert_eq!(uploads(&mut r.s, json!({}))["uploads"].as_array().map(Vec::len), Some(1), "{provider}: and its record");
         drop(r);
         let _ = std::fs::remove_dir_all(&dir);
     }

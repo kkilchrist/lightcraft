@@ -498,15 +498,19 @@ a later one).
   with: an object already at the key with no provider SHA-256 and an ETag of an MD5's shape (uploaded before
   checksums were sent), or a provider that is sent no checksum. That read also re-hashes the SHA-256, so the MD5
   is never of other bytes than the ones named.
-- **One hash per upload.** The SHA-256 taken while an original is copied into the folder of waiting uploads is
-  the one value: it names the object, signs the request (`x-amz-content-sha256`) and is the checksum sent. On S3,
-  R2 and B2 the file's bytes go through SHA-256 once (it was three times: the copy, a check before the upload, the
-  request's signature) and through MD5 not at all (it was twice). A waiting copy that went bad since is refused by
-  the service (400 `BadDigest`, measured on all three on 2026-12-07; `XAmzContentSHA256Mismatch` from the signature
-  on any conforming endpoint): the upload is `failed` with "the file to upload is damaged … nothing was uploaded",
-  nothing is stored, and it is not tried again until someone retries it. For any other provider, which is sent no
-  checksum, the copy is still hashed once more just before its upload (twice in all, where it was three times):
-  there only the request's signature would catch a damaged copy, and that is not known to be checked everywhere.
+- **One read per upload, hashed as it is sent.** The SHA-256 taken while an original is copied into the folder of
+  waiting uploads is the one value: it names the object, signs the request (`x-amz-content-sha256`) and is the
+  checksum sent. The upload then reads the waiting copy once: that same read sends the bytes and hashes them
+  (`Client::put_file_with`), and the last bytes are held back until the hash is known. A copy that went bad since
+  it was hashed (also at the same size) is therefore never sent whole, to any provider: the request is cut short,
+  the upload is `failed` with "the file to upload is damaged … nothing was uploaded", nothing is stored, the copy
+  and its record are kept, and it is not tried again until someone retries it. This does not rely on the endpoint:
+  one that compares no body with `x-amz-content-sha256` or `x-amz-checksum-sha256` gets no complete body to store.
+  (S3, R2 and B2 would also refuse a wrong body with 400 `BadDigest`, measured on 2026-12-07.) Only because the
+  bytes sent are known to be the bytes hashed may the object's own `content-sha256` metadata, or a checksum the
+  answer repeats, count as proof afterwards. So per upload: one read and one SHA-256 pass at the copy, one read
+  and one SHA-256 pass at the upload, for every provider (the separate hash before the upload that "any other
+  provider" had is gone), and MD5 only in the cases above.
 
 ## Errors a frontend matches
 

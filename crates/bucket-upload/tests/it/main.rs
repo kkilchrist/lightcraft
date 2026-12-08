@@ -342,12 +342,15 @@ fn the_files_md5_is_read_only_where_the_etag_is_all_there_is() {
 }
 
 /// A file is hashed once, by whoever names it: the upload is signed for that SHA-256 (and carries it as its checksum
-/// where the provider takes one) without reading the file again. A file that is no longer those bytes is refused by
-/// the bucket, reported as damaged, never retried, and nothing is stored; one whose size changed isn't even sent.
+/// where the provider takes one) without reading the file a second time. The read that sends it hashes it as it
+/// goes, and a file that is no longer those bytes is never sent whole: reported as damaged, never retried, nothing
+/// stored. That doesn't depend on the bucket: an endpoint that would store any body it is sent gets none to store.
+/// One whose size changed isn't even sent.
 #[test]
-fn a_file_that_changed_since_it_was_hashed_is_refused_by_the_bucket() {
-    for provider in [Provider::S3, Provider::Other] {
+fn a_file_that_changed_since_it_was_hashed_is_never_sent_whole() {
+    for (provider, lenient) in [(Provider::S3, false), (Provider::Other, false), (Provider::S3, true), (Provider::Other, true)] {
         let s = server();
+        s.state.accept_any_body.store(lenient, Ordering::SeqCst);
         let c = client_of(&s, provider);
         let dir = tmp(&format!("damaged-{}", provider.name()));
         let sources = files(&dir);
@@ -360,15 +363,21 @@ fn a_file_that_changed_since_it_was_hashed_is_refused_by_the_bucket() {
         bytes[100] ^= 0xff;
         std::fs::write(&sources[0].path, &bytes).unwrap();
         let refused = up.upload(&sources[0], &hashed, &key, &|_, _| {}, &never);
-        let code = if provider == Provider::S3 { "BadDigest" } else { "XAmzContentSHA256Mismatch" };
-        assert!(matches!(&refused, Err(UploadError::Damaged { what, .. }) if what.contains(code)), "{provider:?}: {refused:?}");
+        assert!(matches!(&refused, Err(UploadError::Damaged { .. })), "{provider:?} {lenient}: {refused:?}");
         assert!(refused.unwrap_err().to_string().contains("damaged"));
-        assert_eq!((puts(&s), s.object(&key).is_none()), (1, true), "{provider:?}: sent once, nothing stored");
+        let before = puts(&s);
+        assert!(before <= 1 && s.object(&key).is_none(), "{provider:?} {lenient}: tried once at most, nothing stored");
         // another size: not sent at all
         bytes.push(0);
         std::fs::write(&sources[0].path, &bytes).unwrap();
         assert!(matches!(up.upload(&sources[0], &hashed, &key, &|_, _| {}, &never), Err(UploadError::Damaged { .. })));
-        assert_eq!(puts(&s), 1, "{provider:?}");
+        assert_eq!(puts(&s), before, "{provider:?}");
+        // (the same file, as it was hashed, is stored)
+        bytes.pop();
+        bytes[100] ^= 0xff;
+        std::fs::write(&sources[0].path, &bytes).unwrap();
+        up.upload(&sources[0], &hashed, &key, &|_, _| {}, &never).unwrap();
+        assert!(s.object(&key).is_some_and(|o| o.data == bytes), "{provider:?} {lenient}");
     }
 }
 

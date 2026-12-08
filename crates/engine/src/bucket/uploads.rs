@@ -580,12 +580,10 @@ impl Uploads {
         check_destination(rec.destination.clone(), w.destination().map_err(|e| sanitize(&e.to_string())), &r).map_err(NotDone::Waiting)?;
         check_destination(rec.destination.clone(), rd.destination().map_err(|e| sanitize(&e.to_string())), &r).map_err(NotDone::Waiting)?;
         // The SHA-256 taken while the original was copied into this folder is the one used: the file isn't read
-        // again to hash it. A copy damaged since is refused by the bucket (the upload carries that SHA-256 as its
-        // checksum, and the request is signed for it), which fails this upload without storing anything. Only for
-        // a provider that is sent no checksum, and for a record without a hash, is the file hashed once more here:
-        // there nothing else is known to compare the body with.
-        let checked_by_bucket = lightcraft_bucket::Provider::parse(&r.provider).is_some_and(|p| p.capabilities().checksum_sha256_put);
-        let hashed: Hashed = if checked_by_bucket && lightcraft_bucket::is_sha256_hex(&rec.sha256) {
+        // a second time to hash it. The one read that sends it hashes it as it goes (`Client::put_file_with`), and
+        // a copy damaged since is never sent whole, for any provider, whatever the bucket itself checks: the upload
+        // fails as damaged and nothing is stored. Only a record without a hash has its file hashed here first.
+        let hashed: Hashed = if lightcraft_bucket::is_sha256_hex(&rec.sha256) {
             Hashed { size: rec.size, sha256: rec.sha256.clone() }
         } else {
             hash_file(&item.file, cancel).map_err(not_done)?

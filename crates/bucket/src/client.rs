@@ -222,6 +222,7 @@ fn http_error(e: HttpError) -> Error {
         HttpError::Closed(m) => Error::Connection(m),
         HttpError::Protocol(m) => Error::Protocol(m),
         HttpError::File(m) => Error::Io(m),
+        HttpError::Changed(m) => Error::Damaged(m),
     }
 }
 
@@ -621,7 +622,7 @@ impl Client {
         let (method, op) = if body.is_some() { ("PUT", OpKind::Put) } else { ("HEAD", OpKind::Head) };
         let hashed = body.map(hash_file).transpose()?;
         let payload = match (body, &hashed) {
-            (Some(path), Some((len, _))) => Body::File { path, len: *len, progress: None },
+            (Some(path), Some((len, _))) => Body::File { path, len: *len, progress: None, sha256: None },
             _ => Body::Empty,
         };
         let payload_hash = hashed.as_ref().map_or(EMPTY_SHA256, |(_, h)| h.as_str());
@@ -698,7 +699,12 @@ impl Client {
                 p(sent, len);
             }
         };
-        let body = Body::File { path: src, len, progress: Some(&report) };
+        // (hashed again as it is read to be sent, by the same read: a file that changed since `hash` was taken is
+        // never sent whole, whether or not the endpoint compares the body with what it was told)
+        if len == 0 && hash != sigv4::sha256_hex(b"") {
+            return Err(Error::Damaged(format!("{} is no longer the content that was hashed", src.display())));
+        }
+        let body = Body::File { path: src, len, progress: Some(&report), sha256: Some(&hash) };
         self.run(OpKind::Put, !opts.if_none_match, cancel, |tally| {
             report(0);
             let r = self.send(tally, Call { headers: headers.clone(), body: &body, payload_hash: &hash, ..Call::new("PUT", Some(key)) }, cancel)?;

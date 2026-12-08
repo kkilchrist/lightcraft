@@ -65,6 +65,9 @@ pub struct State {
     pub no_conditional_put: AtomicBool,
     /// Keep one byte less of each uploaded body than was sent (a bucket that stored the wrong size).
     pub truncate_puts: AtomicBool,
+    /// Store whatever body a PUT carries, without comparing it with `x-amz-content-sha256` or
+    /// `x-amz-checksum-sha256` (an S3-compatible endpoint that checks neither).
+    pub accept_any_body: AtomicBool,
     /// Answer GET and HEAD with this ETag instead of the object's.
     pub lie_etag: Mutex<Option<String>>,
     /// Make each new object's ETag from its bytes (an MD5 hex, as S3 does for a simple upload);
@@ -252,11 +255,12 @@ fn handle(c: &mut TcpStream, s: &State, rec: &Recorded, body: Vec<u8>) -> std::i
                 .filter_map(|(k, v)| k.to_ascii_lowercase().strip_prefix("x-amz-meta-").map(|n| (n.to_string(), v.clone())))
                 .collect();
             // (as S3, R2 and B2 answered the live probe: a wrong checksum is refused and nothing is kept)
-            if rec.header("x-amz-checksum-sha256").is_some_and(|c| c != lightcraft_bucket::sha256_base64(&body)) {
+            let checks = !s.accept_any_body.load(Ordering::SeqCst);
+            if checks && rec.header("x-amz-checksum-sha256").is_some_and(|c| c != lightcraft_bucket::sha256_base64(&body)) {
                 return respond(c, 400, &xml, xml_error("BadDigest").as_bytes(), false);
             }
             // (a body that isn't what the request was signed for is refused, as SigV4 says)
-            if rec.header("x-amz-content-sha256").is_some_and(|h| h != lightcraft_bucket::sigv4::sha256_hex(&body)) {
+            if checks && rec.header("x-amz-content-sha256").is_some_and(|h| h != lightcraft_bucket::sigv4::sha256_hex(&body)) {
                 return respond(c, 400, &xml, xml_error("XAmzContentSHA256Mismatch").as_bytes(), false);
             }
             let etag = s.new_etag(&body);
