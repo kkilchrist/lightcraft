@@ -977,6 +977,7 @@ fn quit_warns_when_an_ordinary_render_outlasts_the_deadline() {
         job.source = SourceRef::File {
             path: "held-render-fixture".into(),
             max_edge: 32,
+            remote: false,
             loader: Some(Arc::new(move |_, _, _| {
                 entered_tx.send(()).unwrap();
                 // The sender also drops during unwinding, so a failed assertion won't strand the worker.
