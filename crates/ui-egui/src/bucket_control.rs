@@ -42,6 +42,8 @@ pub fn ask(app: &mut LightcraftApp, id: &str, p: &Value, reply: Sender<Value>) -
         });
     };
     let moved = "another library was opened before it ended";
+    // (`wait`: the answer comes once the Smart Previews of the originals it brought here are there)
+    let wait = p.get("wait").and_then(Value::as_bool) == Some(true);
     let started = match id {
         "bucket.add" => BucketAdd::new(&mut app.session, p).map_err(|e| e.to_string()).and_then(|mut job| {
             let work = move || {
@@ -56,7 +58,11 @@ pub fn ask(app: &mut LightcraftApp, id: &str, p: &Value, reply: Sender<Value>) -
                 let r = app.session.execute_fn("bucket.add", |s| job.finish(s)).map_err(|e| e.to_string());
                 crate::bucket::originals_changed(app);
                 match r {
-                    Ok(v) => with_thumbnails(app, v, Box::new(move |_, v| answer(Ok(v)))),
+                    Ok(v) => with_thumbnails(
+                        app,
+                        v,
+                        Box::new(move |app, v| with_smart_previews(app, v, &["imported", "restored"], wait, Box::new(move |_, v| answer(Ok(v))))),
+                    ),
                     Err(e) => answer(Err(e)),
                 }
             };
@@ -70,7 +76,10 @@ pub fn ask(app: &mut LightcraftApp, id: &str, p: &Value, reply: Sender<Value>) -
             let done = move |app: &mut LightcraftApp, _: &egui::Context, job: BucketFetch| {
                 let r = job.finish(&mut app.session).map_err(|e| e.to_string());
                 crate::bucket::originals_changed(app);
-                answer(r);
+                match r {
+                    Ok(v) => with_smart_previews(app, v, &["fetched", "alreadyLocal"], wait, Box::new(move |_, v| answer(Ok(v)))),
+                    Err(e) => answer(Err(e)),
+                }
             };
             crate::tasks::spawn(app, crate::i18n::tr("Downloading originals"), None, work, done)
         }),
@@ -94,8 +103,9 @@ pub fn ask(app: &mut LightcraftApp, id: &str, p: &Value, reply: Sender<Value>) -
             crate::tasks::spawn(app, crate::i18n::tr("Checking the bucket"), None, work, done)
         }),
         "bucket.import" => {
-            let wait = p.get("wait").and_then(Value::as_bool) == Some(true);
             let limit = wait_limit(p);
+            // (`smartPreviews: true`, from before they were made by themselves: wait for them)
+            let previews = wait || p.get("smartPreviews").and_then(Value::as_bool) == Some(true);
             let mut params = p.clone();
             if let Some(o) = params.as_object_mut() {
                 o.remove("wait");
@@ -116,7 +126,19 @@ pub fn ask(app: &mut LightcraftApp, id: &str, p: &Value, reply: Sender<Value>) -
                         Ok(v) => v,
                         Err(e) => return answer(Err(e)),
                     };
-                    with_thumbnails(app, v, Box::new(move |app, v| waited(app, v, wait, limit, answer)));
+                    with_thumbnails(
+                        app,
+                        v,
+                        Box::new(move |app, v| {
+                            with_smart_previews(
+                                app,
+                                v,
+                                &["imported", "restored"],
+                                previews,
+                                Box::new(move |app, v| waited(app, v, wait, limit, answer)),
+                            )
+                        }),
+                    );
                 };
                 crate::tasks::spawn(app, crate::i18n::tr("Importing photos into a bucket"), None, work, done)
             })
@@ -179,6 +201,61 @@ fn with_thumbnails(app: &mut LightcraftApp, v: Value, then: Then) {
     };
     if crate::tasks::spawn(app, crate::i18n::tr("Making thumbnails"), None, work, done).is_err()
         && let Some((v, then)) = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+    {
+        then(app, v);
+    }
+}
+
+/// With `wait`, the Smart Previews of the originals answer `v` brought onto this computer (its ids under `keys`) are
+/// there before `then`: the files read and the previews built on workers, said under `smartPreviews` as the engine's
+/// commands do (`lightcraft_engine::bucket::arrivals`). Without it they are built after, by themselves
+/// ([`crate::bucket::arrivals_tick`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn with_smart_previews(app: &mut LightcraftApp, v: Value, keys: &[&str], wait: bool, then: Then) {
+    use lightcraft_engine::bucket::arrivals;
+    let ids = lightcraft_engine::bucket::answer_ids(&v, keys);
+    let Some(mut arrived) = (if wait { arrivals::collect(&mut app.session, &ids) } else { None }) else { return then(app, v) };
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(Some((v, then))));
+    let take = |slot: &std::sync::Arc<std::sync::Mutex<Option<(Value, Then)>>>| slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    let back = slot.clone();
+    let work = move || {
+        arrived.work();
+        arrived
+    };
+    let done = move |app: &mut LightcraftApp, _: &egui::Context, arrived: arrivals::Arrivals| {
+        let Some((mut v, then)) = take(&back) else { return };
+        let (mut said, build) = match arrived.apply(&mut app.session, true) {
+            Ok(r) => r,
+            Err(e) => {
+                v["smartPreviews"] = json!({"error": e.to_string()});
+                return then(app, v);
+            }
+        };
+        let Some(build) = build else {
+            arrivals::built(&mut said, &json!({"failed": []}));
+            v["smartPreviews"] = said;
+            return then(app, v);
+        };
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(Some((v, then, said))));
+        let back = slot.clone();
+        let finish = |app: &mut LightcraftApp, (mut v, then, mut said): (Value, Then, Value), run: &Value| {
+            arrivals::built(&mut said, run);
+            v["smartPreviews"] = said;
+            then(app, v);
+        };
+        let done = move |app: &mut LightcraftApp, _: &egui::Context, run: Value| {
+            if let Some(held) = back.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+                finish(app, held, &run);
+            }
+        };
+        if let Err(e) = crate::tasks::spawn(app, crate::i18n::tr("Building smart previews"), Some("smartPreviews"), move || build.run(), done)
+            && let Some(held) = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+        {
+            finish(app, held, &json!({"failed": [[Value::Null, e]]}));
+        }
+    };
+    if crate::tasks::spawn(app, crate::i18n::tr("Checking downloaded originals"), None, work, done).is_err()
+        && let Some((v, then)) = take(&slot)
     {
         then(app, v);
     }

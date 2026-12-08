@@ -133,7 +133,7 @@ fn an_import_with_upload_reads_nothing_from_the_bucket_and_works_at_once() {
     let out = import(&mut r.s, &[&src], json!({"smartPreviews": true}));
     let ids = ids(&out);
     assert_eq!(ids.len(), 3, "{out}");
-    assert_eq!(out["smartPreviews"]["built"], 3, "{out}");
+    assert_eq!((&out["smartPreviews"]["built"], &out["smartPreviews"]["failed"]), (&out["imported"], &json!([])), "{out}");
     // each grid thumbnail kept from the file in hand, nothing read for it
     assert!(out["files"].as_array().unwrap().iter().all(|f| f["thumbnail"]["stored"] == true && f["thumbnail"]["bytesDown"] == 0), "{out}");
     assert!(out["undo"].as_str().unwrap().contains("ever deleted"));

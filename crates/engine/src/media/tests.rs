@@ -89,6 +89,7 @@ fn decoder_info_survives_render_jobs_cache_and_eviction() {
             Ok((image, loaded_info.clone()))
         })),
         fallback: None,
+        remote: false,
         denoise: None,
         camera_profile: None,
         outliers: false,
@@ -147,6 +148,7 @@ fn old_relative_white_balance_on_a_kelvin_camera_keeps_its_look_and_learns_the_a
         max_edge: 64,
         loader: Some(Arc::new(move |_, _, _| Ok((loaded_pixels.clone(), loaded_info.clone())))),
         fallback: None,
+        remote: false,
         denoise: None,
         camera_profile: None,
         outliers: false,

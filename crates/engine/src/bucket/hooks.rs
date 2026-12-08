@@ -49,6 +49,10 @@ impl crate::Session {
         let prev = media.availability.probe();
         let st = store.clone();
         media.availability.set_probe(Arc::new(move |path: &str| if is_bucket_path(path) { st.is_local(path) } else { prev(path) }));
+        // (and known at once, from memory: a photo whose original is not here never waits for the background check to
+        // learn it, which would have its original tried, and so downloaded, before its smart preview)
+        let st = store.clone();
+        media.availability.set_instant(Arc::new(move |path: &str| is_bucket_path(path).then(|| st.is_local(path))));
 
         let prev = media.range_opener.clone();
         let st = store.clone();
@@ -76,12 +80,10 @@ impl crate::Session {
             }
             let read = || st.labelled(&label("preview", path), || bucket_preview(path, edge));
             // (read with what this computer kept of an older version of the object, replaced since: read again)
-            if let Some(image) = read().or_else(|| if st.take_refreshed(path) { read() } else { None }) {
-                return Some(image);
-            }
-            // no ranged route: the whole original when a thumbnail may download it (BucketStore::thumbnail_original)
-            let (file, _lease) = st.thumbnail_original(path).ok()?;
-            fs_preview(&file.to_string_lossy(), edge)
+            // (no ranged route: no embedded preview from here. A grid thumbnail then runs its render job, which loads
+            // the photo's smart preview when it has one and only otherwise downloads the original whole, within this
+            // computer's limits: the reduced loader below. Downloading it here would come before the smart preview.)
+            read().or_else(|| if st.take_refreshed(path) { read() } else { None })
         }) as PreviewLoader);
 
         // grid thumbnails: a HEIF's own thumbnail by ranges; anything else needs the original

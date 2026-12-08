@@ -300,6 +300,10 @@ pub enum SourceRef {
         /// The photo's smart preview, used when the original can't be read (offline drive). The
         /// UI thread never checks whether the original is there; the render worker finds out.
         fallback: Option<std::path::PathBuf>,
+        /// The original is only in its bucket, not on this computer (known without asking anything): `fallback`,
+        /// when it is a complete smart preview, is loaded first, so the original isn't downloaded just to show the
+        /// photo. (Whether the smart preview is there is the worker's to find out: the UI thread reads no file.)
+        remote: bool,
         /// The photo has a cached denoised picture: load it with the plain one (see [`PairLoader`]).
         denoise: Option<(DenoiseSpec, PairLoader)>,
         /// The photo's imported camera profile (id and profile): its raw file is developed with it.
@@ -333,7 +337,20 @@ impl SourceRef {
                 return Ok(DecodedSource { image: Arc::new(image), denoised: None, ..(**from).clone() });
             }
             SourceRef::Demo { scene, max_edge } => crate::demo::scene_pixels(scene, *max_edge)?,
-            SourceRef::File { path, max_edge, loader, fallback, denoise, camera_profile, outliers, reduced } => {
+            SourceRef::File { path, max_edge, loader, fallback, remote, denoise, camera_profile, outliers, reduced } => {
+                // (whichever layout the smart preview is in: the UI thread named it without looking)
+                #[cfg(not(target_arch = "wasm32"))]
+                let fallback = &fallback.as_deref().map(crate::smart::in_either_layout);
+                #[cfg(not(target_arch = "wasm32"))]
+                if *remote
+                    && let Some(sp) = fallback
+                    && denoise.as_ref().is_none_or(|(spec, _)| spec.make.is_none())
+                    && crate::smart::is_valid(sp)
+                {
+                    return crate::smart::load(sp);
+                }
+                #[cfg(target_arch = "wasm32")]
+                let _ = remote;
                 let with = RawDecode { dcp: camera_profile.as_ref().map(|(_, p)| p.as_ref()), outliers: *outliers };
                 let made_with = camera_profile.as_ref().map(|(id, _)| id.clone());
                 let plain = || match (reduced, loader) {

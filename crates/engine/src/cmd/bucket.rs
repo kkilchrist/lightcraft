@@ -337,7 +337,27 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     job.prepare();
     let mut v = job.finish(s)?;
     keep_thumbnails(s, &mut v);
+    smart_previews(s, &mut v, &["imported", "restored"], waits(p));
     Ok(v)
+}
+
+fn waits(p: &Value) -> bool {
+    p.get("wait").and_then(Value::as_bool) == Some(true)
+}
+
+/// The ids under `keys` of a bucket command's answer `v` (plain ids, or `{id}` objects).
+pub fn answer_ids(v: &Value, keys: &[&str]) -> Vec<PhotoId> {
+    keys.iter().flat_map(|k| v[*k].as_array().into_iter().flatten()).filter_map(|x| x.as_u64().or_else(|| x["id"].as_u64())).map(PhotoId).collect()
+}
+
+/// At the end of a command that brought originals onto this computer, in a session without a window: the Smart
+/// Previews of those (and of any other original that arrived) are made ([`crate::bucket::arrivals::drain`]), in the
+/// background, or before the answer with `wait`; said under `smartPreviews`.
+fn smart_previews(s: &mut Session, v: &mut Value, keys: &[&str], wait: bool) {
+    let r = crate::bucket::arrivals::drain(s, &answer_ids(v, keys), wait);
+    if !r.is_null() {
+        v["smartPreviews"] = r;
+    }
 }
 
 /// Make and keep the grid thumbnails of the photos `result` (of `bucket.add` or `bucket.import`) added, each file
@@ -566,6 +586,12 @@ impl BucketAdd {
             s.selection = crate::Selection::single(PhotoId(*f));
         }
         let by_path = photos_by_path(s);
+        // (an original downloaded whole to describe it is here: its Smart Preview is made from it)
+        for path in &paths {
+            if by_path.get(path).is_some_and(|id| imported.contains(&id.0)) && store.is_local(path) {
+                store.note_arrival(path);
+            }
+        }
         // (the photos added keep their blocks for their thumbnails, made next; the rest let go of theirs now)
         self.shared.paths.retain(|p| !by_path.get(p).is_some_and(|id| imported.contains(&id.0)));
         let mut routes: std::collections::BTreeMap<&'static str, (u64, u64, u64)> = std::collections::BTreeMap::new();
@@ -792,6 +818,9 @@ fn import_upload(s: &mut Session, p: &Value) -> Result<Value> {
     job.prepare();
     let mut v = job.finish(s)?;
     keep_thumbnails(s, &mut v);
+    // (`smartPreviews: true`, from before they were made by themselves: wait for them)
+    let wait = waits(p) || p.get("smartPreviews").and_then(Value::as_bool) == Some(true);
+    smart_previews(s, &mut v, &["imported", "restored"], wait);
     Ok(v)
 }
 
@@ -1100,17 +1129,12 @@ impl UploadImport {
         let (out, uploads, before) = (&self.prepared, &self.uploads, &self.before);
         let locals = &out.locals;
 
-        let smart = if p.get("smartPreviews").and_then(Value::as_bool) == Some(true) && !imported.is_empty() {
-            match s.execute("library.smartPreviews", &json!({"ids": imported})) {
-                Ok(v) => Some(v),
-                Err(e) => {
-                    errors.push(e.to_string());
-                    None
-                }
+        // (the copies waiting for their upload are the originals, whole: their Smart Previews are made from them)
+        for (path, _) in &out.targets {
+            if after.get(path).is_some_and(|id| imported.contains(&id.0) || restored.contains(&id.0)) {
+                store.note_arrival(path);
             }
-        } else {
-            None
-        };
+        }
 
         let waited = (p.get("wait").and_then(Value::as_bool) == Some(true)).then(|| uploads.wait(Some(&queued_paths), wait_limit(p)));
 
@@ -1153,9 +1177,6 @@ impl UploadImport {
         });
         if !errors.is_empty() {
             result["errors"] = json!(errors);
-        }
-        if let Some(sm) = smart {
-            result["smartPreviews"] = sm;
         }
         if let Some(all_done) = waited {
             result["uploads"]["finished"] = json!(all_done);
@@ -1268,7 +1289,9 @@ fn status(s: &mut Session, p: &Value) -> Result<Value> {
 fn fetch(s: &mut Session, p: &Value) -> Result<Value> {
     let mut job = BucketFetch::new(s, p)?;
     job.run();
-    job.finish(s)
+    let mut v = job.finish(s)?;
+    smart_previews(s, &mut v, &["fetched", "alreadyLocal"], waits(p));
+    Ok(v)
 }
 
 fn evict(s: &mut Session, p: &Value) -> Result<Value> {

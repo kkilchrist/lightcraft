@@ -22,6 +22,8 @@ pub use crate::media::{BUCKET_CANCELLED, BUCKET_CONFIRM, BUCKET_OFFLINE, BUCKET_
 #[cfg(not(target_arch = "wasm32"))]
 pub mod approvals;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod arrivals;
+#[cfg(not(target_arch = "wasm32"))]
 mod cache;
 #[cfg(not(target_arch = "wasm32"))]
 mod hooks;
@@ -44,7 +46,9 @@ mod uploads;
 
 /// `bucket.import` in steps, for a window that reads the files off its UI thread.
 #[cfg(not(target_arch = "wasm32"))]
-pub use crate::cmd::bucket::{BucketAdd, BucketFetch, BucketList, UploadImport, connect_check, download_need_of, import_waited, keep_thumbnails};
+pub use crate::cmd::bucket::{
+    BucketAdd, BucketFetch, BucketList, UploadImport, answer_ids, connect_check, download_need_of, import_waited, keep_thumbnails,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use cache::{Destination, Pin};
 #[cfg(not(target_arch = "wasm32"))]

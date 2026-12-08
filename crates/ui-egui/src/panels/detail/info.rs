@@ -408,7 +408,7 @@ pub(crate) fn bucket_pill(
     crate::widgets::announce_live(&out.response);
     if action.is_some() && out.clicked() {
         if matches!(why, Some(Sentinel::Confirm { .. })) {
-            crate::bucket::download(app, ui.ctx(), &[photo.id], false);
+            crate::bucket::download(app, ui.ctx(), &[photo.id]);
         } else {
             crate::bucket::try_again(app, photo);
         }

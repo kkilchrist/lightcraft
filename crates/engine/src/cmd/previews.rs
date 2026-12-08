@@ -765,7 +765,7 @@ fn original_only(source: crate::media::SourceRef) -> Option<crate::media::Source
     match source {
         // (a smart preview keeps the file's own colour: an imported camera profile is applied when the original is read)
         SourceRef::File { path, max_edge, loader, denoise, outliers, .. } => {
-            Some(SourceRef::File { path, max_edge, loader, fallback: None, denoise, camera_profile: None, outliers, reduced: None })
+            Some(SourceRef::File { path, max_edge, loader, fallback: None, remote: false, denoise, camera_profile: None, outliers, reduced: None })
         }
         SourceRef::Loaded(d) if d.info.is_some() && !d.from_proxy && !d.reduced => Some(SourceRef::Loaded(d)),
         source @ SourceRef::Demo { .. } => Some(source),
@@ -891,9 +891,102 @@ fn smart_run(
 /// read and written on a worker thread; progress like Build Previews (`library.previewProgress`).
 #[cfg(not(target_arch = "wasm32"))]
 fn smart(s: &mut Session, p: &Value) -> Result<Value> {
+    smart_holding(s, p, Vec::new())
+}
+
+/// Whether a Smart Preview build asked for now would start at once: none runs that wouldn't give way, none waits.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn smart_slot_free(s: &Session) -> bool {
+    !s.preview_build.as_ref().is_some_and(|b| b.running() && !b.background) && !line_ahead(s)
+}
+
+/// Build, in the background, the Smart Previews of `ids` from the originals on this computer, never downloading one
+/// (`localOnly`); `held` keeps those originals in the cache until the build ends.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn smart_local(s: &mut Session, ids: &[lightcraft_catalog::PhotoId], held: Vec<crate::bucket::Lease>) -> Result<Value> {
+    smart_holding(s, &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "background": true, "localOnly": true}), held)
+}
+
+/// The Smart Previews of some photos built where [`LocalSmartBuild::run`] is called (any thread but the window's),
+/// from the originals on this computer only: for a caller that waits for them.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct LocalSmartBuild {
+    dir: std::path::PathBuf,
+    custom: bool,
+    jobs: Vec<SmartJob>,
+    held: Vec<crate::bucket::Lease>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl LocalSmartBuild {
+    pub(crate) fn new(s: &mut Session, ids: &[lightcraft_catalog::PhotoId], held: Vec<crate::bucket::Lease>) -> Option<LocalSmartBuild> {
+        let dir = s.media.smart_dir.clone()?;
+        let jobs = smart_jobs(s, &dir, ids, false);
+        Some(LocalSmartBuild { dir, custom: s.smart_previews_dir.is_some(), jobs, held })
+    }
+
+    /// → `{built, failed: [[id, why]]}`
+    pub fn run(self) -> Value {
+        let r = crate::bucket::without_downloads(|| smart_run(&self.dir, self.custom, false, self.jobs, None));
+        drop(self.held);
+        match r {
+            Ok(n) => json!({"built": n.built, "failed": n.failed}),
+            Err(e) => json!({"built": 0, "failed": [[Value::Null, e]]}),
+        }
+    }
+}
+
+/// Move the Smart Preview of `from` to the name `to` has (the same photo, once its content hash is known), when there
+/// is a complete one and none under the new name. Off the window's thread.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn move_smart(dir: &std::path::Path, from: &lightcraft_catalog::Photo, to: &lightcraft_catalog::Photo) -> bool {
+    let _one = SMART_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let old = crate::smart::file_path(dir, from);
+    let new = crate::smart::sharded_file_path(dir, to);
+    if old == new || !crate::smart::is_valid(&old) || new.exists() {
+        return false;
+    }
+    // (only the leaf shard is made: a missing drive is never recreated)
+    if let Some(parent) = new.parent()
+        && !parent.is_dir()
+        && std::fs::create_dir(parent).is_err()
+    {
+        return false;
+    }
+    std::fs::rename(&old, &new).is_ok()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn smart_jobs(s: &mut Session, dir: &std::path::Path, ids: &[lightcraft_catalog::PhotoId], discard: bool) -> Vec<SmartJob> {
+    let mut jobs: Vec<SmartJob> = Vec::new();
+    for &id in ids {
+        let Some(ph) = s.catalog.photo(id).cloned() else { continue };
+        if !matches!(ph.source, lightcraft_catalog::Source::File { .. }) {
+            continue;
+        }
+        let path = crate::smart::sharded_file_path(dir, &ph);
+        // Decode the original afresh, with the photo's hot-pixel setting. Cached sources may
+        // carry an imported profile or predate the lens database captured by smart_run.
+        let source = (!discard).then(|| s.media.origin_ref_of(&ph, crate::media::SourceLevel::Preview.max_edge()));
+        jobs.push((id, path, source, Ages::of(&ph)));
+    }
+    jobs
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn smart_holding(s: &mut Session, p: &Value, held: Vec<crate::bucket::Lease>) -> Result<Value> {
     const C: &str = "library.smartPreviews";
     let dir = s.media.smart_dir.clone().ok_or_else(|| bad(C, "smart previews need a library on disk"))?;
     let discard = p.get("discard").and_then(Value::as_bool).unwrap_or(false);
+    // (from the originals on this computer only: one in a bucket is never downloaded for it)
+    let local_only = !discard && p.get("localOnly").and_then(Value::as_bool).unwrap_or(false);
+    let run_jobs = move |dir: &std::path::Path, custom: bool, jobs: Vec<SmartJob>, state: Option<(&PreviewBuild, &TaskGuard)>| {
+        if local_only {
+            crate::bucket::without_downloads(|| smart_run(dir, custom, discard, jobs, state))
+        } else {
+            smart_run(dir, custom, discard, jobs, state)
+        }
+    };
     let background = p.get("background").and_then(Value::as_bool).unwrap_or(false);
     // (as Build Previews: the photos named, or the selected ones when more than one is, else
     // everything in view; read first, so a request with bad ids stops nothing: CodeRabbit on #3577)
@@ -915,7 +1008,7 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
     let what = if discard { "discarding smart previews" } else { "smart previews" };
     // a Smart Preview is built from the original: those in a bucket are downloaded, which is asked about first when
     // they add up to more than this computer downloads without asking
-    let agreed = if discard {
+    let agreed = if discard || local_only {
         None
     } else {
         crate::bucket::confirm_photos(s, &ids, crate::bucket::downloads_agreed(p)).map_err(|e| crate::EngineError::Other(format!("{C}: {e}")))?
@@ -923,18 +1016,7 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
     if queue && let Some(queued) = wait_in_line(s, C, p, what, busy, &request_for(C, p, &ids)) {
         return queued;
     }
-    let mut jobs: Vec<SmartJob> = Vec::new();
-    for id in ids {
-        let Some(ph) = s.catalog.photo(id).cloned() else { continue };
-        if !matches!(ph.source, lightcraft_catalog::Source::File { .. }) {
-            continue;
-        }
-        let path = crate::smart::sharded_file_path(&dir, &ph);
-        // Decode the original afresh, with the photo's hot-pixel setting. Cached sources may
-        // carry an imported profile or predate the lens database captured by smart_run.
-        let source = (!discard).then(|| s.media.origin_ref_of(&ph, crate::media::SourceLevel::Preview.max_edge()));
-        jobs.push((id, path, source, Ages::of(&ph)));
-    }
+    let jobs = smart_jobs(s, &dir, &ids, discard);
     let custom = s.smart_previews_dir.is_some();
     if background {
         let state = Arc::new(PreviewBuild { total: jobs.len(), what, ..Default::default() });
@@ -943,7 +1025,10 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
         // (this build always has its row)
         let run = Running { task: Some(task_for(s, &state)), state: state.clone(), agreed };
         let work = move || {
-            if let Err(e) = smart_run(&dir, custom, discard, jobs, run.task.as_ref().map(|task| (&*run.state, task))) {
+            let r = run_jobs(&dir, custom, jobs, run.task.as_ref().map(|task| (&*run.state, task)));
+            // (let go before the build reads as finished: whoever waits for its end can remove them at once)
+            drop(held);
+            if let Err(e) = r {
                 log::warn!("{C}: {e}");
                 *run.state.error.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(e);
             }
@@ -970,7 +1055,8 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
         }
         return Ok(state.json());
     }
-    let r = smart_run(&dir, custom, discard, jobs, None).map_err(|e| bad(C, e))?;
+    let r = run_jobs(&dir, custom, jobs, None).map_err(|e| bad(C, e))?;
+    drop(held);
     Ok(
         json!({"built": r.built, "repaired": r.repaired, "refreshed": r.refreshed, "staleKept": r.stale_kept, "newerKept": r.newer_kept, "removed": r.removed, "failed": r.failed}),
     )
@@ -1156,7 +1242,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Build Smart Previews",
             [],
             None,
-            "{ids?, discard?: bool, background?: bool, queue?: bool} — build (or discard) the smart previews of the selected photos (when more than one is selected; else all in view): compact proxies in the library that keep photos editable and exportable (at proxy size) while their originals are offline; a damaged proxy (cut short) is rebuilt → {built, repaired, refreshed, staleKept, newerKept, removed, failed}; with background (the app's menu) the files are read and written on a worker thread → {total, done, failed, repaired, running, what} like library.buildPreviews (progress: library.previewProgress, stop: library.cancelPreviews). A background one while a preview build runs is refused, or with queue waits in line for it, as library.buildPreviews does → {queued, place}",
+            "{ids?, discard?: bool, background?: bool, queue?: bool, localOnly?: bool} — build (or discard) the smart previews of the selected photos (when more than one is selected; else all in view): compact proxies in the library that keep photos editable and exportable (at proxy size) while their originals are offline; a damaged proxy (cut short) is rebuilt → {built, repaired, refreshed, staleKept, newerKept, removed, failed}; with background (the app's menu) the files are read and written on a worker thread → {total, done, failed, repaired, running, what} like library.buildPreviews (progress: library.previewProgress, stop: library.cancelPreviews). A background one while a preview build runs is refused, or with queue waits in line for it, as library.buildPreviews does → {queued, place}. With localOnly an original in a bucket is never downloaded for its preview: a photo whose original isn't on this computer fails (LightCraft builds this way by itself whenever a bucket original arrives: bucket.fetch)",
             always,
             smart
         ),
@@ -1293,6 +1379,7 @@ mod tests {
             max_edge: 512,
             loader: None,
             fallback: None,
+            remote: false,
             denoise: None,
             camera_profile: None,
             outliers: false,

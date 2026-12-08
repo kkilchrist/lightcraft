@@ -1569,7 +1569,7 @@ fn context_menu_file_actions(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let selected = app.session.selected();
     if crate::bucket::any_in_bucket(app, &selected) {
         if Row::new(crate::i18n::tr("Download Originals")).named("button:contextBucketDownload").show(ui) {
-            crate::bucket::download(app, ui.ctx(), &selected, false);
+            crate::bucket::download(app, ui.ctx(), &selected);
         }
         if Row::new(crate::i18n::tr("Remove Downloads")).named("button:contextBucketEvict").show(ui) {
             let ids: Vec<u64> = selected.iter().map(|i| i.0).collect();

@@ -65,17 +65,23 @@ fn lock(m: &Mutex<State>) -> MutexGuard<'_, State> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// An answer from memory, for the paths it knows ([`Availability::set_instant`]).
+pub type InstantProbe = Arc<dyn Fn(&str) -> Option<bool> + Send + Sync>;
+
 /// File availability, synchronous or cached + background-checked. Cloning shares the cache.
 #[derive(Clone)]
 pub struct Availability {
     probe: ExistsProbe,
+    /// Answers known without a file-system call (an original in a bucket: whether it is in the cache, from memory):
+    /// asked first, in either mode, and never cached. `None` from it: not one of its paths.
+    instant: Option<InstantProbe>,
     background: Option<Waker>,
     state: Arc<Mutex<State>>,
 }
 
 impl Default for Availability {
     fn default() -> Self {
-        Self { probe: Arc::new(fs_exists), background: None, state: Arc::default() }
+        Self { probe: Arc::new(fs_exists), instant: None, background: None, state: Arc::default() }
     }
 }
 
@@ -87,6 +93,11 @@ impl std::fmt::Debug for Availability {
 
 impl Availability {
     /// Replace the existence check (tests: a slow or counting probe). Forgets cached answers.
+    /// Answer the paths `instant` knows from memory with it, at once (see the field).
+    pub fn set_instant(&mut self, instant: InstantProbe) {
+        self.instant = Some(instant);
+    }
+
     pub fn set_probe(&mut self, probe: ExistsProbe) {
         self.probe = probe;
         let mut st = lock(&self.state);
@@ -124,6 +135,9 @@ impl Availability {
     /// Does `path` exist? Synchronous mode: checked now. Background mode: the cached answer
     /// (`None` while unknown); unknown or stale answers are queued for the worker.
     pub fn exists(&self, path: &str) -> Option<bool> {
+        if let Some(known) = self.instant.as_ref().and_then(|i| i(path)) {
+            return Some(known);
+        }
         let Some(wake) = &self.background else {
             return Some((self.probe)(path));
         };

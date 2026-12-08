@@ -41,9 +41,8 @@ pub enum DownloadsThen {
     /// Run command `id` again with `params` and `allowDownloads: true` (an export, a build, a command that reads
     /// originals).
     Command { id: String, params: serde_json::Value },
-    /// Download the originals of photos `ids` (Download Original, the loupe), building their Smart Previews after
-    /// with `smart`.
-    Download { ids: Vec<u64>, smart: bool },
+    /// Download the originals of photos `ids` (Download Original, the loupe).
+    Download { ids: Vec<u64> },
     /// Add objects `keys` of bucket reference `reference` to the library (`bucket.add`): the ones that can only be
     /// described from the whole file.
     Add { reference: String, keys: Vec<String> },
@@ -81,11 +80,10 @@ pub enum Dialog {
         uploads: usize,
     },
     /// File ▸ Import to Bucket… (`dialog.importToBucket`, [`crate::dialogs::import_to_bucket`]): the reference the
-    /// originals are uploaded to, the local files and folders (one per line) and whether Smart Previews are built.
+    /// originals are uploaded to, the local files and folders (one per line).
     ImportToBucket {
         reference: String,
         paths: String,
-        smart_previews: bool,
     },
     /// File ▸ Bucket Uploads… (`dialog.bucketUploads`, [`crate::dialogs::bucket_uploads`]): the originals not yet in
     /// their bucket, read from the upload queue as it shows.

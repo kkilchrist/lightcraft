@@ -43,7 +43,8 @@ fn png(seed: usize) -> Vec<u8> {
 }
 
 /// The rig, with `keys` in the bucket and `added` of them in the library (added where they are, then their downloads
-/// removed: only in the bucket).
+/// removed: only in the bucket). The Smart Previews the add made by itself, from the originals it downloaded, are
+/// discarded: these are photos that have none, as one added by ranged reads and never downloaded.
 fn rig(tag: &str, keys: &[&str], added: &[&str], offline: bool) -> Rig {
     let dir = std::env::temp_dir().join(format!("lc-ui-bucket-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -73,7 +74,8 @@ fn rig(tag: &str, keys: &[&str], added: &[&str], offline: bool) -> Rig {
     s.bucket_cache_dir = Some(dir.join("cache"));
     s.reload_buckets();
     if !added.is_empty() {
-        s.execute("bucket.add", &json!({"ref": "main", "keys": added})).unwrap();
+        let v = s.execute("bucket.add", &json!({"ref": "main", "keys": added, "wait": true})).unwrap();
+        s.execute("library.smartPreviews", &json!({"ids": v["imported"], "discard": true})).unwrap();
     }
     let mut app = LightcraftApp::new(s, Services { png: None, ..Default::default() });
     app.ui.left_panel = true;
@@ -116,6 +118,16 @@ fn photos(h: &Headless) -> Vec<PhotoId> {
     let mut ids: Vec<PhotoId> = h.app.session.catalog.photos().map(|p| p.id).collect();
     ids.sort();
     ids
+}
+
+/// The Smart Previews of the originals that arrived are built (or failed): nothing listed, read or building, so the
+/// originals are no longer held for them.
+fn arrivals_done(h: &mut Headless) -> bool {
+    h.step_until(T, |h| {
+        !h.app.ui.bucket.arrivals_checking
+            && !h.app.session.bucket.as_ref().is_some_and(|b| b.has_arrivals())
+            && !h.app.session.preview_build.as_ref().is_some_and(|b| b.running())
+    })
 }
 
 fn state(r: &Rig, id: PhotoId) -> BucketState {
@@ -340,6 +352,8 @@ fn requests_to_a_bucket_never_hold_the_window() {
     assert_eq!(waited["result"]["finished"], true, "{waited}");
 
     // All Metadata of a photo only in the bucket: downloaded on a worker, then the dialog
+    // (once the Smart Previews of what was downloaded are built: the originals are held until then)
+    assert!(arrivals_done(&mut r.h));
     crate::bucket::originals_changed(&mut r.h.app);
     run(&mut r.h, "bucket.evict", json!({}));
     run(&mut r.h, "library.select", json!({"ids": [ids[0].0]}));
@@ -451,14 +465,16 @@ fn the_window_asks_before_downloads_past_the_limit() {
     // Download Original for both: asked, then downloaded
     let photos_ = photos(&r.h);
     let ctx = r.h.view.ctx.clone();
-    crate::bucket::download(&mut r.h.app, &ctx, &photos_, false);
+    crate::bucket::download(&mut r.h.app, &ctx, &photos_);
     assert!(matches!(asks(&r.h), Some((2, _, crate::state::DownloadsThen::Download { .. }))), "{:?}", r.h.app.ui.dialog);
     assert_eq!(r.fake.whole_downloads(), before);
     confirm(&mut r.h);
     assert!(r.h.step_until(T, |h| !h.busy() && h.app.ui.bucket.fetching.is_empty()), "downloaded");
     assert!(photos_.iter().all(|id| state(&r, *id) == BucketState::Local));
 
-    // the build, agreed to in the question, runs
+    // the build, agreed to in the question, runs (of photos without the Smart Previews the downloads left)
+    assert!(arrivals_done(&mut r.h));
+    run(&mut r.h, "library.smartPreviews", json!({"ids": ids, "discard": true}));
     run(&mut r.h, "bucket.evict", json!({}));
     crate::bucket::originals_changed(&mut r.h.app);
     assert!(r.h.app.run("library.smartPreviews", json!({"ids": ids, "background": true})).is_err());
@@ -596,4 +612,44 @@ fn the_add_row_says_how_much_was_read() {
     };
     assert_eq!(crate::panels::activity::detail_line(&task), "312 of 1000 · 1.5 GB read");
     assert_eq!(crate::panels::activity::detail_line(&TaskInfo { bytes_read: 0, ..task }), "312 of 1000", "nothing read: nothing said");
+}
+
+/// An original that comes onto this computer gets its Smart Preview by itself, with nobody asking: after Download
+/// Original the window builds it (the files read and the preview built off the window's thread), and `bucket.fetch`
+/// with `wait`, from the control channel, answers once it is there. The photo then shows with its original removed
+/// and no request to the bucket.
+#[test]
+fn a_downloaded_original_leaves_its_smart_preview() {
+    use lightcraft_engine::cmd::previews::has_smart_preview;
+    let mut r = rig("arrivals", &["a.png", "b.png"], &["a.png", "b.png"], false);
+    let ids = photos(&r.h);
+    assert!(ids.iter().all(|id| !has_smart_preview(&r.h.app.session, *id)), "the rig's photos have none");
+    let violations = lightcraft_engine::bucket::window_violations();
+
+    let ctx = r.h.view.ctx.clone();
+    crate::bucket::download(&mut r.h.app, &ctx, &ids[..1]);
+    assert!(r.h.step_until(T, |h| has_smart_preview(&h.app.session, ids[0])), "built by itself after the download");
+    assert!(!has_smart_preview(&r.h.app.session, ids[1]), "only of the original that arrived");
+
+    let got = r.h.request("engine.execute", json!({"command": "bucket.fetch", "params": {"ids": [ids[1].0], "wait": true}}), T);
+    // (built for this answer, or by the window a moment before it looked)
+    let said = &got["result"]["smartPreviews"];
+    let there: Vec<&serde_json::Value> = ["built", "existing"].iter().flat_map(|k| said[*k].as_array().into_iter().flatten()).collect();
+    assert_eq!((there, &said["failed"]), (vec![&json!(ids[1].0)], &json!([])), "{got}");
+    assert!(has_smart_preview(&r.h.app.session, ids[1]), "there when the command answers");
+    assert_eq!(lightcraft_engine::bucket::window_violations(), violations, "nothing read on the window's thread");
+
+    // only in the bucket again: shown from the Smart Previews, nothing asked of the bucket
+    assert!(arrivals_done(&mut r.h) && r.h.settle(T));
+    // (removed as Remove Download does: the renderer is told in the same frame, so no load still takes them for here)
+    let evicted = r.h.app.run("bucket.evict", json!({})).unwrap();
+    assert_eq!(evicted["kept"], json!([]), "{evicted}");
+    crate::bucket::originals_changed(&mut r.h.app);
+    run(&mut r.h, "library.clearPreviews", json!({}));
+    r.fake.clear_calls();
+    run(&mut r.h, "library.select", json!({"ids": [ids[0].0]}));
+    r.h.app.ui.view = crate::state::ViewMode::Detail;
+    assert!(r.h.step_until(T, |h| h.app.renderer.failure_of(Slot::Main, ids[0]).is_none() && !h.busy()), "rendered");
+    assert!(r.h.settle(T));
+    assert!(r.fake.calls().is_empty(), "{:?}", r.fake.calls());
 }

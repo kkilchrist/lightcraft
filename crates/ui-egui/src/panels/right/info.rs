@@ -365,19 +365,13 @@ fn bucket_lines(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, p: &ligh
         Where::Remote | Where::Unreachable | Where::Downloading { .. } => {
             let label = if busy { crate::i18n::tr("Downloading…") } else { crate::i18n::tr("Download Original") };
             if text_button(ui, "infoBucketDownload", label, busy)
-                .on_hover_text(crate::i18n::tr("Keep the original on this computer: opening and exporting use it"))
+                .on_hover_text(crate::i18n::tr(
+                    "Keep the original on this computer: opening and exporting use it, and its Smart Preview is built from it",
+                ))
                 .clicked()
                 && !busy
             {
-                crate::bucket::download(app, ui.ctx(), &[p.id], false);
-            }
-            if !smart
-                && text_button(ui, "infoBucketSmart", crate::i18n::tr("Download & Build Smart Preview"), busy)
-                    .on_hover_text(crate::i18n::tr("A Smart Preview is built from the original, so it is downloaded first"))
-                    .clicked()
-                && !busy
-            {
-                crate::bucket::download(app, ui.ctx(), &[p.id], true);
+                crate::bucket::download(app, ui.ctx(), &[p.id]);
             }
         }
         Where::Local => {

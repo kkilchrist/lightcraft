@@ -336,6 +336,9 @@ pub struct BucketStore {
     downloads: Mutex<HashMap<String, (u64, u64)>>,
     /// One download per photo at a time: a second load waits for the first and then finds the file cached.
     inflight: Mutex<HashMap<String, Arc<Gate>>>,
+    /// Originals that came onto this computer whole and that nobody has looked at yet ([`super::arrivals`]): their
+    /// catalog paths, each once.
+    arrivals: Mutex<Vec<String>>,
     ranged: Mutex<BTreeMap<String, RangedTally>>,
     routes: Mutex<HashMap<String, ProbeRoute>>,
     backoff: Mutex<Duration>,
@@ -515,6 +518,7 @@ impl BucketStore {
             activity,
             downloads: Mutex::new(HashMap::new()),
             inflight: Mutex::new(HashMap::new()),
+            arrivals: Mutex::new(Vec::new()),
             ranged: Mutex::new(BTreeMap::new()),
             routes: Mutex::new(HashMap::new()),
             backoff: Mutex::new(OFFLINE_BACKOFF),
@@ -1096,6 +1100,25 @@ impl BucketStore {
         self.fetch_as(path, None, bound.as_ref())
     }
 
+    /// `path`'s original is on this computer whole (downloaded, or waiting for its upload): listed for
+    /// [`super::arrivals`], which gives the photo its content hash and its Smart Preview. No work here.
+    pub fn note_arrival(&self, path: &str) {
+        let mut a = lock(&self.arrivals);
+        if !a.iter().any(|p| p == path) {
+            a.push(path.to_string());
+        }
+    }
+
+    /// Whether originals arrived that nobody has looked at yet (memory only).
+    pub fn has_arrivals(&self) -> bool {
+        !lock(&self.arrivals).is_empty()
+    }
+
+    /// The arrivals listed, taken off the list.
+    pub fn take_arrivals(&self) -> Vec<String> {
+        std::mem::take(&mut *lock(&self.arrivals))
+    }
+
     /// How many loads are downloading or waiting for `path`'s original now.
     #[cfg(test)]
     pub(crate) fn loads_waiting(&self, path: &str) -> usize {
@@ -1177,6 +1200,8 @@ impl BucketStore {
             return Err(format!("{shown}: {}: {e}", dest.display()));
         }
         self.read_bytes.fetch_add(meta.size, Ordering::Relaxed);
+        // (the whole original is here: its Smart Preview is made from it, by whoever drains the list)
+        self.note_arrival(path);
         let mut info = self.said(&remote, &l.key, &meta);
         if let (Some(body), Some(said)) = (&meta.body_sha256, info.sha256.clone())
             && !said.verified

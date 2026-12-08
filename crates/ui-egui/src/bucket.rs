@@ -43,6 +43,8 @@ pub struct BucketUi {
     pub(crate) failed: HashMap<PhotoId, String>,
     /// The photos the window is downloading now (one worker each run).
     pub(crate) fetching: Vec<PhotoId>,
+    /// A worker is reading the originals that arrived ([`arrivals_tick`]): one at a time.
+    pub(crate) arrivals_checking: bool,
     /// The Connect Bucket dialog's state besides its fields.
     pub(crate) connect: crate::dialogs::connect_bucket::ConnectState,
     /// The Import to Bucket dialog's state besides its fields, and whether such an import is running.
@@ -207,9 +209,9 @@ pub(crate) fn downloads_confirmed(app: &mut LightcraftApp, then: &crate::state::
             params["allowDownloads"] = serde_json::json!(true);
             app.run(id, params)
         }
-        DownloadsThen::Download { ids, smart } => {
+        DownloadsThen::Download { ids } => {
             let ids: Vec<PhotoId> = ids.iter().map(|i| PhotoId(*i)).collect();
-            start_downloads(app, &ids, *smart, true).map(|()| serde_json::json!({"downloading": ids.len()}))
+            start_downloads(app, &ids, true).map(|()| serde_json::json!({"downloading": ids.len()}))
         }
         DownloadsThen::Add { reference, keys } => add_keys(app, reference, keys.clone(), true),
     }
@@ -332,16 +334,16 @@ pub(crate) fn error_text(error: &str) -> String {
 /// Download the originals of `ids` (those in a bucket and not downloaded) into the cache on a worker thread, as
 /// `bucket.fetch` does: each has its `bucketDownload` row on the activity stack, which cancels it. When done, the
 /// renderer is told the originals are here, and a failure is kept for the Info panel and the loupe.
-/// With `then_smart`, the Smart Previews of the photos downloaded are built after (in the background).
+/// The Smart Previews of the photos downloaded are built after, by themselves ([`arrivals_tick`]).
 /// More than this computer downloads without asking is asked about first ([`crate::state::Dialog::ConfirmDownloads`]).
-pub(crate) fn download(app: &mut LightcraftApp, ctx: &egui::Context, ids: &[PhotoId], then_smart: bool) {
-    if let Err(e) = start_downloads(app, ids, then_smart, false) {
+pub(crate) fn download(app: &mut LightcraftApp, ctx: &egui::Context, ids: &[PhotoId]) {
+    if let Err(e) = start_downloads(app, ids, false) {
         app.toast(ctx, e);
     }
 }
 
 /// [`download`]; `agreed`: the person said Download to the question, so nothing is asked.
-fn start_downloads(app: &mut LightcraftApp, ids: &[PhotoId], then_smart: bool, agreed: bool) -> Result<(), String> {
+fn start_downloads(app: &mut LightcraftApp, ids: &[PhotoId], agreed: bool) -> Result<(), String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let Some(store) = app.session.bucket.clone() else { return Ok(()) };
@@ -358,7 +360,7 @@ fn start_downloads(app: &mut LightcraftApp, ids: &[PhotoId], then_smart: bool, a
         // (sized from what is known of the objects: no request on this thread)
         let need = store.download_need(&paths);
         if let Some(limit) = store.limit_hit(&need).filter(|_| !agreed) {
-            let then = crate::state::DownloadsThen::Download { ids: todo.iter().map(|(id, _)| id.0).collect(), smart: then_smart };
+            let then = crate::state::DownloadsThen::Download { ids: todo.iter().map(|(id, _)| id.0).collect() };
             app.ui.dialog = Some(crate::state::Dialog::ConfirmDownloads { files: need.files.len(), bytes: need.bytes, limit, then });
             return Ok(());
         }
@@ -376,24 +378,14 @@ fn start_downloads(app: &mut LightcraftApp, ids: &[PhotoId], then_smart: bool, a
             drop(allowed);
             results
         };
-        let done = move |app: &mut LightcraftApp, ctx: &egui::Context, results: Vec<(PhotoId, Result<(), String>)>| {
-            let mut fetched = Vec::new();
+        let done = move |app: &mut LightcraftApp, _: &egui::Context, results: Vec<(PhotoId, Result<(), String>)>| {
             for (id, r) in results {
                 app.ui.bucket.fetching.retain(|f| *f != id);
-                match r {
-                    Ok(()) => fetched.push(id.0),
-                    Err(e) => {
-                        app.ui.bucket.failed.insert(id, e);
-                    }
+                if let Err(e) = r {
+                    app.ui.bucket.failed.insert(id, e);
                 }
             }
             originals_changed(app);
-            if then_smart
-                && !fetched.is_empty()
-                && let Err(e) = app.run("library.smartPreviews", serde_json::json!({"ids": fetched, "background": true}))
-            {
-                app.toast(ctx, e);
-            }
         };
         if let Err(e) = crate::tasks::spawn(app, crate::i18n::tr("Downloading originals"), None, work, done) {
             app.ui.bucket.fetching.retain(|f| !ids.contains(f));
@@ -403,7 +395,7 @@ fn start_downloads(app: &mut LightcraftApp, ids: &[PhotoId], then_smart: bool, a
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = (app, ids, then_smart, agreed);
+        let _ = (app, ids, agreed);
         Ok(())
     }
 }
@@ -531,6 +523,40 @@ pub(crate) fn originals_changed(app: &mut LightcraftApp) {
     app.renderer.retry_bucket(None);
     app.renderer.forget(crate::render::Slot::Main);
 }
+
+/// Every frame: when originals came onto this computer whole (a download, whoever asked for it; an import into a
+/// bucket), give those photos their content hash and their Smart Preview (`lightcraft_engine::bucket::arrivals`). The
+/// files are read on a worker; the build is the Smart Preview one, with its row. While a Smart Preview build runs or
+/// waits, what arrives stays listed and is built after it, together.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn arrivals_tick(app: &mut LightcraftApp) {
+    use lightcraft_engine::bucket::arrivals;
+    if app.ui.bucket.arrivals_checking || !arrivals::ready(&app.session) {
+        return;
+    }
+    let Some(mut arrived) = arrivals::collect(&mut app.session, &[]) else { return };
+    let library = app.session.library_generation();
+    let work = move || {
+        arrived.work();
+        arrived
+    };
+    let done = move |app: &mut LightcraftApp, _: &egui::Context, arrived: arrivals::Arrivals| {
+        app.ui.bucket.arrivals_checking = false;
+        if app.session.library_generation() != library {
+            return;
+        }
+        if let Err(e) = arrived.apply(&mut app.session, false) {
+            log::warn!("smart previews of downloaded originals: {e}");
+        }
+    };
+    match crate::tasks::spawn(app, crate::i18n::tr("Checking downloaded originals"), None, work, done) {
+        Ok(()) => app.ui.bucket.arrivals_checking = true,
+        Err(e) => log::warn!("{e}"),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn arrivals_tick(_app: &mut LightcraftApp) {}
 
 /// The reference a `bucket://<ref>/<key>` location is under.
 #[cfg(not(target_arch = "wasm32"))]

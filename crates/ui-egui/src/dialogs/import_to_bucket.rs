@@ -62,7 +62,7 @@ fn lines(text: &str) -> Vec<String> {
     text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect()
 }
 
-/// `dialog.importToBucket {ref?, paths?, smartPreviews?, choose?: "files" | "folder"}`: open the dialog (or, when it
+/// `dialog.importToBucket {ref?, paths?, choose?: "files" | "folder"}`: open the dialog (or, when it
 /// is open, add `paths` to it). `choose` asks the host's file dialog first; its answer comes back as `paths`.
 pub(crate) fn open(app: &mut LightcraftApp, id: &str, p: &Value) -> Result<Value, String> {
     if let Some(why) = unavailable(app) {
@@ -96,10 +96,9 @@ pub(crate) fn open(app: &mut LightcraftApp, id: &str, p: &Value) -> Result<Value
             return Ok(Value::Null);
         }
     }
-    let smart = p.get("smartPreviews").and_then(Value::as_bool);
     let wanted = p.get("ref").and_then(Value::as_str).map(str::to_string);
     // an open dialog takes the paths chosen for it, keeping what was set in it
-    if let Some(Dialog::ImportToBucket { reference, paths: text, smart_previews }) = app.ui.dialog.as_mut() {
+    if let Some(Dialog::ImportToBucket { reference, paths: text }) = app.ui.dialog.as_mut() {
         for path in paths {
             if !lines(text).contains(&path) {
                 if !text.trim().is_empty() && !text.ends_with('\n') {
@@ -110,9 +109,6 @@ pub(crate) fn open(app: &mut LightcraftApp, id: &str, p: &Value) -> Result<Value
         }
         if let Some(r) = wanted {
             *reference = r;
-        }
-        if let Some(s) = smart {
-            *smart_previews = s;
         }
         return Ok(json!({"paths": lines(text)}));
     }
@@ -133,7 +129,7 @@ pub(crate) fn open(app: &mut LightcraftApp, id: &str, p: &Value) -> Result<Value
             .unwrap_or_default(),
     };
     app.ui.bucket.import = ImportState { profiles, running: app.ui.bucket.import.running, error: None };
-    app.ui.dialog = Some(Dialog::ImportToBucket { reference, paths: paths.join("\n"), smart_previews: smart.unwrap_or(true) });
+    app.ui.dialog = Some(Dialog::ImportToBucket { reference, paths: paths.join("\n") });
     Ok(json!({"paths": paths}))
 }
 
@@ -148,7 +144,7 @@ pub(crate) fn can_confirm(app: &LightcraftApp, dlg: &Dialog) -> bool {
 /// Import: check the request with the engine, then read the files on a worker thread; the dialog closes. A refusal
 /// keeps it open with the reason under the fields (and is the command's error, for automation).
 pub(crate) fn confirm(app: &mut LightcraftApp, dlg: &Dialog) -> Result<Value, String> {
-    let Dialog::ImportToBucket { reference, paths, smart_previews } = dlg else { return Ok(Value::Null) };
+    let Dialog::ImportToBucket { reference, paths } = dlg else { return Ok(Value::Null) };
     let refused = |app: &mut LightcraftApp, why: String| {
         app.ui.bucket.import.error = Some(why.clone());
         Err(why)
@@ -167,12 +163,11 @@ pub(crate) fn confirm(app: &mut LightcraftApp, dlg: &Dialog) -> Result<Value, St
     if paths.is_empty() {
         return refused(app, crate::i18n::tr("Add the files or folders to import").to_string());
     }
-    start(app, &r.id, paths, *smart_previews).or_else(|e| refused(app, e))
+    start(app, &r.id, paths).or_else(|e| refused(app, e))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn start(app: &mut LightcraftApp, reference: &str, paths: Vec<String>, smart: bool) -> Result<Value, String> {
-    // (Smart Previews are built after, in the background: not while the import holds the session)
+fn start(app: &mut LightcraftApp, reference: &str, paths: Vec<String>) -> Result<Value, String> {
     let params = json!({"ref": reference, "paths": paths});
     let mut job = lightcraft_engine::bucket::UploadImport::new(&mut app.session, &params).map_err(|e| {
         let e = e.to_string();
@@ -192,7 +187,7 @@ fn start(app: &mut LightcraftApp, reference: &str, paths: Vec<String>, smart: bo
             return;
         }
         match app.session.execute_fn("bucket.import", |s| job.finish(s)) {
-            Ok(v) => finished(app, ctx, &v, smart),
+            Ok(v) => finished(app, ctx, &v),
             Err(e) => app.toast_error(ctx, crate::i18n::tr_format!("Import failed: {e}", e = e)),
         }
     };
@@ -202,13 +197,14 @@ fn start(app: &mut LightcraftApp, reference: &str, paths: Vec<String>, smart: bo
 }
 
 #[cfg(target_arch = "wasm32")]
-fn start(_app: &mut LightcraftApp, _reference: &str, _paths: Vec<String>, _smart: bool) -> Result<Value, String> {
+fn start(_app: &mut LightcraftApp, _reference: &str, _paths: Vec<String>) -> Result<Value, String> {
     Err(crate::i18n::tr("This window doesn't read buckets").to_string())
 }
 
-/// The import ended: show its photos, build their Smart Previews in the background when asked, and say what happened.
+/// The import ended: show its photos and say what happened. (Their Smart Previews are built by themselves, from the
+/// copies waiting for their upload: [`crate::bucket::arrivals_tick`].)
 #[cfg(not(target_arch = "wasm32"))]
-fn finished(app: &mut LightcraftApp, ctx: &egui::Context, v: &Value, smart: bool) {
+fn finished(app: &mut LightcraftApp, ctx: &egui::Context, v: &Value) {
     // their grid thumbnails kept from the files in hand, on a worker
     crate::bucket_control::keep_thumbnails(app, v);
     let ids = |k: &str| -> Vec<u64> { v[k].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default() };
@@ -219,12 +215,6 @@ fn finished(app: &mut LightcraftApp, ctx: &egui::Context, v: &Value, smart: bool
             let _ = app.run("library.source", json!({"kind": "all"}));
         }
         let _ = app.run("library.select", json!({"ids": [first]}));
-    }
-    if smart
-        && !imported.is_empty()
-        && let Err(e) = app.run("library.smartPreviews", json!({"ids": imported, "background": true}))
-    {
-        app.toast(ctx, e);
     }
     crate::bucket::originals_changed(app);
     let n = imported.len();
@@ -270,7 +260,7 @@ fn problem(ui: &mut egui::Ui, t: &Tokens, widget: &str, text: &str) {
 /// The body: what happens, the bucket, the files, Smart Previews, and why Import can't be pressed.
 pub(crate) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, confirm: &mut bool, dlg: &mut Dialog) {
     let _ = confirm;
-    let Dialog::ImportToBucket { reference, paths, smart_previews } = dlg else { return };
+    let Dialog::ImportToBucket { reference, paths } = dlg else { return };
     dim(
         ui,
         t,
@@ -349,8 +339,7 @@ pub(crate) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, confi
     }
 
     ui.add_space(8.0);
-    super::dialog_check(ui, "check:importBucketSmart", "Build Smart Previews", smart_previews);
-    dim(ui, t, crate::i18n::tr("Edit the photos from their Smart Previews once the originals are only in the bucket."));
+    dim(ui, t, crate::i18n::tr("Smart Previews are built from the files, so the photos can be edited once the originals are only in the bucket."));
 
     if let Some(e) = app.ui.bucket.import.error.clone() {
         ui.add_space(6.0);

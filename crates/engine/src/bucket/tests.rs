@@ -63,8 +63,17 @@ fn path(key: &str) -> String {
     Location::new("main", key).to_path()
 }
 
+/// (with `wait`: an original the add downloaded whole has its Smart Preview when this returns, not a build still
+/// running behind the test)
 fn add(s: &mut Session, keys: &[&str]) -> Value {
-    s.execute("bucket.add", &json!({"ref": "main", "keys": keys})).unwrap()
+    s.execute("bucket.add", &json!({"ref": "main", "keys": keys, "wait": true})).unwrap()
+}
+
+/// As [`add`], for a test of a photo that has no Smart Preview: the ones made by themselves are discarded.
+fn add_bare(s: &mut Session, keys: &[&str]) -> Value {
+    let v = add(s, keys);
+    s.execute("library.smartPreviews", &json!({"ids": v["imported"], "discard": true})).unwrap();
+    v
 }
 
 fn files_under(dir: &Path) -> Vec<PathBuf> {
@@ -700,7 +709,7 @@ fn a_raw_with_a_smart_preview_gets_its_grid_thumbnail_with_no_request() {
 fn a_grid_thumbnail_that_cant_be_made_is_an_error() {
     let mut r = rig("thumb-error");
     r.fake.put("shoot/a.jpg", jpeg(96, 64, 3));
-    add(&mut r.s, &["shoot/a.jpg"]);
+    add_bare(&mut r.s, &["shoot/a.jpg"]);
     let id = r.s.active().unwrap();
     r.s.execute("bucket.evict", &json!({})).unwrap();
     r.s.execute("bucket.cache", &json!({"maxUnpromptedDownloadPerFileMb": 0})).unwrap();
@@ -716,7 +725,7 @@ fn a_grid_thumbnail_that_cant_be_made_is_an_error() {
 fn a_thumbnail_downloads_an_original_whole_within_the_limit() {
     let mut r = rig("thumb-whole");
     r.fake.put("shoot/a.jpg", jpeg(96, 64, 3));
-    add(&mut r.s, &["shoot/a.jpg"]);
+    add_bare(&mut r.s, &["shoot/a.jpg"]);
     r.fake.whole_labels.lock().unwrap().clear();
     let id = r.s.active().unwrap();
     let thumb = |r: &mut Rig| r.s.execute("photo.gridThumbnail", &json!({"id": id.0, "fresh": true}));
@@ -1257,7 +1266,8 @@ fn a_writers_sha256_is_checked_by_the_first_whole_download() {
     assert_eq!((before[0]["sha256"]["verified"].as_bool(), before[1]["sha256"]["verified"].as_bool()), (Some(false), Some(false)), "{before:?}");
     assert_eq!((r.fake.whole_downloads(), r.fake.hashed_downloads.load(Ordering::Relaxed)), (0, 0), "no download to verify");
 
-    let fetched = r.s.execute("bucket.fetch", &json!({"ids": ids})).unwrap();
+    // (`wait`: their Smart Previews are made before the answer, not by a build that still holds the originals)
+    let fetched = r.s.execute("bucket.fetch", &json!({"ids": ids, "wait": true})).unwrap();
     assert_eq!(fetched["fetched"].as_array().unwrap().len(), 3, "{fetched}");
     assert_eq!(r.fake.hashed_downloads.load(Ordering::Relaxed), 2, "the provider's is never hashed against");
     let after = sha256_status(&mut r.s, &ids);
@@ -1268,7 +1278,7 @@ fn a_writers_sha256_is_checked_by_the_first_whole_download() {
 
     // downloaded again: the confirmed one isn't hashed again; the false one stays dropped, here and in a later session
     r.s.execute("bucket.evict", &json!({"ids": ids})).unwrap();
-    r.s.execute("bucket.fetch", &json!({"ids": [ids[0], ids[2]]})).unwrap();
+    r.s.execute("bucket.fetch", &json!({"ids": [ids[0], ids[2]], "wait": true})).unwrap();
     assert_eq!(r.fake.whole_downloads(), 5);
     assert_eq!(r.fake.hashed_downloads.load(Ordering::Relaxed), 2);
     r.store.flush_objects();
@@ -1315,4 +1325,151 @@ fn a_stopped_download_is_not_started_again_by_a_load_that_waited_for_it() {
     r.fake.hold_downloads.store(false, Ordering::Relaxed);
     r.store.fetch(&p).expect("asked for again: downloaded");
     assert_eq!(r.fake.whole_downloads(), 2);
+}
+
+fn smart_file(r: &Rig, id: PhotoId) -> PathBuf {
+    crate::smart::file_path(r.s.media.smart_dir.as_ref().unwrap(), r.s.catalog.photo(id).unwrap())
+}
+
+fn dng() -> Vec<u8> {
+    let fixture = crate::files::tests::Fixture { dng: true, sony: true, ..Default::default() };
+    crate::files::tests::tiff_with_preview_strip(&jpeg(256, 172, 1), 3_000_000, fixture)
+}
+
+/// Whenever a photo's original is on this computer whole, its Smart Preview is made by itself, so the original never
+/// has to be downloaded again to look at the photo: here by `bucket.fetch`, which with `wait` answers once it is
+/// there. A photo added by ranged reads had no content hash: it gets the one an import computes, from the same file,
+/// and that is not "the file was replaced": what was found in the photo (its faces) is kept. With the original evicted
+/// the photo then renders with no request at all.
+#[test]
+fn a_downloaded_original_gets_its_smart_preview_by_itself() {
+    let mut r = rig("arrive-fetch");
+    r.fake.put("shoot/b.dng", dng());
+    let added = add(&mut r.s, &["shoot/b.dng"]);
+    let id = r.s.active().unwrap();
+    assert_eq!(r.fake.whole_downloads(), 0, "added by ranged reads");
+    assert!(added.get("smartPreviews").is_none(), "nothing arrived: {added}");
+    assert!(r.s.catalog.photo(id).unwrap().content_hash.is_none());
+    r.s.faces.scanned.insert(id.0);
+    let before = r.s.undo.len();
+
+    let got = r.s.execute("bucket.fetch", &json!({"ids": [id.0], "wait": true})).unwrap();
+    let sp = &got["smartPreviews"];
+    assert_eq!((&sp["hashed"], &sp["built"], &sp["failed"]), (&json!([id.0]), &json!([id.0]), &json!([])), "{got}");
+    assert!(crate::smart::is_valid(&smart_file(&r, id)), "under the name its content gives");
+    let hash = r.s.catalog.photo(id).unwrap().content_hash.clone().expect("the hash an import computes");
+    {
+        let (file, _lease) = r.store.local_file(&path("shoot/b.dng")).unwrap();
+        assert_eq!(Some(hash), crate::cmd::missing::file_hash(&file.to_string_lossy()));
+    }
+    assert!(r.s.faces.scanned.contains(id.0), "the same file: its faces are kept");
+    assert_eq!(r.s.undo.len(), before, "not an undo step");
+    assert_eq!(r.fake.whole_downloads(), 1);
+
+    // asked again: nothing to do but say it is there
+    let again = r.s.execute("bucket.fetch", &json!({"ids": [id.0], "wait": true})).unwrap();
+    assert_eq!((&again["smartPreviews"]["existing"], &again["smartPreviews"]["built"]), (&json!([id.0]), &json!([])), "{again}");
+
+    r.s.execute("bucket.evict", &json!({})).unwrap();
+    assert!(!r.store.is_local(&path("shoot/b.dng")));
+    r.fake.clear_calls();
+    r.s.media.rendered.clear();
+    r.s.media.clear_sources();
+    r.s.media.forget(id);
+    r.s.render_now(id, 48, 32).expect("renders from the smart preview");
+    assert!(r.fake.calls().is_empty(), "no request once the smart preview is there: {:?}", r.fake.calls());
+}
+
+/// A Smart Preview made while the photo had no content hash is under the name its location gave. When the hash is
+/// filled it is moved to the name the content gives, not built again.
+#[test]
+fn a_smart_preview_under_its_location_name_is_moved_not_rebuilt() {
+    let mut r = rig("arrive-rename");
+    r.fake.put("shoot/b.dng", dng());
+    add(&mut r.s, &["shoot/b.dng"]);
+    let id = r.s.active().unwrap();
+    assert_eq!(r.s.execute("library.smartPreviews", &json!({})).unwrap()["built"], 1);
+    let old = smart_file(&r, id);
+    let bytes = std::fs::read(&old).unwrap();
+    let got = r.s.execute("bucket.fetch", &json!({"ids": [id.0], "wait": true})).unwrap();
+    let sp = &got["smartPreviews"];
+    assert_eq!((&sp["hashed"], &sp["renamed"], &sp["built"]), (&json!([id.0]), &json!([id.0]), &json!([])), "{got}");
+    let new = smart_file(&r, id);
+    assert_ne!(old, new);
+    assert!(!old.exists(), "moved");
+    assert_eq!(std::fs::read(&new).unwrap(), bytes, "the same file");
+    assert_eq!(r.fake.whole_downloads(), 1, "the one download the first build made");
+}
+
+/// The other ways an original arrives: an add that has to download it whole to describe it (no second download for
+/// the Smart Preview), and a grid thumbnail's whole download, after which whoever drains the list (the window's frame
+/// tick; here by hand) builds it in the background. A photo whose content already has a Smart Preview (made from a
+/// file on this computer with the same bytes) gets none built.
+#[test]
+fn an_add_and_a_thumbnail_download_leave_a_smart_preview() {
+    let mut r = rig("arrive-add");
+    r.fake.put("shoot/a.jpg", jpeg(96, 64, 3));
+    let added = r.s.execute("bucket.add", &json!({"ref": "main", "keys": ["shoot/a.jpg"], "wait": true})).unwrap();
+    let id = PhotoId(added["imported"][0].as_u64().unwrap());
+    assert_eq!(added["smartPreviews"]["built"], json!([id.0]), "{added}");
+    assert!(crate::smart::is_valid(&smart_file(&r, id)));
+    assert_eq!(r.fake.whole_downloads(), 1, "downloaded once, for the add and the smart preview: {:?}", r.fake.calls());
+
+    // a photo added by ranged reads whose bytes are a file's on this computer that has its Smart Preview: once its
+    // original is here and hashed, the content has one already, and none is built
+    let local = r.lib.join("local.dng");
+    std::fs::write(&local, dng()).unwrap();
+    let here = r.s.execute("library.import", &json!({"paths": [local.to_string_lossy()]})).unwrap();
+    assert_eq!(r.s.execute("library.smartPreviews", &json!({"ids": here["imported"]})).unwrap()["built"], 1, "{here}");
+    r.fake.put("shoot/twin.dng", dng());
+    let twin = r.s.execute("bucket.add", &json!({"ref": "main", "keys": ["shoot/twin.dng"]})).unwrap();
+    let got = r.s.execute("bucket.fetch", &json!({"ids": twin["imported"], "wait": true})).unwrap();
+    let sp = &got["smartPreviews"];
+    assert_eq!((&sp["hashed"], &sp["existing"], &sp["built"]), (&twin["imported"], &twin["imported"], &json!([])), "{got}");
+    r.fake.clear_calls();
+
+    // a grid thumbnail downloads the original whole: listed, then built in the background, with no other download
+    r.s.execute("library.smartPreviews", &json!({"ids": [id.0], "discard": true})).unwrap();
+    r.s.execute("bucket.evict", &json!({})).unwrap();
+    assert!(!r.store.has_arrivals());
+    assert_eq!(r.s.execute("photo.gridThumbnail", &json!({"id": id.0, "fresh": true})).unwrap()["ok"], true);
+    assert!(r.store.has_arrivals() && super::arrivals::ready(&r.s), "the download listed it");
+    let started = super::arrivals::drain(&mut r.s, &[], false);
+    assert_eq!(started["building"], json!([id.0]), "{started}");
+    let t0 = std::time::Instant::now();
+    while r.s.preview_build.as_ref().is_some_and(|b| b.running()) && t0.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(crate::smart::is_valid(&smart_file(&r, id)), "built in the background");
+    assert_eq!(r.s.activity.list().iter().filter(|t| t.kind == "smartPreviews").count(), 0, "its row is gone with it");
+    assert_eq!(r.fake.whole_downloads(), 1, "{:?}", r.fake.calls());
+}
+
+/// In the app, whether a file is there is checked in the background and unknown until answered. A photo whose original
+/// is only in its bucket doesn't wait for that: it is known at once, and its Smart Preview is loaded first, so neither
+/// its grid thumbnail nor its render downloads the original while the answers are still unknown (after a start, after
+/// an original is removed).
+#[test]
+fn a_smart_preview_is_used_before_anything_is_known_of_the_files() {
+    let mut r = rig("smart-first");
+    r.fake.put("shoot/a.jpg", jpeg(96, 64, 3));
+    add(&mut r.s, &["shoot/a.jpg"]);
+    let id = r.s.active().unwrap();
+    assert!(crate::smart::is_valid(&smart_file(&r, id)));
+    r.s.execute("bucket.evict", &json!({})).unwrap();
+    // as the app: answers come later, from a worker
+    r.s.media.availability.run_in_background(Arc::new(|| {}));
+    let probe = r.s.media.availability.probe();
+    r.s.media.availability.set_probe(probe);
+    assert!(r.s.media.availability.is_offline(&path("shoot/a.jpg")), "known at once, from memory");
+    r.fake.clear_calls();
+    r.s.media.rendered.clear();
+    r.s.media.clear_sources();
+    r.s.media.forget(id);
+    assert_eq!(r.s.execute("photo.gridThumbnail", &json!({"id": id.0, "fresh": true})).unwrap()["ok"], true);
+    assert!(r.fake.calls().is_empty(), "the grid thumbnail asked nothing of the bucket: {:?}", r.fake.calls());
+    r.s.media.forget(id);
+    r.s.render_now(id, 48, 32).expect("renders from the smart preview");
+    assert!(r.fake.calls().is_empty(), "nor the render: {:?}", r.fake.calls());
+    assert!(!r.store.is_local(&path("shoot/a.jpg")));
 }

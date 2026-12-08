@@ -92,6 +92,7 @@ impl LightcraftApp {
         panels::library_problem::import_waiting(self, ctx);
         lightroom_import::tick(self, ctx);
         recheck::tick(self);
+        crate::bucket::arrivals_tick(self);
         tasks::poll(self, ctx);
         // after the poll: a lookup that just finished is cleared, so photos queued meanwhile are looked up now
         crate::lens_db::tick(self);

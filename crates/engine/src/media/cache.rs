@@ -395,9 +395,13 @@ impl MediaCache {
             if self.availability.is_offline(path) && self.availability.exists(&sp.to_string_lossy()) == Some(true) {
                 return SourceRef::Smart { path: sp };
             }
+            // (an original only in its bucket is known to be, at once: the worker then loads the smart preview when
+            // there is a complete one, and only otherwise downloads the original)
+            let in_bucket_only = lightcraft_catalog::is_remote_path(path) && self.availability.is_offline(path);
             let mut r = self.origin_ref(&p.source, max_edge);
-            if let SourceRef::File { fallback, camera_profile, outliers: o, .. } = &mut r {
+            if let SourceRef::File { fallback, remote, camera_profile, outliers: o, .. } = &mut r {
                 *fallback = Some(sp);
+                *remote = in_bucket_only;
                 *camera_profile = wanted;
                 *o = outliers;
             }
@@ -462,6 +466,7 @@ impl MediaCache {
                         max_edge,
                         loader: None,
                         fallback: None,
+                        remote: false,
                         denoise: None,
                         camera_profile: None,
                         outliers: false,
@@ -474,6 +479,7 @@ impl MediaCache {
                 max_edge,
                 loader: self.file_loader.clone(),
                 fallback: None,
+                remote: false,
                 denoise: None,
                 camera_profile: None,
                 outliers: false,

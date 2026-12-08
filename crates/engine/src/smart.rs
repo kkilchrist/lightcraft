@@ -41,6 +41,24 @@ pub fn file_path(dir: &Path, p: &Photo) -> PathBuf {
     existing_file_path(dir, sharded_file_path(dir, p))
 }
 
+/// The proxy at `path` (either layout's) as it is on disk: `path` itself, else the same file in the other layout
+/// (flat beside the shard folders, or in its shard folder). Call only off the UI thread, as
+/// [`existing_file_path`].
+pub fn in_either_layout(path: &Path) -> PathBuf {
+    if path.exists() {
+        return path.to_path_buf();
+    }
+    let (Some(name), Some(parent)) = (path.file_name(), path.parent()) else { return path.to_path_buf() };
+    let shard = name.to_str().and_then(|n| n.get(..2));
+    let other = match (shard, parent.file_name().and_then(|d| d.to_str())) {
+        // (in its shard folder: the flat file beside the folders)
+        (Some(s), Some(dir)) if s == dir => parent.parent().map(|d| d.join(name)),
+        (Some(s), _) => Some(parent.join(s).join(name)),
+        _ => None,
+    };
+    other.filter(|o| o.exists()).unwrap_or_else(|| path.to_path_buf())
+}
+
 /// Resolve a sharded path to an older flat file when present. Call only off the UI thread:
 /// checking a removable drive synchronously could stall drawing.
 pub fn existing_file_path(dir: &Path, sharded: PathBuf) -> PathBuf {

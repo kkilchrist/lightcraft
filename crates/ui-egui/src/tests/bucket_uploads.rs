@@ -138,6 +138,16 @@ fn import_folder(r: &mut Rig) {
     assert!(r.h.settle(T), "the import's file work ends");
 }
 
+/// The Smart Previews of the originals that arrived are built (or failed): nothing listed, read or building, so the
+/// originals are no longer held for them.
+fn arrivals_done(h: &mut Headless) -> bool {
+    h.step_until(T, |h| {
+        !h.app.ui.bucket.arrivals_checking
+            && !h.app.session.bucket.as_ref().is_some_and(|b| b.has_arrivals())
+            && !h.app.session.preview_build.as_ref().is_some_and(|b| b.running())
+    })
+}
+
 fn wait_uploads(r: &Rig) -> bool {
     r.h.app.session.bucket_uploads.as_ref().unwrap().wait(None, T)
 }
@@ -154,6 +164,9 @@ fn import_to_bucket_adds_the_photos_at_once_and_info_follows_the_upload_until_it
         let st = r.store.state(&path_of(&r.h, *id));
         assert!(matches!(st, BucketState::PendingUpload | BucketState::Uploading { .. }), "{st:?}");
     }
+    // (their Smart Previews are built by themselves, from the copies waiting for their upload)
+    let built = r.h.step_until(T, |h| ids.iter().all(|id| lightcraft_engine::cmd::previews::has_smart_preview(&h.app.session, *id)));
+    assert!(built, "each imported photo has its Smart Preview before any upload is done");
     // (an upload being sent shows its progress on the badge)
     let uploading = r.h.step_until(T, |h| {
         h.app
@@ -364,14 +377,14 @@ fn an_upload_that_cant_start_waits_with_its_reason_and_disconnect_names_the_uplo
 
 #[test]
 fn chosen_paths_join_an_open_dialog() {
-    let mut r = rig("join", 1, Some("upload"));
-    let one = Path::new(&r.card).join("IMG_0000.PNG").to_string_lossy().into_owned();
-    run(&mut r.h, "dialog.importToBucket", json!({"smartPreviews": false}));
+    let mut r = rig("join", 2, Some("upload"));
+    let path = |n: &str| Path::new(&r.card).join(n).to_string_lossy().into_owned();
+    let (one, two) = (path("IMG_0000.PNG"), path("IMG_0001.PNG"));
     run(&mut r.h, "dialog.importToBucket", json!({"paths": one}));
+    run(&mut r.h, "dialog.importToBucket", json!({"paths": two}));
     match &r.h.app.ui.dialog {
-        Some(Dialog::ImportToBucket { paths, smart_previews, reference }) => {
-            assert_eq!(paths.trim(), one, "a folder dialog's one path joins the field");
-            assert!(!smart_previews, "what was set in the dialog stays");
+        Some(Dialog::ImportToBucket { paths, reference }) => {
+            assert_eq!(paths.lines().collect::<Vec<_>>(), [one.as_str(), two.as_str()], "a chosen path joins what the field holds");
             assert_eq!(reference, "main", "the bucket that can take it is chosen");
         }
         other => panic!("{other:?}"),
@@ -439,6 +452,8 @@ fn a_folder_of_waiting_originals_that_cant_be_read_is_never_all_uploaded() {
     // one photo already in the bucket, not downloaded
     r.fake.put("lib/x.png", png(9));
     run(&mut r.h, "bucket.add", json!({"ref": "main", "keys": ["lib/x.png"]}));
+    // (once the Smart Preview the add's download leaves is built: the original is held until then)
+    assert!(arrivals_done(&mut r.h));
     run(&mut r.h, "bucket.evict", json!({}));
     let added = photos(&r.h)[0];
     assert_eq!(r.store.state(&path_of(&r.h, added)), BucketState::Remote);
