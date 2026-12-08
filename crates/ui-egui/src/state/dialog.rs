@@ -51,12 +51,15 @@ pub enum DownloadsThen {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Dialog {
-    /// An action would download `files` originals from a bucket in full, `bytes` in all, past the `limit` this
-    /// computer downloads without asking (`bucket.cache {maxUnpromptedDownloadPerFileMb,
-    /// maxUnpromptedDownloadPerFolderMb}`): Download goes on with `then`.
+    /// An action would download `files` originals from a bucket in full, `bytes` in all (at least: `unknown` of
+    /// them have no known size), past the `limit` this computer downloads without asking (`bucket.cache
+    /// {maxUnpromptedDownloadPerFileMb, maxUnpromptedDownloadPerFolderMb}`; or, under both, because of the unknown
+    /// sizes): Download goes on with `then`.
     ConfirmDownloads {
         files: usize,
         bytes: u64,
+        #[serde(default)]
+        unknown: usize,
         limit: lightcraft_engine::bucket::DownloadLimit,
         then: DownloadsThen,
     },

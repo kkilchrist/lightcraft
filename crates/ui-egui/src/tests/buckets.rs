@@ -446,9 +446,11 @@ fn the_window_asks_before_downloads_past_the_limit() {
     // from the control channel: the refusal, with the sentinel, and nothing opened
     let refused = r.h.request("engine.execute", json!({"command": "library.smartPreviews", "params": {"ids": ids}}), T);
     assert_eq!(refused["ok"], false, "{refused}");
+    let need =
+        lightcraft_engine::bucket::ConfirmNeed { files: 2, bytes: a + b, unknown: 0, limit: lightcraft_engine::bucket::DownloadLimit::PerFolder };
     assert_eq!(
-        lightcraft_engine::bucket::confirm_of(&refused.to_string()),
-        Some((2, a + b, lightcraft_engine::bucket::DownloadLimit::PerFolder)),
+        lightcraft_engine::bucket::confirm_of_command("library.smartPreviews", refused["error"].as_str().unwrap_or_default()),
+        Some(need),
         "{refused}"
     );
     assert!(r.h.app.ui.dialog.is_none());
@@ -483,6 +485,47 @@ fn the_window_asks_before_downloads_past_the_limit() {
     assert!(r.h.step_until(T, |h| !h.busy() && h.app.session.preview_build.as_ref().is_none_or(|b| !b.running())), "the build ends");
     let have = run(&mut r.h, "photo.smartPreview", json!({"id": ids[0]}));
     assert_eq!(have["smartPreview"], true, "{have}");
+}
+
+/// An error that only holds the text of a refusal, with numbers of its own (here in an object's key and in a
+/// reference's name, which a bucket or a file can make anything), is an ordinary error to the window: no question
+/// is asked, and nothing is run again with `allowDownloads`.
+#[test]
+fn text_that_holds_a_refusal_asks_nothing() {
+    let need = lightcraft_engine::bucket::ConfirmNeed { files: 9, bytes: 5, unknown: 0, limit: lightcraft_engine::bucket::DownloadLimit::PerFile };
+    let spoof = need.text();
+    let key = format!("{spoof}.png");
+    let mut r = rig("spoof", &[key.as_str()], &[key.as_str()], false);
+    let id = photos(&r.h)[0];
+    r.fake.remove(&key);
+    let (before, downloads) = (r.fake.calls().len(), r.fake.whole_downloads());
+
+    for (command, params) in [
+        ("bucket.list", json!({"ref": spoof})),
+        ("bucket.add", json!({"ref": spoof, "keys": [key]})),
+        ("photo.allMetadata", json!({"id": id.0})),
+        ("library.smartPreviews", json!({"ids": [id.0]})),
+    ] {
+        let _ = r.h.app.run(command, params);
+        assert!(r.h.settle(T));
+        assert!(r.h.app.ui.dialog.is_none(), "{command}: {:?}", r.h.app.ui.dialog);
+    }
+    assert!(r.h.step_until(T, |h| !h.busy()));
+    assert!(r.h.app.ui.dialog.is_none(), "{:?}", r.h.app.ui.dialog);
+    // (the object is gone: whatever was tried for it, within the limits, got nothing, and nothing was agreed to)
+    assert!(
+        r.fake.whole_downloads() >= downloads && !r.store.is_local(&lightcraft_engine::bucket::Location::new("main", &key).to_path()),
+        "{:?}",
+        &r.fake.calls()[before..]
+    );
+    // the text alone, and after its command's name, is one; anything around it is not
+    let other = |message: String| crate::CommandError { message, kind: lightcraft_engine::ErrorKind::Other };
+    assert_eq!(crate::bucket::confirm_need("app.export", &other(format!("app.export: {spoof}"))), Some(need));
+    for text in [format!("app.export: no object {spoof}"), format!("bucket.list: {spoof}"), format!("app.export: {spoof} (x)")] {
+        assert_eq!(crate::bucket::confirm_need("app.export", &other(text.clone())), None, "{text}");
+    }
+    let bad = crate::CommandError { message: format!("app.export: {spoof}"), kind: lightcraft_engine::ErrorKind::BadParams };
+    assert_eq!(crate::bucket::confirm_need("app.export", &bad), None, "another kind of error is never a refusal");
 }
 
 /// A photo opened in the loupe whose original is larger than this computer downloads without asking isn't

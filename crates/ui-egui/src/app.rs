@@ -297,11 +297,12 @@ impl LightcraftApp {
         // person is asked, and Download runs it again with their agreement
         #[cfg(not(target_arch = "wasm32"))]
         let r = match r {
-            Err(e) if !self.ui.bucket.from_control => match lightcraft_engine::bucket::confirm_of(&e.message) {
-                Some((files, bytes, limit)) => {
+            Err(e) if !self.ui.bucket.from_control => match crate::bucket::confirm_need(id, &e) {
+                Some(need) => {
                     let then = crate::state::DownloadsThen::Command { id: id.to_string(), params: asked };
-                    self.ui.dialog = Some(crate::state::Dialog::ConfirmDownloads { files, bytes, limit, then });
-                    Err(CommandError { message: crate::bucket::downloads_question(files, bytes), ..e })
+                    let (files, bytes, unknown, limit) = (need.files, need.bytes, need.unknown, need.limit);
+                    self.ui.dialog = Some(crate::state::Dialog::ConfirmDownloads { files, bytes, unknown, limit, then });
+                    Err(CommandError { message: crate::bucket::downloads_question(files, bytes, unknown), ..e })
                 }
                 None => Err(e),
             },

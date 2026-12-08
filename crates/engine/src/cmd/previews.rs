@@ -629,7 +629,7 @@ fn build(s: &mut Session, p: &Value) -> Result<Value> {
         None
     } else {
         let needing: Vec<lightcraft_catalog::PhotoId> = ids.iter().copied().filter(|id| !has_smart_preview(s, *id)).collect();
-        crate::bucket::confirm_photos(s, &needing, crate::bucket::downloads_agreed(p)).map_err(|e| crate::EngineError::Other(format!("{C}: {e}")))?
+        crate::bucket::confirm_photos(s, &needing, crate::bucket::downloads_agreed(p)).map_err(|need| need.refusal(C))?
     };
     if queue && let Some(queued) = wait_in_line(s, C, p, "", busy, &request_for(C, p, &ids)) {
         return queued;
@@ -1011,7 +1011,7 @@ fn smart_holding(s: &mut Session, p: &Value, held: Vec<crate::bucket::Lease>) ->
     let agreed = if discard || local_only {
         None
     } else {
-        crate::bucket::confirm_photos(s, &ids, crate::bucket::downloads_agreed(p)).map_err(|e| crate::EngineError::Other(format!("{C}: {e}")))?
+        crate::bucket::confirm_photos(s, &ids, crate::bucket::downloads_agreed(p)).map_err(|need| need.refusal(C))?
     };
     if queue && let Some(queued) = wait_in_line(s, C, p, what, busy, &request_for(C, p, &ids)) {
         return queued;

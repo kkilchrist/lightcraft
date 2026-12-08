@@ -55,22 +55,13 @@ fn mb(bytes: u64) -> f64 {
 
 use crate::bucket::downloads_agreed;
 
-/// The catalog paths of the photos `ids` whose original is in a bucket.
-fn bucket_paths(s: &Session, ids: &[PhotoId]) -> Vec<String> {
-    ids.iter()
-        .filter_map(|id| match s.catalog.photo(*id).map(|ph| &ph.source) {
-            Some(Source::File { path }) if crate::bucket::is_bucket_path(path) => Some(path.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
 /// What reading the originals of photos `ids` would download whole now (those in a bucket and not on this computer):
 /// how many and how many bytes, and which of this computer's limits that is over, if any. For a window, which asks
 /// before it starts such an action; on its thread a size not known yet counts as 0 (no request there).
 pub fn download_need_of(s: &Session, ids: &[PhotoId]) -> (usize, u64, Option<crate::bucket::DownloadLimit>) {
     let Some(store) = s.bucket.as_ref() else { return (0, 0, None) };
-    let need = store.download_need(&bucket_paths(s, ids));
+    let (paths, sizes) = crate::bucket::catalog_sizes(s, ids);
+    let need = store.download_need(&paths, &|path| sizes.get(path).copied());
     (need.files.len(), need.bytes, store.limit_hit(&need))
 }
 
@@ -393,7 +384,7 @@ pub struct BucketAdd {
     /// The library's photos in buckets when the add was set up (they are passed over, or restored, without a read).
     known: std::collections::HashSet<String>,
     /// The objects left out because they need a whole download nobody agreed to: key and size.
-    needs_download: Vec<(String, u64)>,
+    needs_download: Vec<(String, Option<u64>)>,
     /// The limit that left them out.
     limit_hit: Option<crate::bucket::DownloadLimit>,
     /// The objects whose blocks are kept between this add's readers.
@@ -511,7 +502,8 @@ impl BucketAdd {
                 handle.progress(done as u64, total);
                 read();
             });
-            let need = self.store.download_need(&whole);
+            // (nothing in the catalog yet: an object's size is the bucket's word, asked for here)
+            let need = self.store.download_need(&whole, &|_| None);
             let mut held: std::collections::HashSet<&str> = std::collections::HashSet::new();
             let _agreed = if self.agreed {
                 Some(self.store.allow_downloads(&whole))
@@ -523,7 +515,11 @@ impl BucketAdd {
                     Some(crate::bucket::DownloadLimit::PerFolder) => need.files.iter().map(|(p, _)| p.as_str()).collect(),
                     // (only the files larger than one file may be: the others are added)
                     Some(crate::bucket::DownloadLimit::PerFile) => {
-                        need.files.iter().filter(|(_, size)| *size > per_file).map(|(p, _)| p.as_str()).collect()
+                        need.files.iter().filter(|(_, size)| size.is_none_or(|n| n > per_file)).map(|(p, _)| p.as_str()).collect()
+                    }
+                    // (the files nothing is known of)
+                    Some(crate::bucket::DownloadLimit::UnknownSize) => {
+                        need.files.iter().filter(|(_, size)| size.is_none()).map(|(p, _)| p.as_str()).collect()
                     }
                     None => std::collections::HashSet::new(),
                 };
@@ -532,7 +528,7 @@ impl BucketAdd {
             let (mut kept_keys, mut kept_paths) = (Vec::new(), Vec::new());
             for (key, path) in keys.into_iter().zip(&paths) {
                 if held.contains(path.as_str()) {
-                    let size = need.files.iter().find(|(p, _)| p == path).map_or(0, |(_, n)| *n);
+                    let size = need.files.iter().find(|(p, _)| p == path).and_then(|(_, n)| *n);
                     self.needs_download.push((key, size));
                 } else {
                     kept_keys.push(key);
@@ -563,7 +559,8 @@ impl BucketAdd {
         let keys = std::mem::replace(&mut self.listed, Ok(Vec::new()))?;
         let needs_download = json!({
             "files": self.needs_download.iter().map(|(key, size)| json!({"key": key, "size": size})).collect::<Vec<_>>(),
-            "bytes": self.needs_download.iter().map(|(_, size)| *size).sum::<u64>(),
+            "bytes": self.needs_download.iter().filter_map(|(_, size)| *size).sum::<u64>(),
+            "unknown": self.needs_download.iter().filter(|(_, size)| size.is_none()).count(),
             "limit": self.limit_hit.filter(|_| !self.needs_download.is_empty()).map(crate::bucket::DownloadLimit::name),
         });
         let Some(prepared) = self.import.take() else {
@@ -655,7 +652,9 @@ pub struct BucketFetch {
     /// `allowDownloads`: the person agreed to the downloads.
     agreed: bool,
     /// Why nothing was downloaded: more than this computer downloads without asking, and nobody agreed.
-    refused: Option<String>,
+    refused: Option<crate::bucket::ConfirmNeed>,
+    /// What the catalog records as each original's size, by path.
+    sizes: std::collections::HashMap<String, u64>,
 }
 
 impl BucketFetch {
@@ -663,6 +662,7 @@ impl BucketFetch {
         const C: &str = "bucket.fetch";
         let store = store(s, C)?;
         let (inside, outside) = bucket_targets(s, p)?;
+        let (_, sizes) = crate::bucket::catalog_sizes(s, &inside.iter().map(|(id, _)| *id).collect::<Vec<_>>());
         let task = s.activity.start("bucketFetch", "Downloading originals", crate::activity::Cancel::Yes);
         let cancel = task.cancel_flag().unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         Ok(BucketFetch {
@@ -676,6 +676,7 @@ impl BucketFetch {
             failed: Vec::new(),
             agreed: downloads_agreed(p),
             refused: None,
+            sizes,
         })
     }
 
@@ -683,7 +684,7 @@ impl BucketFetch {
     pub fn run(&mut self) {
         let Some(task) = self.task.as_ref() else { return };
         let paths: Vec<String> = self.inside.iter().map(|(_, path)| path.clone()).collect();
-        let _agreed = match self.store.confirm_downloads(&paths, self.agreed) {
+        let _agreed = match self.store.confirm_downloads(&paths, &|path| self.sizes.get(path).copied(), self.agreed) {
             Ok(a) => a,
             Err(e) => {
                 self.refused = Some(e);
@@ -717,8 +718,8 @@ impl BucketFetch {
     /// `bucket.fetch`'s answer, on the session's thread; its refusal when the downloads need the person's agreement.
     pub fn finish(mut self, s: &mut Session) -> Result<Value> {
         self.task = None;
-        if let Some(e) = self.refused.take() {
-            return Err(bucket_error("bucket.fetch", e));
+        if let Some(need) = self.refused.take() {
+            return Err(need.refusal("bucket.fetch"));
         }
         // (what the availability probe answered for them is stale now)
         let probe = s.media.availability.probe();

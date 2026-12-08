@@ -22,8 +22,7 @@ fn run(s: &mut Session, id: &str, p: &Value) -> Result<Value> {
     let (kind, finish) = crate::merge::parse(id, p)?;
     let ids: Vec<PhotoId> = s.targets(p)?;
     // (sources in a bucket are downloaded for it: asked about first past this computer's limit)
-    let _agreed =
-        crate::bucket::confirm_photos(s, &ids, crate::bucket::downloads_agreed(p)).map_err(|e| crate::EngineError::Other(format!("{id}: {e}")))?;
+    let _agreed = crate::bucket::confirm_photos(s, &ids, crate::bucket::downloads_agreed(p)).map_err(|need| need.refusal(id))?;
     if !bool_or(p, "preview", false) {
         return s.merge_now(kind, finish, &ids);
     }

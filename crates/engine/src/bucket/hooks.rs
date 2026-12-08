@@ -11,8 +11,9 @@ use crate::media::{FileLoader, FileProbe, HeaderProbe, PairLoader, PreviewLoader
 /// `e` with the cache file's path put back as the photo's location, and a sentinel the error carries as the sentinel
 /// alone (frontends match on the whole string).
 fn worded(e: String, file: &Path, path: &str) -> String {
-    if let Some((files, bytes, limit)) = super::confirm_of(&e) {
-        return super::confirm_text(files, bytes, limit);
+    // (a refusal is the whole error, exactly: text that only holds one, as an object's key can, is not one)
+    if super::confirm_of(&e).is_some() {
+        return e;
     }
     for sentinel in [BUCKET_OFFLINE, BUCKET_REMOTE, super::BUCKET_CANCELLED] {
         if e.contains(sentinel) {

@@ -69,6 +69,11 @@ impl FakeBucket {
     }
 
     /// Say that the provider's own SHA-256 of `key` is `sha256` (hex), as `HEAD` and `GET` then report.
+    /// The object is gone from the bucket.
+    pub fn remove(&self, key: &str) {
+        self.objects.lock().unwrap_or_else(PoisonError::into_inner).remove(key);
+    }
+
     pub fn set_checksum(&self, key: &str, sha256: &str) {
         self.checksums.lock().unwrap_or_else(PoisonError::into_inner).insert(key.to_string(), sha256.to_string());
     }

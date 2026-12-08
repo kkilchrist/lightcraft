@@ -815,7 +815,7 @@ fn an_add_asks_before_downloading_more_than_the_limit() {
     let keys: Vec<&str> = held.iter().map(|(k, _)| *k).collect();
     let added = r.s.execute("bucket.add", &json!({"ref": "main", "keys": keys, "allowDownloads": true})).unwrap();
     assert_eq!(added["imported"].as_array().unwrap().len(), 2, "{added}");
-    assert_eq!(added["needsDownload"], json!({"files": [], "bytes": 0, "limit": null}), "{added}");
+    assert_eq!(added["needsDownload"], json!({"files": [], "bytes": 0, "unknown": 0, "limit": null}), "{added}");
     assert_eq!(r.fake.whole_downloads(), 2, "{:?}", r.fake.calls());
 
     // under the limit nothing is asked: as before
@@ -828,7 +828,7 @@ fn an_add_asks_before_downloading_more_than_the_limit() {
     r.store.set_max_unprompted_download(d, d + e);
     let added = add(&mut r.s, &["s/d.jpg", "s/e.jpg"]);
     assert_eq!((added["imported"].as_array().unwrap().len(), added["files"][0]["route"].as_str()), (1, Some("whole")), "{added}");
-    assert_eq!(added["needsDownload"], json!({"files": [{"key": "s/e.jpg", "size": e}], "bytes": e, "limit": "perFile"}), "{added}");
+    assert_eq!(added["needsDownload"], json!({"files": [{"key": "s/e.jpg", "size": e}], "bytes": e, "unknown": 0, "limit": "perFile"}), "{added}");
 }
 
 /// While an add runs, its `bucketAdd` row says how many bytes were read for it so far (ranged reads and downloads)
@@ -880,9 +880,11 @@ fn downloads_over_the_limit_need_agreement() {
 
     for (cmd, params) in [("bucket.fetch", json!({"ids": ids})), ("library.smartPreviews", json!({"ids": ids}))] {
         let e = r.s.execute(cmd, &params).unwrap_err();
-        assert_eq!(super::confirm_of(&e.to_string()), Some((2, a + b, super::DownloadLimit::PerFolder)), "{cmd}: {e}");
+        // (told by its kind, which carries the numbers; its text says the same, after the command's name)
+        let need = super::ConfirmNeed { files: 2, bytes: a + b, unknown: 0, limit: super::DownloadLimit::PerFolder };
+        assert_eq!(e.kind(), crate::ErrorKind::ConfirmDownloads(need), "{cmd}: {e}");
+        assert_eq!(super::confirm_of_command(cmd, &e.to_string()), Some(need), "{cmd}: {e}");
         assert!(e.to_string().contains(super::BUCKET_CONFIRM), "{e}");
-        assert_ne!(e.kind(), crate::ErrorKind::BadParams, "{cmd}");
     }
     assert_eq!(r.fake.whole_downloads(), 0, "refused: nothing downloaded: {:?}", r.fake.calls());
 
@@ -903,11 +905,13 @@ fn downloads_over_the_limit_need_agreement() {
     r.store.set_max_unprompted_download(a - 1, u64::MAX);
     // (and a fetch of both names the per-file limit, with everything it would download)
     let e = r.s.execute("bucket.fetch", &json!({"ids": ids})).unwrap_err();
-    assert_eq!(super::confirm_of(&e.to_string()), Some((2, a + b, super::DownloadLimit::PerFile)), "{e}");
+    let need = super::ConfirmNeed { files: 2, bytes: a + b, unknown: 0, limit: super::DownloadLimit::PerFile };
+    assert_eq!(e.kind(), crate::ErrorKind::ConfirmDownloads(need), "{e}");
     let full = r.s.media.file_loader.clone().unwrap();
     let before = r.fake.whole_downloads();
     let e = full(&path("s/a.jpg"), 64, RawDecode::default()).map(|_| ()).unwrap_err();
-    assert_eq!(e, super::confirm_text(1, a, super::DownloadLimit::PerFile), "the sentinel and what it would download, alone");
+    let alone = super::ConfirmNeed { files: 1, bytes: a, unknown: 0, limit: super::DownloadLimit::PerFile };
+    assert_eq!(e, alone.text(), "the sentinel and what it would download, alone");
     assert_eq!(r.fake.whole_downloads(), before, "{:?}", r.fake.calls());
     let agreed = r.store.allow_downloads(&[path("s/a.jpg")]);
     full(&path("s/a.jpg"), 64, RawDecode::default()).expect("agreed: downloaded and loaded");
@@ -1509,4 +1513,79 @@ fn a_whole_download_tells_the_sha256_of_an_object_the_bucket_says_nothing_of() {
     r.store.flush_objects();
     let (_s, store) = reopened(&r);
     assert_eq!(store.sha256_of(&path("adopt/a.dng")).0.map(|s| s.json()), Some(want));
+}
+
+/// What an action would download is counted from the object's size as this computer knows it, else from the size
+/// the catalog records for the photo, so a computer that has never seen the bucket (an empty object index: a second
+/// computer, a new cache folder) still asks. A photo with no size anywhere is never counted as nothing: the action
+/// asks, and says how many it can't size. (On the window's thread, where no request is made to find out.)
+#[test]
+fn unknown_sizes_never_count_as_nothing() {
+    let mut r = rig("confirm-sizes");
+    r.fake.put("s/a.jpg", jpeg(96, 64, 1));
+    r.fake.put("s/b.jpg", jpeg(96, 64, 2));
+    let added = add(&mut r.s, &["s/a.jpg", "s/b.jpg"]);
+    let ids: Vec<PhotoId> = added["imported"].as_array().unwrap().iter().filter_map(Value::as_u64).map(PhotoId).collect();
+    let (a, b) = (r.fake.meta_size("s/a.jpg"), r.fake.meta_size("s/b.jpg"));
+    let (paths, sizes) = super::catalog_sizes(&r.s, &ids);
+    assert_eq!((paths.len(), sizes.get(&path("s/a.jpg")).copied()), (2, Some(a)), "the catalog records each size");
+
+    // another computer: the same library, its own (empty) cache folder and object index
+    let other = Arc::new(BucketStore::with_connector(r.s.activity.clone(), r.fake.connector()));
+    other.set_references(&[reference()]);
+    other.configure_cache(Some(r.lib.join("cache-2")), 1000);
+    other.set_max_unprompted_download(a.max(b), a.max(b));
+    r.fake.clear_calls();
+    super::set_window_thread(true);
+    let known = other.download_need(&paths, &|p| sizes.get(p).copied());
+    let unknown = other.download_need(&paths, &|_| None);
+    let half = other.download_need(&paths, &|p| sizes.get(p).copied().filter(|_| p.ends_with("a.jpg")));
+    let refused = other.confirm_downloads(&paths, &|_| None, false).map(|_| ());
+    super::set_window_thread(false);
+    assert!(r.fake.calls().is_empty(), "nothing asked of the bucket: {:?}", r.fake.calls());
+
+    assert_eq!((known.bytes, known.unknown(), other.limit_hit(&known)), (a + b, 0, Some(super::DownloadLimit::PerFolder)));
+    assert_eq!((unknown.bytes, unknown.unknown(), other.limit_hit(&unknown)), (0, 2, Some(super::DownloadLimit::UnknownSize)));
+    assert_eq!((half.bytes, half.unknown(), other.limit_hit(&half)), (a, 1, Some(super::DownloadLimit::UnknownSize)));
+    let need = refused.unwrap_err();
+    assert_eq!(need, super::ConfirmNeed { files: 2, bytes: 0, unknown: 2, limit: super::DownloadLimit::UnknownSize });
+    assert!(need.text().contains("2 of unknown size") && super::confirm_of(&need.text()) == Some(need), "{}", need.text());
+    let some = half.confirm(super::DownloadLimit::UnknownSize);
+    assert!(some.text().contains(&format!("at least {a} bytes, 1 of unknown size")), "{}", some.text());
+    assert_eq!(super::confirm_of(&some.text()), Some(some));
+}
+
+/// A refusal that asks before downloading is told by the error's kind, and as text only when the whole text is
+/// exactly one. Text that merely holds the sentinel with numbers (an object's key can be anything) is an ordinary
+/// error: nothing reads numbers out of it.
+#[test]
+fn text_that_only_holds_a_refusal_is_not_one() {
+    let mut r = rig("confirm-spoof");
+    let spoof = super::ConfirmNeed { files: 9, bytes: 5, unknown: 0, limit: super::DownloadLimit::PerFile }.text();
+    let key = format!("s/{spoof}.jpg");
+    r.fake.put(&key, jpeg(96, 64, 1));
+    let added = add(&mut r.s, &[key.as_str()]);
+    let ids = added["imported"].clone();
+    assert_eq!(ids.as_array().map(Vec::len), Some(1), "{added}");
+    r.s.execute("bucket.evict", &json!({})).unwrap();
+    r.fake.remove(&key);
+    r.store.forget_probed(&[path(&key)]);
+
+    // its loader's error names the key, and is not taken for a refusal
+    let full = r.s.media.file_loader.clone().unwrap();
+    let e = full(&path(&key), 64, RawDecode::default()).map(|_| ()).unwrap_err();
+    assert!(e.contains(&spoof), "the error names the key: {e}");
+    assert_eq!(super::confirm_of(&e), None, "{e}");
+    // nor is a command's error that carries it
+    let fetched = r.s.execute("bucket.fetch", &json!({"ids": ids})).unwrap();
+    let error = fetched["failed"][0]["error"].as_str().unwrap_or_default().to_string();
+    assert!(error.contains(&spoof) && super::confirm_of(&error).is_none(), "{fetched}");
+    let e = r.s.execute("bucket.list", &json!({"ref": spoof})).unwrap_err();
+    assert!(!matches!(e.kind(), crate::ErrorKind::ConfirmDownloads(_)), "{e}");
+    assert_eq!(super::confirm_of_command("bucket.list", &e.to_string()), None, "{e}");
+    for text in [format!("x {spoof}"), format!("{spoof} y"), format!("bucket.list: {spoof}"), format!("{spoof}\n{spoof}")] {
+        assert_eq!(super::confirm_of(&text), None, "{text}");
+    }
+    assert_eq!(super::confirm_of_command("bucket.fetch", &format!("bucket.list: {spoof}")), None);
+    assert!(super::confirm_of(&spoof).is_some() && super::confirm_of_command("bucket.list", &format!("bucket.list: {spoof}")).is_some());
 }

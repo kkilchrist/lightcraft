@@ -248,27 +248,39 @@ neither, and neither does an original already on this computer.
 An action needs agreement when any one of its files is over the per-file limit, or (several files) its total is over
 the per-folder limit. What it is told names the limit: `perFolder` when the total is over, else `perFile`.
 
+An original's size, for this count, is the object's as this computer knows it (said in this session, or kept in
+its object index), else the size the catalog records for the photo (`Photo.file_size`, written when it was added:
+every computer that opens the library has it, also one with an empty object index, a new cache folder, or an
+index past its cap). An original with neither is of unknown size. It is never counted as 0: an action with one
+needs agreement even under both limits, and is told `unknownSize`. The count then says "at least" the known
+bytes and how many are unknown. Whatever was counted, a download nobody agreed to stops once it has taken as many
+bytes as the per-file limit: that is the hard stop when a recorded size turns out stale.
+
 - `bucket.add` describes every object by ranged reads first, then looks at the ones that can only be described from
   the whole file. Without `"allowDownloads": true`: when they add up to more than the per-folder limit, none of
   them is downloaded or added; else the ones larger than the per-file limit aren't, and the smaller ones are added.
-  The answer lists what was left out in `needsDownload` (`{"files": [{"key", "size"}], "bytes", "limit":
-  "perFile" | "perFolder" | null}`), and the rest is added as usual.
+  The answer lists what was left out in `needsDownload` (`{"files": [{"key", "size": bytes | null}], "bytes",
+  "unknown": how many have no size, "limit": "perFile" | "perFolder" | "unknownSize" | null}`), and the rest is
+  added as usual.
 - `bucket.fetch`, `app.export`, `library.smartPreviews`, `library.previews` (for photos with no Smart Preview),
   `photo.convertToDng`, the Photo Merge commands and `photo.allMetadata` look at the originals of their photos that
   are not on this computer. Over a limit they are refused before anything is downloaded, with `BUCKET_CONFIRM`,
   everything they would download (count and bytes) and the limit (`…: the originals need to be downloaded in full
-  first: confirm the download (3 originals, 1288490188 bytes, limit perFolder)`); the same call with
-  `"allowDownloads": true` runs. `lightcraft_engine::bucket::confirm_of` reads the three back out of the error.
+  first: confirm the download (3 originals, 1288490188 bytes, limit perFolder)`, or with unknown sizes
+  `(3 originals, at least 41323520 bytes, 2 of unknown size, limit unknownSize)`); the same call with
+  `"allowDownloads": true` runs. The error's kind is `ErrorKind::ConfirmDownloads(ConfirmNeed {files, bytes,
+  unknown, limit})`: code decides on that, not on the words.
 - Any other load that downloads an original for the asking (opening a photo, AI Denoise, a develop tool at 1:1)
   is one photo: it downloads when that original is no larger than the per-file limit, and is refused with
   `BUCKET_CONFIRM` (`1 original, <bytes> bytes, limit perFile`) when it is larger. `bucket.fetch {"ids",
   "allowDownloads": true}` first is the way on for a script. A download that wasn't agreed to also stops once it
   has taken as many bytes as the per-file limit.
-- On the window's thread, where no request is sent, an object whose size isn't known (neither said in this session
-  nor kept in the object index) counts as 0; the per-file rule still holds when it is downloaded.
+- On the window's thread no request is sent to learn a size: the object index, then the catalog, then "unknown"
+  as above.
 - In the window each of these opens a question, "N originals need to be downloaded in full (X GB)." and which
   limit it is past ("LightCraft asks before downloading a file larger than 250 MB." / "… before an action downloads
-  more than 1.0 GB."), with Download and Cancel; Download runs the same action with the agreement. A command from
+  more than 1.0 GB."; with sizes this computer doesn't know, "N originals need to be downloaded in full (at least
+  X; M of unknown size)."), with Download and Cancel; Download runs the same action with the agreement. A command from
   the control channel gets the refusal as its answer instead, and no dialog.
 
 ### Grid thumbnails
@@ -527,8 +539,15 @@ The whole error string is one of these when it is about the bucket (`crates/engi
 | `BUCKET_CANCELLED` | `the download of the original was cancelled` |
 | `BUCKET_CONFIRM` | `the originals need to be downloaded in full first: confirm the download` |
 
-`BUCKET_CONFIRM` is followed by what would be downloaded, ` (N originals, B bytes, limit perFile|perFolder)`
-(` (1 original, B bytes, limit perFile)` for one): match it as a prefix, or with `lightcraft_engine::bucket::confirm_of`. The same call with
+`BUCKET_CONFIRM` is followed by what would be downloaded, ` (N originals, B bytes, limit
+perFile|perFolder|unknownSize)` (` (1 original, B bytes, limit perFile)` for one; ` (N originals, at least B bytes,
+M of unknown size, limit …)` when sizes aren't known). It is never matched as a substring: an object's key, a
+file's name or a server's answer can hold any text, also this one with numbers of its choosing. An engine
+command's refusal is `EngineError::ConfirmDownloads` (kind `ErrorKind::ConfirmDownloads`, which carries the
+numbers), and the window asks only on that kind. Where an error travels as text only (the control channel and MCP,
+an export, a render's failure), a refusal is one only when the whole text is exactly the refusal, optionally after
+`<the command run>: ` (`lightcraft_engine::bucket::confirm_of`, `confirm_of_command`): nothing before, nothing
+after. The same call with
 `"allowDownloads": true` is the agreement ([Downloads that are asked about first](#downloads-that-are-asked-about-first)).
 
 A failure of the bucket itself (unreachable, refused, no such object) is never `invalid parameters`: `bucket.list`,

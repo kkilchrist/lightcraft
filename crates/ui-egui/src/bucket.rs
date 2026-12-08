@@ -183,13 +183,41 @@ pub(crate) fn limit_text(app: &LightcraftApp, limit: lightcraft_engine::bucket::
             crate::i18n::tr_format!("LightCraft asks before an action downloads more than {size}.", size = size_text(per_folder))
         }
         (DownloadLimit::PerFolder, None) => crate::i18n::tr("LightCraft asks before an action downloads this much.").to_string(),
+        (DownloadLimit::UnknownSize, _) => {
+            crate::i18n::tr("LightCraft asks before downloading originals whose size this computer doesn't know.").to_string()
+        }
+    }
+}
+
+/// What command `id`'s error `e` says it would download, when it is the refusal that asks first. An engine command's
+/// refusal is told by its kind ([`lightcraft_engine::ErrorKind::ConfirmDownloads`]). A command of the window's own
+/// (an export) carries text only: there the whole message, after the command's name, must be exactly a refusal, so
+/// text that merely holds one (an object's key, a file's name, a server's answer) never asks or agrees to anything.
+pub(crate) fn confirm_need(id: &str, e: &crate::CommandError) -> Option<lightcraft_engine::bucket::ConfirmNeed> {
+    match e.kind {
+        lightcraft_engine::ErrorKind::ConfirmDownloads(need) => Some(need),
+        lightcraft_engine::ErrorKind::Other => lightcraft_engine::bucket::confirm_of_command(id, &e.message),
+        _ => None,
     }
 }
 
 /// What the window asks before a download past this computer's limit: "3 originals need to be downloaded in full
 /// (1.2 GB)."
-pub(crate) fn downloads_question(files: usize, bytes: u64) -> String {
-    if files == 1 {
+pub(crate) fn downloads_question(files: usize, bytes: u64, unknown: usize) -> String {
+    if unknown > 0 && unknown == files {
+        if files == 1 {
+            crate::i18n::tr("1 original of unknown size needs to be downloaded in full.").to_string()
+        } else {
+            crate::i18n::tr_format!("{n} originals of unknown size need to be downloaded in full.", n = files)
+        }
+    } else if unknown > 0 {
+        crate::i18n::tr_format!(
+            "{n} originals need to be downloaded in full (at least {size}; {m} of unknown size).",
+            n = files,
+            size = size_text(bytes),
+            m = unknown
+        )
+    } else if files == 1 {
         crate::i18n::tr_format!("1 original needs to be downloaded in full ({size}).", size = size_text(bytes))
     } else {
         crate::i18n::tr_format!("{n} originals need to be downloaded in full ({size}).", n = files, size = size_text(bytes))
@@ -304,7 +332,7 @@ pub(crate) enum Sentinel {
     /// The download was cancelled.
     Cancelled,
     /// More than this computer downloads without asking: how many originals and bytes.
-    Confirm { files: usize, bytes: u64, limit: lightcraft_engine::bucket::DownloadLimit },
+    Confirm { files: usize, bytes: u64, unknown: usize, limit: lightcraft_engine::bucket::DownloadLimit },
 }
 
 pub(crate) fn sentinel(error: &str) -> Option<Sentinel> {
@@ -316,7 +344,7 @@ pub(crate) fn sentinel(error: &str) -> Option<Sentinel> {
     } else if error == BUCKET_CANCELLED {
         Some(Sentinel::Cancelled)
     } else {
-        lightcraft_engine::bucket::confirm_of(error).map(|(files, bytes, limit)| Sentinel::Confirm { files, bytes, limit })
+        lightcraft_engine::bucket::confirm_of(error).map(|n| Sentinel::Confirm { files: n.files, bytes: n.bytes, unknown: n.unknown, limit: n.limit })
     }
 }
 
@@ -326,7 +354,7 @@ pub(crate) fn error_text(error: &str) -> String {
         Some(Sentinel::Remote) => crate::i18n::tr("The original is in the bucket").to_string(),
         Some(Sentinel::Offline) => crate::i18n::tr("The bucket can't be reached").to_string(),
         Some(Sentinel::Cancelled) => crate::i18n::tr("Download cancelled").to_string(),
-        Some(Sentinel::Confirm { files, bytes, .. }) => downloads_question(files, bytes),
+        Some(Sentinel::Confirm { files, bytes, unknown, .. }) => downloads_question(files, bytes, unknown),
         None => error.to_string(),
     }
 }
@@ -357,11 +385,13 @@ fn start_downloads(app: &mut LightcraftApp, ids: &[PhotoId], agreed: bool) -> Re
             return Ok(());
         }
         let paths: Vec<String> = todo.iter().map(|(_, path)| path.clone()).collect();
-        // (sized from what is known of the objects: no request on this thread)
-        let need = store.download_need(&paths);
+        // (sized from what this computer knows of the objects, else from the catalog: no request on this thread)
+        let (_, sizes) = lightcraft_engine::bucket::catalog_sizes(&app.session, &todo.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+        let need = store.download_need(&paths, &|path| sizes.get(path).copied());
         if let Some(limit) = store.limit_hit(&need).filter(|_| !agreed) {
             let then = crate::state::DownloadsThen::Download { ids: todo.iter().map(|(id, _)| id.0).collect() };
-            app.ui.dialog = Some(crate::state::Dialog::ConfirmDownloads { files: need.files.len(), bytes: need.bytes, limit, then });
+            let (files, bytes, unknown) = (need.files.len(), need.bytes, need.unknown());
+            app.ui.dialog = Some(crate::state::Dialog::ConfirmDownloads { files, bytes, unknown, limit, then });
             return Ok(());
         }
         let allowed = agreed.then(|| store.allow_downloads(&paths));
@@ -432,12 +462,14 @@ pub(crate) fn add_keys(app: &mut LightcraftApp, reference: &str, keys: Vec<Strin
                         v["needsDownload"]["files"].as_array().into_iter().flatten().filter_map(|f| f["key"].as_str().map(str::to_string)).collect();
                     if !held.is_empty() {
                         let bytes = v["needsDownload"]["bytes"].as_u64().unwrap_or(0);
+                        let unknown = v["needsDownload"]["unknown"].as_u64().unwrap_or(0) as usize;
                         let limit = match v["needsDownload"]["limit"].as_str() {
                             Some("perFile") => lightcraft_engine::bucket::DownloadLimit::PerFile,
+                            Some("unknownSize") => lightcraft_engine::bucket::DownloadLimit::UnknownSize,
                             _ => lightcraft_engine::bucket::DownloadLimit::PerFolder,
                         };
                         let then = crate::state::DownloadsThen::Add { reference: reference.clone(), keys: held.clone() };
-                        app.ui.dialog = Some(crate::state::Dialog::ConfirmDownloads { files: held.len(), bytes, limit, then });
+                        app.ui.dialog = Some(crate::state::Dialog::ConfirmDownloads { files: held.len(), bytes, unknown, limit, then });
                     }
                     if v["cancelled"] == true {
                         app.toast(ctx, crate::i18n::tr("Adding photos was stopped"));
@@ -475,10 +507,12 @@ pub(crate) fn download_then(app: &mut LightcraftApp, _ctx: &egui::Context, p: &s
             return false;
         }
         let agreed = lightcraft_engine::bucket::downloads_agreed(p);
-        let need = store.download_need(std::slice::from_ref(&path));
+        let (_, sizes) = lightcraft_engine::bucket::catalog_sizes(&app.session, &id.into_iter().collect::<Vec<_>>());
+        let need = store.download_need(std::slice::from_ref(&path), &|path| sizes.get(path).copied());
         if let Some(limit) = store.limit_hit(&need).filter(|_| !agreed) {
             let then = crate::state::DownloadsThen::Command { id: then.to_string(), params: p.clone() };
-            app.ui.dialog = Some(crate::state::Dialog::ConfirmDownloads { files: need.files.len(), bytes: need.bytes, limit, then });
+            let (files, bytes, unknown) = (need.files.len(), need.bytes, need.unknown());
+            app.ui.dialog = Some(crate::state::Dialog::ConfirmDownloads { files, bytes, unknown, limit, then });
             return true;
         }
         let allowed = agreed.then(|| store.allow_downloads(std::slice::from_ref(&path)));

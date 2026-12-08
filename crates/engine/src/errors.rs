@@ -29,6 +29,8 @@ pub enum ErrorKind {
     Cancelled,
     /// The feature needs this model, which is not installed (or still downloading).
     ModelMissing(AiModel),
+    /// The command needs the person's agreement to download these originals from a bucket.
+    ConfirmDownloads(crate::bucket::ConfirmNeed),
     Other,
 }
 
@@ -45,6 +47,7 @@ impl EngineError {
             Self::LightroomCatalog { .. } => ErrorKind::LightroomCatalog,
             Self::Cancelled(_) => ErrorKind::Cancelled,
             Self::ModelMissing { model, .. } => ErrorKind::ModelMissing(*model),
+            Self::ConfirmDownloads { need, .. } => ErrorKind::ConfirmDownloads(*need),
             Self::Other(_) => ErrorKind::Other,
         }
     }

@@ -396,22 +396,37 @@ impl SharedBlocks {
 /// The whole originals an action would download: those not on this computer, with their sizes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DownloadNeed {
-    /// Catalog path and object size (0 when the size isn't known without a request that can't be made now).
-    pub files: Vec<(String, u64)>,
+    /// Catalog path and size: the object's as this computer knows it, else the one the catalog records for the
+    /// photo; `None` when neither is known.
+    pub files: Vec<(String, Option<u64>)>,
+    /// The known sizes added up: at least this much is downloaded.
     pub bytes: u64,
 }
 
 impl DownloadNeed {
     /// The limit these downloads are over, of `per_file` and `per_folder` bytes: the total of an action on several
     /// files first (then every file waits for the answer), else one file larger than a single file may be.
+    /// Under both, a file whose size isn't known still asks: it can't be counted, so it is never counted as nothing.
     pub fn over(&self, per_file: u64, per_folder: u64) -> Option<super::DownloadLimit> {
         if self.files.len() > 1 && self.bytes > per_folder {
             Some(super::DownloadLimit::PerFolder)
-        } else if self.files.iter().any(|(_, size)| *size > per_file) {
+        } else if self.files.iter().any(|(_, size)| size.is_some_and(|n| n > per_file)) {
             Some(super::DownloadLimit::PerFile)
+        } else if self.unknown() > 0 {
+            Some(super::DownloadLimit::UnknownSize)
         } else {
             None
         }
+    }
+
+    /// How many of the files have no known size.
+    pub fn unknown(&self) -> usize {
+        self.files.iter().filter(|(_, size)| size.is_none()).count()
+    }
+
+    /// What a refusal for `limit` says of these downloads.
+    pub fn confirm(&self, limit: super::DownloadLimit) -> super::ConfirmNeed {
+        super::ConfirmNeed { files: self.files.len(), bytes: self.bytes, unknown: self.unknown(), limit }
     }
 }
 
@@ -977,9 +992,12 @@ impl BucketStore {
     }
 
     /// What an action on the originals at `paths` would download whole: those not on this computer and not agreed to
-    /// already, with their sizes (known from a listing or an earlier read, else asked for now; on the window's thread,
-    /// where nothing is asked, an unknown size counts as 0). One that can't be sized counts as 0: its download says why.
-    pub fn download_need(&self, paths: &[String]) -> DownloadNeed {
+    /// already, with their sizes. A size is the object's as known here (from a listing or an earlier read, kept in
+    /// this computer's object index; off the window's thread asked for now when it isn't), else `catalog_size`: what
+    /// the catalog records for the photo, which every computer that opens the library has (so a second computer, a
+    /// new cache folder or an index past its cap still counts). Neither known: the file has no size, and is never
+    /// counted as 0 ([`DownloadNeed::over`]: such an action asks).
+    pub fn download_need(&self, paths: &[String], catalog_size: &dyn Fn(&str) -> Option<u64>) -> DownloadNeed {
         let mut need = DownloadNeed::default();
         let mut seen = std::collections::HashSet::new();
         for path in paths {
@@ -989,11 +1007,12 @@ impl BucketStore {
             let Some(l) = Location::parse(path) else { continue };
             let Ok(remote) = self.remote(&l.reference) else { continue };
             let size = if super::on_window_thread() {
-                self.known(&remote, &l.key).map_or(0, |o| o.size)
+                self.known(&remote, &l.key).map(|o| o.size)
             } else {
-                self.labelled(&format!("original:{}", l.extension()), || self.object(&remote, &l)).map_or(0, |o| o.size)
+                self.labelled(&format!("original:{}", l.extension()), || self.object(&remote, &l)).ok().map(|o| o.size)
             };
-            need.bytes = need.bytes.saturating_add(size);
+            let size = size.or_else(|| catalog_size(path));
+            need.bytes = need.bytes.saturating_add(size.unwrap_or(0));
             need.files.push((path.clone(), size));
         }
         need
@@ -1004,14 +1023,19 @@ impl BucketStore {
     /// agreement first. `agreed` (the action's `allowDownloads`): they download whatever their size while the answer
     /// lives. Otherwise, over a limit, the refusal ([`super::confirm_text`]: how many, how many bytes and which
     /// limit), and nothing is downloaded.
-    pub fn confirm_downloads(self: &Arc<Self>, paths: &[String], agreed: bool) -> Result<Option<DownloadsAllowed>, String> {
-        let need = self.download_need(paths);
+    pub fn confirm_downloads(
+        self: &Arc<Self>,
+        paths: &[String],
+        catalog_size: &dyn Fn(&str) -> Option<u64>,
+        agreed: bool,
+    ) -> Result<Option<DownloadsAllowed>, super::ConfirmNeed> {
+        let need = self.download_need(paths, catalog_size);
         if agreed {
             let paths: Vec<String> = need.files.into_iter().map(|(p, _)| p).collect();
             return Ok(Some(self.allow_downloads(&paths)));
         }
         if let Some(limit) = self.limit_hit(&need) {
-            return Err(super::confirm_text(need.files.len(), need.bytes, limit));
+            return Err(need.confirm(limit));
         }
         Ok(None)
     }
@@ -1029,7 +1053,7 @@ impl BucketStore {
             .labelled(&format!("original:{}", l.extension()), || self.object(&remote, &l))
             .map_err(|f| f.text(&remote.reference.display(&l.key)))?;
         if info.size > limit {
-            return Err(super::confirm_text(1, info.size, super::DownloadLimit::PerFile));
+            return Err(super::ConfirmNeed { files: 1, bytes: info.size, unknown: 0, limit: super::DownloadLimit::PerFile }.text());
         }
         Ok(Some(Bound { max_bytes: limit, etag: None }))
     }

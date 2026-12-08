@@ -2180,8 +2180,8 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
         d @ Dialog::ConnectBucket { .. } => connect_bucket::body(app, ui, t, confirm, d),
         d @ Dialog::ImportToBucket { .. } => import_to_bucket::body(app, ui, t, confirm, d),
         Dialog::BucketUploads => bucket_uploads::body(app, ui, t),
-        Dialog::ConfirmDownloads { files, bytes, limit, then } => {
-            ui.label(crate::bucket::downloads_question(*files, *bytes));
+        Dialog::ConfirmDownloads { files, bytes, unknown, limit, then } => {
+            ui.label(crate::bucket::downloads_question(*files, *bytes, *unknown));
             ui.label(crate::bucket::limit_text(app, *limit));
             let why = match then {
                 crate::state::DownloadsThen::Add { .. } => crate::i18n::tr(

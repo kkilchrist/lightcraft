@@ -159,8 +159,9 @@ pub fn thumbnail_downloads_allowed() -> bool {
     GRID_THUMBNAIL.with(|b| b.get()) && !NO_DOWNLOADS.with(|b| b.get()) && !on_window_thread()
 }
 
-/// Which of this computer's two limits on whole downloads an action is over.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// Why an action's whole downloads are asked about first: which of this computer's two limits they are over, or
+/// that they can't be measured against them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DownloadLimit {
     /// One original is larger than the largest downloaded whole without asking
@@ -169,39 +170,116 @@ pub enum DownloadLimit {
     /// The action's originals add up to more than one action of several files downloads without asking
     /// (`MAX_UNPROMPTED_DOWNLOAD_PER_FOLDER`, `bucket.cache {maxUnpromptedDownloadPerFolderMb}`).
     PerFolder,
+    /// Under both limits as far as is known, but the size of at least one original isn't known on this computer
+    /// (not in its object index, not in the catalog): what the action downloads can't be bounded, so it asks.
+    UnknownSize,
 }
 
 impl DownloadLimit {
-    /// `perFile` or `perFolder`, as results and refusals name it.
+    /// `perFile`, `perFolder` or `unknownSize`, as results and refusals name it.
     pub fn name(self) -> &'static str {
         match self {
             DownloadLimit::PerFile => "perFile",
             DownloadLimit::PerFolder => "perFolder",
+            DownloadLimit::UnknownSize => "unknownSize",
         }
     }
 
     fn named(name: &str) -> Option<DownloadLimit> {
-        [DownloadLimit::PerFile, DownloadLimit::PerFolder].into_iter().find(|l| l.name() == name)
+        [DownloadLimit::PerFile, DownloadLimit::PerFolder, DownloadLimit::UnknownSize].into_iter().find(|l| l.name() == name)
     }
 }
 
-/// The refusal of an action that would download `files` whole originals, `bytes` in all, past the `limit` this
-/// computer allows without the person agreeing first: [`BUCKET_CONFIRM`], the two numbers and the limit's name
-/// (`… (3 originals, 1288490188 bytes, limit perFolder)`).
-pub fn confirm_text(files: usize, bytes: u64, limit: DownloadLimit) -> String {
-    format!("{BUCKET_CONFIRM} ({files} original{}, {bytes} bytes, limit {})", if files == 1 { "" } else { "s" }, limit.name())
+/// What an action that was refused would download whole, and why it asks: the structured form of a
+/// [`BUCKET_CONFIRM`] refusal ([`crate::ErrorKind::ConfirmDownloads`]). Frontends decide on this, not on words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfirmNeed {
+    /// How many originals.
+    pub files: usize,
+    /// Their bytes, as far as known: at least this many when `unknown` isn't 0.
+    pub bytes: u64,
+    /// How many of them have no known size.
+    #[serde(default)]
+    pub unknown: usize,
+    pub limit: DownloadLimit,
 }
 
-/// The originals, the bytes and the limit a [`BUCKET_CONFIRM`] refusal names, when `error` is one (or carries one: a
-/// command's error has its name in front).
-pub fn confirm_of(error: &str) -> Option<(usize, u64, DownloadLimit)> {
-    let rest = error.get(error.find(BUCKET_CONFIRM)? + BUCKET_CONFIRM.len()..)?;
-    let inner = rest.strip_prefix(" (")?.split(')').next()?;
-    let mut parts = inner.split(", ");
-    let files = parts.next()?.split(' ').next()?.parse().ok()?;
-    let bytes = parts.next()?.split(' ').next()?.parse().ok()?;
-    let limit = DownloadLimit::named(parts.next()?.strip_prefix("limit ")?)?;
-    Some((files, bytes, limit))
+impl ConfirmNeed {
+    /// The refusal's text: [`BUCKET_CONFIRM`], the numbers and the limit's name
+    /// (`… (3 originals, 1288490188 bytes, limit perFolder)`; with sizes that aren't known
+    /// `… (3 originals, at least 1288490188 bytes, 2 of unknown size, limit unknownSize)`).
+    pub fn text(&self) -> String {
+        let s = if self.files == 1 { "" } else { "s" };
+        let (files, bytes, limit) = (self.files, self.bytes, self.limit.name());
+        match self.unknown {
+            0 => format!("{BUCKET_CONFIRM} ({files} original{s}, {bytes} bytes, limit {limit})"),
+            unknown => format!("{BUCKET_CONFIRM} ({files} original{s}, at least {bytes} bytes, {unknown} of unknown size, limit {limit})"),
+        }
+    }
+
+    /// The need `text` is, when the whole of it is exactly a refusal's text. One that only contains such a text (an
+    /// object key, a file name or a server's message can hold anything) is not a refusal.
+    pub fn parse(text: &str) -> Option<ConfirmNeed> {
+        let inner = text.strip_prefix(BUCKET_CONFIRM)?.strip_prefix(" (")?.strip_suffix(')')?;
+        let mut parts = inner.split(", ");
+        let files = parts.next()?.split(' ').next()?.parse().ok()?;
+        let bytes = parts.next()?;
+        let bytes = bytes.strip_prefix("at least ").unwrap_or(bytes).split(' ').next()?.parse().ok()?;
+        let mut next = parts.next()?;
+        let mut unknown = 0;
+        if let Some(n) = next.strip_suffix(" of unknown size") {
+            unknown = n.parse().ok()?;
+            next = parts.next()?;
+        }
+        let limit = DownloadLimit::named(next.strip_prefix("limit ")?)?;
+        let need = ConfirmNeed { files, bytes, unknown, limit };
+        (need.text() == text).then_some(need)
+    }
+
+    /// Command `command`'s refusal: an error of kind [`crate::ErrorKind::ConfirmDownloads`] that carries this.
+    pub fn refusal(self, command: &str) -> crate::EngineError {
+        crate::EngineError::ConfirmDownloads { need: self, msg: format!("{command}: {}", self.text()) }
+    }
+
+    /// `{files, bytes, unknown, limit}`, as a reply that carries a refusal gives it (`confirmDownloads`).
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::json!({"files": self.files, "bytes": self.bytes, "unknown": self.unknown, "limit": self.limit.name()})
+    }
+}
+
+/// What a [`BUCKET_CONFIRM`] refusal would download, when the whole of `error` is one ([`ConfirmNeed::parse`]). For
+/// errors that only travel as text (a render's failure, an export's); a command's error is told by its kind.
+pub fn confirm_of(error: &str) -> Option<ConfirmNeed> {
+    ConfirmNeed::parse(error)
+}
+
+/// [`confirm_of`] for the text of an error of command `command`, which has the command's name in front
+/// (`<command>: `). Nothing else may come before or after the refusal.
+pub fn confirm_of_command(command: &str, error: &str) -> Option<ConfirmNeed> {
+    ConfirmNeed::parse(error.strip_prefix(command).and_then(|rest| rest.strip_prefix(": ")).unwrap_or(error))
+}
+
+/// The catalog paths of the photos `ids` whose original is in a bucket, and the size the catalog records for each
+/// (what the file was when it was added; none recorded: left out). The size an action's downloads are counted with
+/// when this computer's object index doesn't know the object ([`BucketStore::download_need`]).
+pub fn catalog_sizes(s: &crate::Session, ids: &[lightcraft_catalog::PhotoId]) -> (Vec<String>, std::collections::HashMap<String, u64>) {
+    let mut sizes = std::collections::HashMap::new();
+    let paths = ids
+        .iter()
+        .filter_map(|id| {
+            let ph = s.catalog.photo(*id)?;
+            let lightcraft_catalog::Source::File { path } = &ph.source else { return None };
+            if !is_bucket_path(path) {
+                return None;
+            }
+            if ph.file_size > 0 {
+                sizes.insert(path.clone(), ph.file_size);
+            }
+            Some(path.clone())
+        })
+        .collect();
+    (paths, sizes)
 }
 
 /// The rule for an action that reads the originals of photos `ids`: when those in a bucket and not on this computer
@@ -214,19 +292,13 @@ pub fn confirm_photos(
     s: &crate::Session,
     ids: &[lightcraft_catalog::PhotoId],
     agreed: bool,
-) -> Result<Option<std::sync::Arc<DownloadsAllowed>>, String> {
+) -> Result<Option<std::sync::Arc<DownloadsAllowed>>, ConfirmNeed> {
     let Some(store) = s.bucket.clone() else { return Ok(None) };
-    let paths: Vec<String> = ids
-        .iter()
-        .filter_map(|id| match s.catalog.photo(*id).map(|ph| &ph.source) {
-            Some(lightcraft_catalog::Source::File { path }) if is_bucket_path(path) => Some(path.clone()),
-            _ => None,
-        })
-        .collect();
+    let (paths, sizes) = catalog_sizes(s, ids);
     if paths.is_empty() {
         return Ok(None);
     }
-    Ok(store.confirm_downloads(&paths, agreed)?.map(std::sync::Arc::new))
+    Ok(store.confirm_downloads(&paths, &|path| sizes.get(path).copied(), agreed)?.map(std::sync::Arc::new))
 }
 
 /// No buckets on the web: nothing to agree to.
@@ -234,7 +306,11 @@ pub fn confirm_photos(
 pub struct DownloadsAllowed;
 
 #[cfg(target_arch = "wasm32")]
-pub fn confirm_photos(_: &crate::Session, _: &[lightcraft_catalog::PhotoId], _: bool) -> Result<Option<std::sync::Arc<DownloadsAllowed>>, String> {
+pub fn confirm_photos(
+    _: &crate::Session,
+    _: &[lightcraft_catalog::PhotoId],
+    _: bool,
+) -> Result<Option<std::sync::Arc<DownloadsAllowed>>, ConfirmNeed> {
     Ok(None)
 }
 

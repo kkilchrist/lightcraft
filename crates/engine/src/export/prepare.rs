@@ -116,7 +116,8 @@ pub fn prepare_batch_agreed(
     o: &ExportOptions,
     agreed: bool,
 ) -> Result<Vec<PreparedExport>, String> {
-    let downloads = crate::bucket::confirm_photos(session, ids, agreed)?;
+    // (an export's errors are text: the refusal is the whole of it, exactly, which is how a frontend tells it)
+    let downloads = crate::bucket::confirm_photos(session, ids, agreed).map_err(|need| need.text())?;
     let guard = std::sync::Arc::new(session.original_guard());
     // the whole batch goes to one dated folder: the time is read once
     let now = super::place::local_now();

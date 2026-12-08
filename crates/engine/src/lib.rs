@@ -140,6 +140,11 @@ pub enum EngineError {
     /// offers its download (terms first) on [`ErrorKind::ModelMissing`], not on the message.
     #[error("{msg}")]
     ModelMissing { model: AiModel, msg: String },
+    /// The command would download more originals from a bucket than this computer does without asking, or some of
+    /// unknown size: nothing was downloaded. The same command with `allowDownloads: true` goes ahead. A frontend
+    /// asks on [`ErrorKind::ConfirmDownloads`], never on the message.
+    #[error("{msg}")]
+    ConfirmDownloads { need: bucket::ConfirmNeed, msg: String },
     #[error("{0}")]
     Other(String),
 }
