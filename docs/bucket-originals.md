@@ -60,6 +60,43 @@ prefix or profiles changed in the library needs approving again. `bucket-approva
 A reference with no provider or no bucket is refused when the library opens (skipped, logged), as one with an invalid
 id or prefix is.
 
+### A library on a second computer
+
+A library copied to another computer brings its connections, never its keys. There the credentials file is missing,
+or has no section of the name a connection reads with (`readProfile`). LightCraft treats both as one state, "this
+computer has no keys for the bucket", found without a request:
+
+- It is found once per connection, when the connection is first asked for something, and looked at again only when
+  the credentials file's date or length changes, or after keys are saved. The log has one line per connection per
+  change (the file's path and the profile's name, never a value), not one per photo or per render.
+- Loads of its photos fail with `BUCKET_NO_KEYS` and send nothing. `bucket.status` says `noKeys`, and
+  `bucket.references` says `keys: "noFile"` or `"noSection"` (it reads the file when asked, so it is right before
+  anything was loaded). Photos with a Smart Preview or a downloaded original keep working, as while a bucket can't
+  be reached.
+- A file that is there with the section in it, but unreadable, malformed or for another bucket, is not this state: it
+  keeps its own error.
+
+The window says it in Buckets (a row "No keys on this computer" under the connection), on the photo (its badge, the
+loupe, the Info panel) and offers **Add Keys…** in each place (`dialog.connectBucket {reference: "main"}`; a key is
+never a parameter). Add Keys… is the New Credentials form set for that connection: the service and the bucket are
+the connection's and are shown read only, what the library records of the address is filled in (S3's region, R2's
+address in Account ID, B2's or another server's endpoint), and the person types the two keys. On Connect:
+
+1. What was typed must reach the bucket the connection records (service, endpoint and bucket, the rule every
+   connection is made under). Otherwise it is refused before any request and nothing is saved.
+2. The bucket is listed with the typed keys on a worker thread. A refusal saves nothing and stays under its field.
+3. The keys are saved as the section the connection reads with. A section of that name that is already in the file
+   is never overwritten: the form isn't offered then, and a save that finds one refuses, naming the profile and the
+   file. Edit the file by hand to change a profile.
+4. `bucket.approve` runs for the connection, so typing its keys here is this computer's approval of it. Keys alone
+   approve nothing: a connection that has its keys and no approval still makes no request.
+
+Then the state clears and the photos load, with no restart. Keys put into the file by hand are noticed the same way
+within a couple of seconds. A connection that uploads with another profile (`writeProfile`) which is missing too
+gets a checkbox, Also upload with these credentials, that saves the same keys under that name as well; left off,
+reading works and uploads wait, saying why. `bucket.approve` no longer refuses a connection because its upload
+profile isn't on this computer at all (one that is there and can't be read still refuses it).
+
 `readProfile` and `writeProfile` name sections of the credentials file on this computer; the library never holds
 a key. `prefix` is where the library's photos are in the bucket (what `bucket.list` and `bucket.add` start from):
 no leading `/`, no `.` or `..` segment, no control character (a reference with another is skipped when the library
@@ -392,6 +429,7 @@ again. Smart previews and cached originals keep working meanwhile.
 | `pendingUpload` | On this computer in the folder of originals waiting to upload (below). |
 | `uploading` | Being uploaded: `done`, `total` bytes (with an upload queue registered). |
 | `unreachable` | The reference is in its backoff after an unreachable answer. |
+| `noKeys` | Not in the cache, and this computer has no keys for its bucket ([A library on a second computer](#a-library-on-a-second-computer)), as found when the connection was last asked for something or by `bucket.references`. |
 | `unknown` | Not in the cache, and the folder of originals waiting to upload can't be read now: it may wait there, so it is never said to be in the bucket. |
 
 ## Importing with upload
@@ -589,6 +627,7 @@ The whole error string is one of these when it is about the bucket (`crates/engi
 |---|---|
 | `BUCKET_REMOTE` | `the original is in the bucket; it isn't downloaded in the background` |
 | `BUCKET_OFFLINE` | `the bucket can't be reached` |
+| `BUCKET_NO_KEYS` | `this computer has no keys for the bucket` |
 | `BUCKET_CANCELLED` | `the download of the original was cancelled` |
 | `BUCKET_CONFIRM` | `the originals need to be downloaded in full first: confirm the download` |
 
@@ -672,10 +711,14 @@ only to the bucket each record names. Nothing is lost; the window's Disconnect�
 → {}
 ← {"references": [{"id": "main", "provider": "s3", "endpoint": null, "region": "us-west-2", "bucket": "my-photos",
                    "prefix": "adopt/", "readProfile": "s3-read", "writeProfile": "s3-upload",
-                   "display": "s3://my-photos/adopt/", "photos": 120, "offline": false}],
+                   "display": "s3://my-photos/adopt/", "photos": 120, "offline": false,
+                   "needsApproval": false, "keys": "present"}],
    "credentialsFile": "/Users/me/.config/lightcraft/bucket-credentials",
    "profiles": ["s3-read", "s3-upload"]}
 ```
+
+`keys` says whether this computer's credentials file has the connection's read profile, read now and without a
+request: `present`, `noFile` (there is no credentials file) or `noSection` (the file has no section of that name).
 
 ### `cmd:bucket.profile`
 
@@ -955,6 +998,9 @@ has none, so none of this shows there.
   that denies the listing under the form. What was typed is forgotten when the dialog closes, when Use a Saved
   Profile… is chosen, and once it is saved; it is in no command, log, catalog, prefs file or report of the window's
   state (`ui.inspect`), and a screenshot shows its dots.
+
+  **Add Keys…** (`dialog.connectBucket {reference}`) is this form for a connection the library already has, on a
+  computer with no keys for it: see [A library on a second computer](#a-library-on-a-second-computer).
 - **File ▸ Import to Bucket…** (`dialog.importToBucket {ref?, paths?, choose?: "files" |
   "folder"}`): the bucket (references with an upload profile; one whose profile isn't in this computer's credentials
   file says so and Import stays off), the files and folders (one per line, typed or pasted; Choose Files… / Choose
@@ -1009,6 +1055,11 @@ has none, so none of this shows there.
   to the same bucket. So the exposure is uploading local files of supported formats to one of the user's own
   buckets. Closing the gap needs a per-command "interactive only" flag the automation interfaces honour; it isn't
   added here.
+- **Add Keys… and approval.** Saving keys for a connection approves nothing by itself: the window then runs
+  `bucket.approve`, as the person who typed the keys for the bucket named in the form agreed to it. The keys must
+  reach the bucket the connection records, or nothing is saved, so a crafted library can't have a person's keys
+  saved for an address of its choosing under a name it picked; and a profile that is already on this computer is
+  never replaced through the window.
 - **No read roots for `bucket.import`.** Its paths are not limited to the automation read root (as for
   `library.import`: LightCraft holds no session to folders yet).
 - **Keys typed into Connect Bucket.** They go from the dialog to the credentials file by plain function calls, never
