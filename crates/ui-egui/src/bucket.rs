@@ -367,8 +367,8 @@ fn start_downloads(app: &mut LightcraftApp, ids: &[PhotoId], agreed: bool) -> Re
         let allowed = agreed.then(|| store.allow_downloads(&paths));
         for (id, path) in &todo {
             // (asked for: the reference is tried at once, even while it waits after an unreachable answer)
-            if let Some(r) = ref_of(path) {
-                store.try_again(r);
+            if let Some(r) = ref_id(path) {
+                store.try_again(&r);
             }
             app.ui.bucket.failed.remove(id);
             app.ui.bucket.fetching.push(*id);
@@ -482,8 +482,8 @@ pub(crate) fn download_then(app: &mut LightcraftApp, _ctx: &egui::Context, p: &s
             return true;
         }
         let allowed = agreed.then(|| store.allow_downloads(std::slice::from_ref(&path)));
-        if let Some(r) = ref_of(&path) {
-            store.try_again(r);
+        if let Some(r) = ref_id(&path) {
+            store.try_again(&r);
         }
         let p = p.clone();
         // (the download's lease is held until `then` has run: the original can't leave the cache in between, which
@@ -558,19 +558,13 @@ pub(crate) fn arrivals_tick(app: &mut LightcraftApp) {
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn arrivals_tick(_app: &mut LightcraftApp) {}
 
-/// The reference a `bucket://<ref>/<key>` location is under.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn ref_of(path: &str) -> Option<&str> {
-    path.strip_prefix(lightcraft_catalog::REMOTE_PREFIX)?.split('/').next().filter(|r| !r.is_empty())
-}
-
 /// Try the photo again now (the loupe's Try Again and Download Original): its reference is asked again at once even
 /// in its backoff, and its render is requested again: opening a photo downloads its original, with its row on the
 /// activity stack that cancels it.
 pub(crate) fn try_again(app: &mut LightcraftApp, photo: &Photo) {
     #[cfg(not(target_arch = "wasm32"))]
-    if let (Some(store), Some(r)) = (app.session.bucket.as_ref(), path_of(photo).and_then(ref_of)) {
-        store.try_again(r);
+    if let (Some(store), Some(r)) = (app.session.bucket.as_ref(), path_of(photo).and_then(ref_id)) {
+        store.try_again(&r);
     }
     app.ui.bucket.failed.remove(&photo.id);
     app.renderer.retry_bucket(Some(photo.id));
@@ -697,12 +691,12 @@ pub(crate) fn upload_text(u: &Upload) -> String {
 
 /// How many originals wait for their upload under reference `id` (all references with `None`).
 pub(crate) fn pending_under(app: &LightcraftApp, id: Option<&str>) -> usize {
-    pending_originals(app).iter().filter(|o| id.is_none_or(|id| ref_id(&o.path) == Some(id))).count()
+    pending_originals(app).iter().filter(|o| id.is_none_or(|id| ref_id(&o.path).as_deref() == Some(id))).count()
 }
 
 /// The reference id of a `bucket://<ref>/<key>` location.
-pub(crate) fn ref_id(path: &str) -> Option<&str> {
-    path.strip_prefix(lightcraft_catalog::REMOTE_PREFIX)?.split('/').next().filter(|r| !r.is_empty())
+pub(crate) fn ref_id(path: &str) -> Option<String> {
+    lightcraft_engine::bucket::Location::parse(path).map(|l| l.reference)
 }
 
 /// Try the stopped uploads again: those of `paths`, or all of them (`bucket.uploads {retry}`).
