@@ -120,8 +120,9 @@ pub enum AddressingStyle {
 }
 
 /// A secret access key. It never prints (`Debug` shows `Secret(…)`, there is no `Display`) and is
-/// only read by the signer.
-#[derive(Clone, PartialEq, Eq)]
+/// only read by the signer and by the writer of the credentials file. A form that takes one from a person edits it
+/// in place ([`Secret::edit`]); nothing outside this crate reads it back.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Secret(String);
 
 impl Secret {
@@ -131,6 +132,33 @@ impl Secret {
 
     pub(crate) fn expose(&self) -> &str {
         &self.0
+    }
+
+    /// Whether nothing has been typed.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Let a masked text field type into the secret: `f` gets the text for as long as it runs. For the field that
+    /// takes a secret from a person, and nothing else.
+    pub fn edit<R>(&mut self, f: impl FnOnce(&mut String) -> R) -> R {
+        f(&mut self.0)
+    }
+
+    /// Drop the white space a paste brought around the secret.
+    pub fn trim(&mut self) {
+        if self.0.trim().len() != self.0.len() {
+            let kept = self.0.trim().to_string();
+            self.clear();
+            self.0 = kept;
+        }
+    }
+
+    /// Forget the secret: its bytes are overwritten before they are freed (as far as safe code can: a copy the
+    /// allocator moved earlier is not reached).
+    pub fn clear(&mut self) {
+        let mut bytes = std::mem::take(&mut self.0).into_bytes();
+        bytes.fill(0);
     }
 }
 
@@ -202,6 +230,75 @@ impl Profile {
     }
 }
 
+/// Cloudflare R2's endpoint from what its dashboard shows: the 32-character account ID, or the bucket's S3 API address
+/// pasted whole (`https://<account id>.r2.cloudflarestorage.com/<bucket>`, with a jurisdiction such as `.eu` kept).
+/// The reason, for people, when it is neither.
+pub fn r2_endpoint(typed: &str) -> Result<String, &'static str> {
+    const WHY: &str = "Enter the 32-character account ID, or the S3 API address from the bucket's settings";
+    let (_, host, _) = split_address(typed);
+    let host = host.to_ascii_lowercase();
+    let account = |s: &str| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if account(&host) {
+        return Ok(format!("https://{host}.r2.cloudflarestorage.com"));
+    }
+    let Some(sub) = host.strip_suffix(".r2.cloudflarestorage.com") else { return Err(WHY) };
+    let mut labels = sub.split('.');
+    let id = labels.next().unwrap_or_default();
+    let jurisdiction = labels.next();
+    let label = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    if !account(id) || labels.next().is_some() || jurisdiction.is_some_and(|j| !label(j)) {
+        return Err(WHY);
+    }
+    Ok(format!("https://{host}"))
+}
+
+/// Backblaze B2's endpoint and signing region from the Endpoint its bucket page shows (`s3.us-west-004.backblazeb2.com`,
+/// with or without `https://`): `(https://s3.us-west-004.backblazeb2.com, us-west-004)`. The reason, for people, when
+/// it is something else.
+pub fn b2_endpoint(typed: &str) -> Result<(String, String), &'static str> {
+    const WHY: &str = "Enter the Endpoint from the bucket's page, like s3.us-west-004.backblazeb2.com";
+    let (scheme, host, path) = split_address(typed);
+    let host = host.to_ascii_lowercase();
+    if scheme.is_some_and(|s| !s.eq_ignore_ascii_case("https")) || !path.is_empty() {
+        return Err(WHY);
+    }
+    let region = host.strip_prefix("s3.").and_then(|h| h.strip_suffix(".backblazeb2.com")).ok_or(WHY)?;
+    if region.is_empty() || !region.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+        return Err(WHY);
+    }
+    Ok((format!("https://{host}"), region.to_string()))
+}
+
+/// Another S3-compatible server's endpoint as typed: `https://` is put in front when no scheme was given, and a
+/// trailing `/` dropped. The reason, for people, when it is empty, has a path, or names another scheme. Whether plain
+/// `http://` may be used is [`crate::check_profile`]'s to say (only to this computer).
+pub fn typed_endpoint(typed: &str) -> Result<String, &'static str> {
+    let (scheme, host, path) = split_address(typed);
+    if host.is_empty() || host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Enter the server's address, like https://storage.example.com");
+    }
+    if !path.is_empty() {
+        return Err("Enter the address without anything after the host: the bucket has its own field");
+    }
+    match scheme.map(str::to_ascii_lowercase).as_deref() {
+        None | Some("https") => Ok(format!("https://{host}")),
+        Some("http") => Ok(format!("http://{host}")),
+        Some(_) => Err("The address must start with https://"),
+    }
+}
+
+/// An address as typed, in three parts: its scheme (when one was written), its host and port, and what follows the
+/// first `/` after them (without that `/` or a trailing one).
+fn split_address(typed: &str) -> (Option<&str>, &str, &str) {
+    let t = typed.trim();
+    let (scheme, rest) = match t.split_once("://") {
+        Some((s, r)) => (Some(s), r),
+        None => (None, t),
+    };
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    (scheme, host, path.trim_end_matches('/'))
+}
+
 /// The default credentials file, under the home folder.
 pub const DEFAULT_CREDENTIALS_PATH: &str = ".config/lightcraft-proto/credentials";
 
@@ -212,12 +309,12 @@ pub fn default_credentials_path() -> Option<PathBuf> {
 }
 
 /// The sections of a credentials file, in order: `(name, [(key, value)])`.
-type Sections = Vec<(String, Vec<(String, String)>)>;
+pub(crate) type Sections = Vec<(String, Vec<(String, String)>)>;
 
 /// Parse the INI-like text: `[name]` sections of `key = value` lines; `#` and `;` start comment
 /// lines; keys are case-insensitive. Values are taken as written (trimmed), never unquoted, so a
 /// secret with `#` in it survives.
-fn sections(text: &str) -> Result<Sections, Error> {
+pub(crate) fn sections(text: &str) -> Result<Sections, Error> {
     let mut out: Sections = Vec::new();
     for (n, raw) in text.lines().enumerate() {
         let line = raw.trim();
@@ -328,6 +425,91 @@ mod tests {
         for bad in ["ab", "My-Photos", "a..b", "-ab", "ab-", "a.-b", "192.168.0.1", "evil.com:80#", "a_b", &"a".repeat(64)] {
             assert!(matches!(with(bad), Err(Error::Config(m)) if m.contains("bucket name")), "{bad}");
         }
+    }
+
+    #[test]
+    fn an_r2_account_id_or_its_pasted_address_gives_the_endpoint() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let plain = format!("https://{id}.r2.cloudflarestorage.com");
+        assert_eq!(r2_endpoint(&format!("  {id}\n")).unwrap(), plain);
+        assert_eq!(r2_endpoint(&id.to_uppercase()).unwrap(), plain, "an account ID is hex in either case");
+        // the S3 API address as the bucket's settings show it, bucket and all
+        assert_eq!(r2_endpoint(&format!("https://{id}.r2.cloudflarestorage.com/my-photos")).unwrap(), plain);
+        assert_eq!(r2_endpoint(&format!("{id}.r2.cloudflarestorage.com/")).unwrap(), plain);
+        // a jurisdiction is part of where the bucket is
+        assert_eq!(r2_endpoint(&format!("https://{id}.eu.r2.cloudflarestorage.com")).unwrap(), format!("https://{id}.eu.r2.cloudflarestorage.com"));
+        for bad in [
+            "",
+            "my-account",
+            &id[1..],
+            &format!("{id}0"),
+            "https://example.com",
+            &format!("https://{id}.r2.example.com"),
+            &format!("x.{id}.eu.r2.cloudflarestorage.com"),
+        ] {
+            assert!(r2_endpoint(bad).is_err(), "{bad}");
+        }
+        // the defaults are the provider's own: nothing here repeats them
+        let p = Profile::new(Provider::R2, Some(plain), "", "my-photos", Credentials { key_id: "k".into(), secret: Secret::new("s") });
+        assert_eq!((p.region.as_str(), p.addressing), ("auto", AddressingStyle::Path));
+        assert!(crate::check_profile(&p).is_ok());
+    }
+
+    #[test]
+    fn a_b2_endpoint_gives_its_region_with_or_without_the_scheme() {
+        let want = ("https://s3.us-west-004.backblazeb2.com".to_string(), "us-west-004".to_string());
+        for typed in ["s3.us-west-004.backblazeb2.com", " https://s3.us-west-004.backblazeb2.com/ ", "S3.US-West-004.BackblazeB2.com"] {
+            assert_eq!(b2_endpoint(typed).unwrap(), want, "{typed}");
+        }
+        assert_eq!(b2_endpoint("s3.eu-central-003.backblazeb2.com").unwrap().1, "eu-central-003");
+        for bad in [
+            "",
+            "us-west-004",
+            "http://s3.us-west-004.backblazeb2.com",
+            "s3..backblazeb2.com",
+            "s3.us-west-004.backblazeb2.com/my-bucket",
+            "f004.backblazeb2.com",
+            "s3.us-west-004.example.com",
+        ] {
+            assert!(b2_endpoint(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn another_servers_address_is_https_unless_it_says_otherwise_and_plain_http_is_for_this_computer() {
+        assert_eq!(typed_endpoint(" storage.example.com/ ").unwrap(), "https://storage.example.com");
+        assert_eq!(typed_endpoint("https://storage.example.com:9000").unwrap(), "https://storage.example.com:9000");
+        for bad in ["", "   ", "https://", "ftp://storage.example.com", "https://storage.example.com/bucket", "storage example.com"] {
+            assert!(typed_endpoint(bad).is_err(), "{bad}");
+        }
+        // plain http:// is typed as it is, and refused by the rule every client is made under
+        let with = |endpoint: &str| {
+            let endpoint = typed_endpoint(endpoint).unwrap();
+            crate::check_profile(&Profile::new(
+                Provider::Other,
+                Some(endpoint),
+                "us-east-1",
+                "my-photos",
+                Credentials { key_id: "k".into(), secret: Secret::new("s") },
+            ))
+        };
+        assert!(with("http://127.0.0.1:9000").is_ok());
+        assert!(with("http://localhost:9000").is_ok());
+        assert!(matches!(with("http://storage.example.com"), Err(Error::Config(m)) if m.contains("https://")));
+        assert!(with("https://storage.example.com").is_ok());
+    }
+
+    #[test]
+    fn a_typed_secret_is_trimmed_and_cleared_and_never_printed() {
+        let mut s = Secret::default();
+        assert!(s.is_empty());
+        s.edit(|text| text.push_str("  typed-not-a-secret\n"));
+        assert!(!s.is_empty());
+        s.trim();
+        assert_eq!(s.expose(), "typed-not-a-secret");
+        assert!(!format!("{s:?}").contains("typed"));
+        s.clear();
+        assert!(s.is_empty());
     }
 
     #[test]

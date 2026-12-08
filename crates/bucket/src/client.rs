@@ -278,6 +278,39 @@ fn path_with_suffix(p: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// Where requests for `profile` connect, or why a client can't be made for it: the endpoint is a scheme, host and
+/// port only, the bucket name can be carried in a request, and plain `http://` is path-style and to this computer only.
+fn target(profile: &Profile) -> Result<Target, Error> {
+    let url = profile.endpoint_url()?;
+    let parsed = craft_http_url::Url::parse(&url).map_err(|e| Error::Config(format!("endpoint: {}", e.0)))?;
+    if parsed.path != "/" {
+        return Err(Error::Config("the endpoint must be a scheme, host and port only (no path)".into()));
+    }
+    if !valid_bucket_name(&profile.bucket) {
+        return Err(Error::Config(
+            "the bucket name must be 3 to 63 lower-case letters, digits, `-` and `.` (labels between dots start and end with a letter or digit; not an IP address)".into(),
+        ));
+    }
+    if !parsed.tls && profile.addressing == AddressingStyle::VirtualHosted {
+        return Err(Error::Config("plain http:// needs path-style addressing (`addressing = path`)".into()));
+    }
+    let mut endpoint = Target { tls: parsed.tls, host: parsed.host, port: parsed.port };
+    if profile.addressing == AddressingStyle::VirtualHosted {
+        endpoint.host = format!("{}.{}", profile.bucket, endpoint.host);
+    }
+    // (on the host actually connected to)
+    if !endpoint.tls && !is_loopback(&endpoint.host) {
+        return Err(Error::Config("the endpoint must be https:// (plain http:// only for a server on this computer)".into()));
+    }
+    Ok(endpoint)
+}
+
+/// Whether a [`Client`] can be made for `profile` (its endpoint, bucket name and addressing; see
+/// [`Client::with_config`]), without making one: no request, for a form that checks what was typed.
+pub fn check_profile(profile: &Profile) -> Result<(), Error> {
+    target(profile).map(|_| ())
+}
+
 impl Client {
     pub fn new(profile: Profile) -> Result<Client, Error> {
         Client::with_config(profile, Config::default(), Arc::new(Counters::new()))
@@ -285,27 +318,7 @@ impl Client {
 
     /// A client with its own settings, recording into `counters` (which may be shared).
     pub fn with_config(profile: Profile, config: Config, counters: Arc<Counters>) -> Result<Client, Error> {
-        let url = profile.endpoint_url()?;
-        let parsed = craft_http_url::Url::parse(&url).map_err(|e| Error::Config(format!("endpoint: {}", e.0)))?;
-        if parsed.path != "/" {
-            return Err(Error::Config("the endpoint must be a scheme, host and port only (no path)".into()));
-        }
-        if !valid_bucket_name(&profile.bucket) {
-            return Err(Error::Config(
-                "the bucket name must be 3 to 63 lower-case letters, digits, `-` and `.` (labels between dots start and end with a letter or digit; not an IP address)".into(),
-            ));
-        }
-        if !parsed.tls && profile.addressing == AddressingStyle::VirtualHosted {
-            return Err(Error::Config("plain http:// needs path-style addressing (`addressing = path`)".into()));
-        }
-        let mut endpoint = Target { tls: parsed.tls, host: parsed.host, port: parsed.port };
-        if profile.addressing == AddressingStyle::VirtualHosted {
-            endpoint.host = format!("{}.{}", profile.bucket, endpoint.host);
-        }
-        // (on the host actually connected to)
-        if !endpoint.tls && !is_loopback(&endpoint.host) {
-            return Err(Error::Config("the endpoint must be https:// (plain http:// only for a server on this computer)".into()));
-        }
+        let endpoint = target(&profile)?;
         let pool = Pool::new(config.max_idle_per_host, config.pool_idle_time);
         Ok(Client { profile, endpoint, config, pool, counters, never: AtomicBool::new(false) })
     }
