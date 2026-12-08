@@ -639,7 +639,27 @@ impl Uploads {
             (_, Outcome::Skipped) => Sha256Source::Name,
         };
         let sha256 = super::Sha256Info { value: done.sha256.clone(), source, verified: true };
-        store.finish_pending(&item, held, done.size, done.etag.as_deref().unwrap_or_default(), Some(sha256)).map_err(NotDone::Failed)?;
+        // An object that was at the key already was judged without this copy being read (an upload's own read hashes
+        // the copy, and so does the one that compares an MD5). Before it becomes the cached original it is hashed
+        // once: a copy that went bad while it waited is dropped, never handed to the cache. The bucket's is the good
+        // one, and is downloaded when it is next needed.
+        let intact = if done.outcome == Outcome::Skipped && !done.md5_checked {
+            match hash_file(&item.file, cancel) {
+                Ok(h) => h.sha256 == done.sha256,
+                Err(UploadError::Cancelled) => return Err(NotDone::Cancelled),
+                Err(_) => false,
+            }
+        } else {
+            true
+        };
+        if !intact {
+            log::warn!(
+                "bucket uploads: the copy of {} on this computer was damaged while it waited; its original is in the bucket already and \
+                 verified, so the damaged copy is removed and not kept as a download",
+                store.display(path)
+            );
+        }
+        store.finish_pending(&item, held, done.size, done.etag.as_deref().unwrap_or_default(), Some(sha256), intact).map_err(NotDone::Failed)?;
         Ok(done)
     }
 }

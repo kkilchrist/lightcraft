@@ -685,3 +685,48 @@ fn a_damaged_waiting_original_is_refused_and_not_retried() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// An original whose object is in the bucket already (uploaded from elsewhere meanwhile) isn't sent, so its upload
+/// never reads the waiting copy. That copy is hashed once before it becomes the cached original: one that went bad
+/// while it waited is removed, not kept as a download (the bucket's is the good one); a good one is kept.
+#[test]
+fn a_damaged_copy_of_an_original_already_in_the_bucket_is_not_kept_as_its_download() {
+    for damaged in [true, false] {
+        let dir = crate::tests_xmp::temp_dir(&format!("bucket-upload-skipped-{damaged}"));
+        let (fake, ok) = (FakeBucket::new(), Arc::new(AtomicBool::new(false)));
+        let mut r = session(&dir, &fake, &ok);
+        let src = photos(&dir, 1);
+        let original = std::fs::read(src.join("IMG_0000.JPG")).unwrap();
+        let out = import_then_lose_profile(&mut r.s, &ok, &[&src]);
+        let id = ids(&out)[0];
+        assert!(until(|| uploads(&mut r.s, json!({}))["uploads"][0]["state"] == "waiting"));
+        let path = path_of(&r.s, id);
+        let key = super::Location::parse(&path).unwrap().key;
+        // the same original reached the bucket from another computer, with the provider's checksum
+        fake.put(&key, original.clone());
+        fake.set_checksum(&key, &fake.sha256_of(&key));
+        let mut copies = Vec::new();
+        files_in(r.store.pending_dir().unwrap().dir(), &mut copies);
+        copies.retain(|p| std::fs::read(p).is_ok_and(|b| b == original));
+        assert!(!copies.is_empty());
+        if damaged {
+            let mut bad = original.clone();
+            bad[200] ^= 0xff;
+            for copy in &copies {
+                std::fs::write(copy, &bad).unwrap();
+            }
+        }
+        ok.store(true, Ordering::Relaxed);
+        let u = uploads(&mut r.s, json!({"retry": true, "wait": true}));
+        assert_eq!(u["pending"], 0, "{damaged}: {u}");
+        assert!(!fake.calls().iter().any(|c| matches!(c, Call::Put(k) if k.contains("/originals/"))), "{damaged}: not sent: {:?}", fake.calls());
+        assert!(copies.iter().all(|c| !c.exists()), "{damaged}: the waiting copy is gone");
+        let state = r.store.state(&path);
+        assert_eq!(state, if damaged { BucketState::Remote } else { BucketState::Local }, "{damaged}");
+        if let Some((file, _lease)) = r.store.local_file(&path) {
+            assert_eq!(std::fs::read(file).unwrap(), original, "{damaged}: only the true bytes are ever the download");
+        }
+        drop(r);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

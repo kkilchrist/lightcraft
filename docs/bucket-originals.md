@@ -511,6 +511,10 @@ a later one).
   answer repeats, count as proof afterwards. So per upload: one read and one SHA-256 pass at the copy, one read
   and one SHA-256 pass at the upload, for every provider (the separate hash before the upload that "any other
   provider" had is gone), and MD5 only in the cases above.
+- **An original already in the bucket.** When the object is at the key already and verified without the waiting
+  copy being read (the provider's checksum, or a read-back), the copy is hashed once before it becomes the cached
+  original. One that went bad while it waited is removed and said so in the log; it is never kept as the
+  download. The bucket's copy is the good one and is downloaded when next needed.
 
 ## Errors a frontend matches
 

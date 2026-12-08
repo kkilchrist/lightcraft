@@ -1684,12 +1684,13 @@ impl BucketStore {
     }
 
     /// `item`'s upload was verified (its object has `size` and `etag`): its file goes into the cache of originals as an
-    /// ordinary, evictable download (or is deleted when the cache can't take it), then its record is removed.
-    pub fn finish_pending(&self, item: &Item, held: ItemLock, size: u64, etag: &str, sha256: Option<Sha256Info>) -> Result<(), String> {
+    /// ordinary, evictable download (or is deleted when the cache can't take it, or when it isn't `intact`: no
+    /// longer the content that is in the bucket), then its record is removed.
+    pub fn finish_pending(&self, item: &Item, held: ItemLock, size: u64, etag: &str, sha256: Option<Sha256Info>, intact: bool) -> Result<(), String> {
         let dir = self.pending_dir().ok_or("no folder for originals waiting for upload")?;
         let path = item.record.path();
         let l = Location::new(&item.record.reference, &item.record.key);
-        let dest = lock(&self.cache).file_for(&l);
+        let dest = lock(&self.cache).file_for(&l).filter(|_| intact);
         dir.finish(item, held, |file| {
             let Some(dest) = &dest else { return };
             // copied (or moved) without the cache's lock: the grid reads it every frame
