@@ -56,9 +56,11 @@ use model::{GpuSide, Network, RemoteSide, network, worth_retrying};
 pub(crate) use model::{Loader, Model};
 #[cfg(feature = "denoise")]
 pub use model::{Serving, serving};
-pub(crate) use products::eligible;
 #[cfg(test)]
 pub(crate) use products::{JobSpec, MakeError, Progress, make_product};
+pub(crate) use products::{eligible, move_product};
+#[cfg(test)]
+pub(crate) use products::{product_key, product_path};
 pub use settings::{DEFAULT_CACHE_GB, DIR, EXT};
 pub(crate) use settings::{
     Settings, capture_legacy_pin, ensure_legacy_settings, forget_gpu_set_ups, installed_models, read_capped, read_settings, write_atomic,

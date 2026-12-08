@@ -148,6 +148,25 @@ impl Session {
         })
     }
 
+    /// Where photo `p`'s denoised picture is kept and the model it is by (its fingerprint), for a photo that can have
+    /// one: what [`super::move_product`] needs when the photo's content key changes. No file-system call.
+    pub(crate) fn denoise_product_of(&self, p: &Photo) -> Option<(PathBuf, String)> {
+        if !eligible(p) {
+            return None;
+        }
+        Some((self.denoise_products_dir()?, self.denoise_resolve(&p.develop).ok()?.fingerprint.clone()))
+    }
+
+    /// A denoised picture is being made now (its name is the photo's content key as it was when the work started).
+    pub(crate) fn denoise_running(&self) -> bool {
+        self.denoise.running.is_some()
+    }
+
+    /// Products were moved or made behind the index's back: it is made again before it is next asked.
+    pub(crate) fn denoise_products_changed(&mut self) {
+        self.denoise.dirty = true;
+    }
+
     fn denoise_spec(&self, p: &Photo) -> Option<(DenoiseSpec, String)> {
         let (dir, active) = (self.denoise_products_dir()?, self.denoise_resolve(&p.develop).ok()?);
         let key = product_key(&active.fingerprint, p);

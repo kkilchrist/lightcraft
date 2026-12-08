@@ -148,8 +148,18 @@ import into a bucket, from the copies waiting for their upload.
 - The Smart Preview is written once, under the name its content gives. One made earlier under the name the
   photo's location gave is moved to it, not built again. When the content has one already (made here before, or
   from a file on this computer with the same bytes) nothing is built.
-- The grid thumbnail and previews kept under the old name are made again when next shown, from the cached
-  original or the Smart Preview: no request.
+- The hash fill changes the photo's content key (it was its location and size, it is its content). What is kept
+  under that key goes with it or is made again, by what it costs:
+  - files that can only be made again from the original are kept under the new name in the same step, off the
+    window's thread: the Smart Preview (above), the AI Denoise picture (`.lcdn`, written again with its new key,
+    the strips copied as they are) and the AI Defringe correction (`.lcadf`). `productsKept` in the answer lists
+    the photos that had one. While an AI Denoise picture is being made the hash is not filled (the window waits
+    with the arrivals), so a picture is never written under a name its photo has just left.
+  - the grid thumbnail, the view cache and previews are made again when next shown, from the cached original or
+    the Smart Preview: no request.
+  - what is only in memory and cheap is measured again when next needed: the Find Similar signature (from the
+    thumbnail) and the key an AI mask's work is remembered under (the model is asked again for that photo when a
+    mask is next made). Faces are kept (the fill is not "the file was replaced").
 - The build is the Smart Preview one (`library.smartPreviews` with `localOnly`): one `smartPreviews` row on the
   activity stack, the same single build slot, never a download. It takes nobody's place: it starts only when no
   build runs (not the background preparation either, which it never stops) and none waits in line; until then what

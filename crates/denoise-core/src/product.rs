@@ -186,6 +186,49 @@ pub fn write(path: &Path, img: &Rgb32f, key: &str) -> Result<(), ProductError> {
     result
 }
 
+/// The product at `from`, made from `old`, written again at `to` as made from `new`: the same picture, named for
+/// another key (what it was made from is the same, only how that is named changed). The header is rewritten and
+/// the strips are copied as they are, through a temporary file next to `to`; `from` is left. `Ok(false)`: `from`
+/// isn't a complete product of `old`, and nothing was written.
+pub fn rekey(from: &Path, to: &Path, old: &str, new: &str) -> Result<bool, ProductError> {
+    if !is_current(from, old) {
+        return Ok(false);
+    }
+    let mut src = std::io::BufReader::new(std::fs::File::open(from)?);
+    let mut fixed = [0u8; 12];
+    src.read_exact(&mut fixed)?;
+    let len = fixed.get(8..12).and_then(|b| <[u8; 4]>::try_from(b).ok()).map(u32::from_le_bytes).unwrap_or(u32::MAX) as usize;
+    if len > MAX_HEADER {
+        return Err(ProductError::Format("the header is too large".into()));
+    }
+    let mut hb = allocate(len, 0u8)?;
+    src.read_exact(&mut hb)?;
+    let was: Header = serde_json::from_slice(&hb).map_err(|e| ProductError::Format(e.to_string()))?;
+    let header = serde_json::to_vec(&Header { key: new.to_string(), ..was }).map_err(|e| ProductError::Format(e.to_string()))?;
+    let tmp = to.with_extension("tmp");
+    let result = (|| -> Result<(), ProductError> {
+        if let Some(dir) = to.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        // (a new temp file, as `write`: an entry already under the name is removed, never opened)
+        let _ = std::fs::remove_file(&tmp);
+        let mut f = std::io::BufWriter::new(std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?);
+        f.write_all(MAGIC)?;
+        f.write_all(&[VERSION, 0, 0, 0])?;
+        f.write_all(&(header.len() as u32).to_le_bytes())?;
+        f.write_all(&header)?;
+        std::io::copy(&mut src, &mut f)?;
+        f.flush()?;
+        drop(f);
+        std::fs::rename(&tmp, to)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result.map(|()| is_current(to, new))
+}
+
 /// The parsed start of a product file: header, each strip's (compressed length, CRC-32), and the file length the
 /// start says the whole file has.
 struct Start {

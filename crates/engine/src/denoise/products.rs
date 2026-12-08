@@ -41,6 +41,29 @@ pub(crate) fn product_key(fingerprint: &str, p: &Photo) -> String {
     h.finish().to_string()
 }
 
+/// Photo `from` got its content hash and is `to` now: the same file, named by its content. Its denoised picture by
+/// the model with `fingerprint`, when there is one in `dir` under the name the photo had, is kept under the new one
+/// (written again with that key, then the old file removed), so it isn't made again from the original. Whether one
+/// was moved. Reads and writes the product: never on the window's thread.
+pub(crate) fn move_product(dir: &Path, fingerprint: &str, from: &Photo, to: &Photo) -> bool {
+    let (old, new) = (product_key(fingerprint, from), product_key(fingerprint, to));
+    let (old_path, new_path) = (product_path(dir, &old), product_path(dir, &new));
+    if old == new || !old_path.is_file() || product::is_current(&new_path, &new) {
+        return false;
+    }
+    match product::rekey(&old_path, &new_path, &old, &new) {
+        Ok(true) => {
+            let _ = std::fs::remove_file(&old_path);
+            true
+        }
+        Ok(false) => false,
+        Err(e) => {
+            log::warn!("denoise: {} could not be kept under its photo's new name: {e}", old_path.display());
+            false
+        }
+    }
+}
+
 pub(crate) fn product_path(dir: &Path, key: &str) -> PathBuf {
     dir.join(format!("{key}.{EXT}"))
 }

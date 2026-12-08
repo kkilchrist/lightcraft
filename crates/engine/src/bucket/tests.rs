@@ -1678,3 +1678,42 @@ fn a_build_that_started_by_itself_gives_way_to_one_that_is_asked_for() {
     }
     assert_eq!(r.fake.whole_downloads(), downloads);
 }
+
+/// A photo's content hash filled from its arrived original renames what is kept under the photo's content key. A
+/// file that can only be made again from the original (here its denoised picture; an AI Defringe correction goes
+/// the same way) is kept under the new name, not left behind to be made again.
+#[test]
+fn a_denoised_picture_follows_its_photo_when_the_hash_is_filled() {
+    let mut r = rig("arrive-products");
+    r.fake.put("shoot/b.dng", dng());
+    add(&mut r.s, &["shoot/b.dng"]);
+    let id = r.s.active().unwrap();
+    let before = r.s.catalog.photo(id).unwrap().clone();
+    assert!(before.content_hash.is_none());
+    // (the fixture is not a raw a denoiser takes, and the rig has no model: the plan `collect` makes for one that
+    // is, is given here)
+    let (dir, fingerprint) = (r.lib.join("Library").join(crate::denoise::DIR), "model-1".to_string());
+    let old_key = crate::denoise::product_key(&fingerprint, &before);
+    let old = crate::denoise::product_path(&dir, &old_key);
+    let img = lightcraft_raster::Rgb32f { width: 8, height: 6, data: (0..48).map(|i| [i as f32 / 48.0, 0.25, 0.5]).collect() };
+    lightcraft_denoise_core::product::write(&old, &img, &old_key).unwrap();
+
+    // its original arrives (opened at full size), and the arrivals are looked at
+    let full = r.s.media.file_loader.clone().unwrap();
+    full(&path("shoot/b.dng"), 64, RawDecode::default()).map(|_| ()).unwrap();
+    assert!(r.store.has_arrivals());
+    let mut arrived = super::arrivals::collect(&mut r.s, &[]).unwrap().with_denoise_products(&dir, &fingerprint);
+    arrived.work();
+    let (got, build) = arrived.apply(&mut r.s, true).unwrap();
+    drop(build);
+    assert_eq!((&got["hashed"], &got["productsKept"]), (&json!([id.0]), &json!([id.0])), "{got}");
+    let after = r.s.catalog.photo(id).unwrap().clone();
+    let new_key = crate::denoise::product_key(&fingerprint, &after);
+    let new = crate::denoise::product_path(&dir, &new_key);
+    assert_ne!(old_key, new_key);
+    assert!(!old.exists(), "not left under the old name");
+    let kept = lightcraft_denoise_core::product::read(&new, &new_key, 1).expect("the same picture, under the new name");
+    assert_eq!(kept.data, lightcraft_denoise_core::product::read_window(&new, &new_key, None, 1, None).unwrap().data);
+    assert_eq!((kept.width, kept.height), (8, 6));
+    assert!((kept.data[47][0] - img.data[47][0]).abs() < 1e-3, "{:?}", kept.data[47]);
+}

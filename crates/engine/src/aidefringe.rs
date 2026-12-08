@@ -435,6 +435,24 @@ impl Correction {
         done
     }
 
+    /// The correction at `from`, made for `old`, written again at `to` as made for `new` (the same correction of the
+    /// same picture, named for another key), through a temporary file; `from` is then removed. Whether it was.
+    fn rekey(from: &Path, to: &Path, old: u64, new: u64) -> bool {
+        if Correction::read(from, old).is_none() || Correction::read(to, new).is_some() {
+            return false;
+        }
+        let Ok(mut b) = std::fs::read(from) else { return false };
+        let Some(word) = b.get_mut(8..16) else { return false };
+        word.copy_from_slice(&new.to_le_bytes());
+        let tmp = to.with_extension(format!("{}-rekey.tmp", std::process::id()));
+        let moved = std::fs::write(&tmp, &b).is_ok() && std::fs::rename(&tmp, to).is_ok() && Correction::read(to, new).is_some();
+        let _ = std::fs::remove_file(&tmp);
+        if moved {
+            let _ = std::fs::remove_file(from);
+        }
+        moved
+    }
+
     /// The correction at `path`, if it is one, for `key`, and intact.
     fn read(path: &Path, key: u64) -> Option<Correction> {
         let b = std::fs::read(path).ok()?;
@@ -510,6 +528,16 @@ pub fn key(p: &Photo, model: &str) -> u64 {
     // the model (review of #4545)
     h.str(VERSION).str(model).str(&crate::media::content_key(p)).u64(crate::media::lens_key(p));
     h.finish().0 as u64 | 1
+}
+
+/// Photo `from` got its content hash and is `to` now: the same file, named by its content. Its correction by the
+/// model with SHA-256 `model`, when one is kept in `dir` under the name the photo had, is kept under the new one, so
+/// it isn't made again from the original. Whether one was moved. Reads and writes the file: never on the window's
+/// thread.
+pub(crate) fn move_correction(dir: &Path, model: &str, from: &Photo, to: &Photo) -> bool {
+    let (old, new) = (key(from, model), key(to, model));
+    let file = |k: u64| dir.join(format!("{k:016x}.lcadf"));
+    old != new && Correction::rekey(&file(old), &file(new), old, new)
 }
 
 /// Everything needed to make one photo's correction, on any thread.
@@ -749,6 +777,22 @@ impl Session {
         let model = Arc::new(load_model(&read_model_file(&file, &m)?)?);
         self.aidefringe.model = Some((m.sha256.clone(), model.clone()));
         Ok((m.sha256, model))
+    }
+
+    /// Where corrections are kept and the installed model (its SHA-256), as last read: what [`move_correction`]
+    /// needs when a photo's content key changes. No file-system call.
+    pub(crate) fn aidefringe_kept(&self) -> Option<(PathBuf, String)> {
+        Some((self.aidefringe_dir()?, self.aidefringe.installed.as_ref()?.0.sha256.clone()))
+    }
+
+    /// Photo `id`'s correction in memory is under a name its photo no longer has: read again, from disk, when needed.
+    pub(crate) fn aidefringe_forget(&mut self, id: PhotoId) {
+        let st = &mut self.aidefringe;
+        let before = st.ready.len();
+        st.ready.retain(|(p, _)| *p != id);
+        if st.ready.len() != before {
+            st.generation += 1;
+        }
     }
 
     fn aidefringe_recipe(&mut self, id: PhotoId) -> Result<Recipe, String> {

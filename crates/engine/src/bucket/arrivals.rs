@@ -44,6 +44,12 @@ struct Item {
     hash: Option<String>,
     lease: Option<Lease>,
     found: Found,
+    /// Where the photo's denoised picture would be and the model it is by, and the same for its AI Defringe
+    /// correction: files named by the photo's content key, which the hash fill changes.
+    denoise: Option<(PathBuf, String)>,
+    defringe: Option<(PathBuf, String)>,
+    /// A file named by the content key was kept under the new name.
+    moved: bool,
 }
 
 /// Originals on this computer to look at: see the module.
@@ -62,8 +68,10 @@ fn file_of(p: &Photo) -> Option<&str> {
 
 /// Whether the window should drain now: something arrived, and a Smart Preview build would start at once (while one
 /// runs or waits the arrivals stay listed, so they are built together, with one row).
+/// (Nor while a denoised picture is being made: it will be named by the photo's content key as it was when that
+/// work started, so the hash is filled after, and the picture moved with it.)
 pub fn ready(s: &Session) -> bool {
-    s.bucket.as_ref().is_some_and(|b| b.has_arrivals()) && previews::smart_slot_free(s)
+    s.bucket.as_ref().is_some_and(|b| b.has_arrivals()) && previews::smart_slot_free(s) && !s.denoise_running()
 }
 
 /// The arrivals listed, and `ids`' originals that are on this computer (for a command that waits for theirs), taken
@@ -93,6 +101,9 @@ pub fn collect(s: &mut Session, ids: &[PhotoId]) -> Option<Arrivals> {
             hash: None,
             lease: None,
             found: Found::Gone,
+            denoise: None,
+            defringe: None,
+            moved: false,
         });
         // (the photo itself rather than a copy of it or one in the trash, when there is one)
         if p.copy_of.is_none() && !p.deleted && (item.photo.copy_of.is_some() || item.photo.deleted) {
@@ -105,10 +116,25 @@ pub fn collect(s: &mut Session, ids: &[PhotoId]) -> Option<Arrivals> {
     // (an original no photo is of yet, a probe's before its add, is listed again by the add)
     let mut items: Vec<Item> = items.into_values().collect();
     items.sort_by_key(|i| i.photo.id);
+    let defringe = s.aidefringe_kept();
+    for it in items.iter_mut().filter(|it| it.photo.content_hash.is_none()) {
+        it.denoise = s.denoise_product_of(&it.photo);
+        it.defringe = defringe.clone();
+    }
     (!items.is_empty()).then(|| Arrivals { store, smart_dir: s.media.smart_dir.clone(), items })
 }
 
 impl Arrivals {
+    /// Tests: have every photo that gets its hash keep a denoised picture by the model with `fingerprint` in `dir`
+    /// (as a session with a denoiser and a raw it can denoise plans by itself in [`collect`]).
+    #[cfg(test)]
+    pub(crate) fn with_denoise_products(mut self, dir: &std::path::Path, fingerprint: &str) -> Self {
+        for it in self.items.iter_mut().filter(|it| it.photo.content_hash.is_none()) {
+            it.denoise = Some((dir.to_path_buf(), fingerprint.to_string()));
+        }
+        self
+    }
+
     /// Read each original that is still here: its content hash when the photo has none (the hash an import
     /// computes; the SHA-256 of the object was checked as it was downloaded, [`BucketStore::fetch_as`], so the file is
     /// read once here), and whether its Smart Preview is there. Never on the window's thread, never downloading; the
@@ -126,11 +152,22 @@ impl Arrivals {
                 if !it.hashless.is_empty() && same {
                     it.hash = crate::cmd::missing::file_hash(&file.to_string_lossy());
                 }
-                let Some(dir) = &self.smart_dir else { continue };
                 let mut named = it.photo.clone();
                 if named.content_hash.is_none() {
                     named.content_hash = it.hash.clone();
                 }
+                // what else is a file named by the photo's content key, and can only be made again from the
+                // original (a denoised picture, an AI Defringe correction): kept under the new name, like the Smart
+                // Preview below
+                if named.content_hash != it.photo.content_hash {
+                    if let Some((dir, fingerprint)) = &it.denoise {
+                        it.moved |= crate::denoise::move_product(dir, fingerprint, &it.photo, &named);
+                    }
+                    if let Some((dir, model)) = &it.defringe {
+                        it.moved |= crate::aidefringe::move_correction(dir, model, &it.photo, &named);
+                    }
+                }
+                let Some(dir) = &self.smart_dir else { continue };
                 it.found = if crate::smart::is_valid(&crate::smart::file_path(dir, &named)) {
                     Found::Existing
                 } else if previews::move_smart(dir, &it.photo, &named) {
@@ -150,7 +187,11 @@ impl Arrivals {
         let ids = |v: &[PhotoId]| v.iter().map(|i| i.0).collect::<Vec<_>>();
         let (mut ops, mut hashed) = (Vec::new(), Vec::new());
         let (mut existing, mut renamed, mut build, mut held, mut again) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut moved = Vec::new();
         for it in self.items {
+            if it.moved {
+                moved.push(it.photo.id);
+            }
             let current = |p: &Photo| file_of(p) == Some(it.path.as_str()) && p.file_size == it.photo.file_size;
             if let Some(hash) = &it.hash {
                 for id in &it.hashless {
@@ -186,7 +227,17 @@ impl Arrivals {
             // "the file was replaced" and drops the photo's faces and decoded sources)
             s.apply_system(Op::Batch { ops })?;
         }
+        // (the denoised pictures and corrections kept under their photos' new names are found there from now on)
+        if !moved.is_empty() {
+            s.denoise_products_changed();
+            for id in &moved {
+                s.aidefringe_forget(*id);
+            }
+        }
         let mut v = json!({"hashed": ids(&hashed), "existing": ids(&existing), "renamed": ids(&renamed), "building": ids(&build), "failed": []});
+        if !moved.is_empty() {
+            v["productsKept"] = json!(ids(&moved));
+        }
         if build.is_empty() {
             return Ok((v, None));
         }
