@@ -78,7 +78,7 @@ pub(crate) fn reduced(
             Ok(decoded) => {
                 log::debug!("thumbnail {name}: HEIF thumbnail from {} of {len} bytes in {} reads", read.bytes_read, read.reads);
                 // (as the whole-file load does it: on a rayon worker)
-                return Ok(rayon::scope(|_| (decoded_image(&decoded, max_edge), SourceInfo::default(), false)));
+                return Ok(rayon::scope(|_| (decoded_image(decoded, max_edge), SourceInfo::default(), false)));
             }
             Err(why) => log::debug!("thumbnail {name}: read whole ({why})"),
         }

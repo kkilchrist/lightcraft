@@ -933,8 +933,12 @@ fn snapshot(args: &[String]) -> Result<(), String> {
     let t0 = Instant::now();
     // (the demo library has no bucket: nothing in it names one)
     let session = if library.is_none() && files.is_empty() { Session::with_demo().with_fs() } else { Session::new().with_fs().with_bucket() };
-    let mut session =
-        session.with_default_denoise_models().with_system_clock().with_default_face_models().with_default_lens_database().with_default_slide_templates();
+    let mut session = session
+        .with_default_denoise_models()
+        .with_system_clock()
+        .with_default_face_models()
+        .with_default_lens_database()
+        .with_default_slide_templates();
     if let Some(dir) = &library {
         session.open_library(dir, false).map_err(|e| library_error(dir, e))?;
     }
