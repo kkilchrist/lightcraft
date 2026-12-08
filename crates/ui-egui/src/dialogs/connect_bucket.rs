@@ -31,12 +31,18 @@ pub(crate) enum Field {
     Write,
     Prefix,
     /// New credentials ([`typed`]): Cloudflare R2's Account ID.
+    #[cfg(not(target_arch = "wasm32"))]
     Account,
     /// The address of a Backblaze B2 bucket or of another server.
+    #[cfg(not(target_arch = "wasm32"))]
     Endpoint,
+    #[cfg(not(target_arch = "wasm32"))]
     Region,
+    #[cfg(not(target_arch = "wasm32"))]
     KeyId,
+    #[cfg(not(target_arch = "wasm32"))]
     Secret,
+    #[cfg(not(target_arch = "wasm32"))]
     Bucket,
 }
 
