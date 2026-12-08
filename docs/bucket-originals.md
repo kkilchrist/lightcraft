@@ -290,6 +290,9 @@ bytes as the per-file limit: that is the hard stop when a recorded size turns ou
   The answer lists what was left out in `needsDownload` (`{"files": [{"key", "size": bytes | null}], "bytes",
   "unknown": how many have no size, "limit": "perFile" | "perFolder" | "unknownSize" | null}`), and the rest is
   added as usual.
+- An object whose ranged reads failed because the bucket couldn't be reached is not handed to the import (its
+  reader would download it whole once the bucket answers again, outside the total above). It is left out and
+  listed in `failed` with `BUCKET_OFFLINE`; add again when the bucket answers.
 - `bucket.fetch`, `app.export`, `library.smartPreviews`, `library.buildPreviews` (for photos with no Smart Preview),
   `photo.convertToDng`, the Photo Merge commands and `photo.allMetadata` look at the originals of their photos that
   are not on this computer. Over a limit they are refused before anything is downloaded, with `BUCKET_CONFIRM`,
@@ -330,9 +333,14 @@ any cached original. A larger one is not downloaded, and the cell shows the phot
 - The trade-off: a folder of formats the ranged readers can't serve (NEF, ORF, PEF, CRW, ERF, MRW, MEF, SRW, NRW,
   and raws with no embedded preview, such as some DNGs) gets thumbnails by downloading each original once, about
   10 to 50 MB each, where without it those cells stay empty until each original is opened. The per-file limit
-  applies to each cell by itself and there is no total for a session: nothing bounds what a long scroll adds up to
-  but the cache of originals' own size limit (the least recently used originals are evicted past it). An original
-  over the per-file limit leaves its cell empty: open the photo, build its smart preview, or raise that limit.
+  applies to each cell by itself and there is no total for a session. Said plainly: scrolling through a folder of
+  such formats downloads every original that comes into view, each up to the per-file limit, with no question
+  asked and no sum kept. What stays on disk is bounded by the cache of originals' size limit (the least recently
+  used originals are evicted past it); what is transferred, and billed as egress, is not bounded at all. (A cell whose thumbnail is in the library's thumbnail cache downloads nothing; one whose
+  thumbnail was cleared downloads its original again if that was evicted.) To stop it, set the per-file limit to `0`
+  (`maxUnpromptedDownloadPerFileMb`): no grid cell downloads an original then, and every other whole download
+  asks first. An original over the per-file limit leaves its cell empty: open the photo, build its smart
+  preview, or raise that limit.
 - A DNG with no preview at all (one uncompressed CFA image, as in some converted files) has no small picture to
   read: its thumbnail needs the sensor data, so the whole original, within the limit.
 
