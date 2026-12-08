@@ -1589,3 +1589,92 @@ fn text_that_only_holds_a_refusal_is_not_one() {
     assert_eq!(super::confirm_of_command("bucket.fetch", &format!("bucket.list: {spoof}")), None);
     assert!(super::confirm_of(&spoof).is_some() && super::confirm_of_command("bucket.list", &format!("bucket.list: {spoof}")).is_some());
 }
+
+fn build_ended(s: &Session) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while s.preview_build.as_ref().is_some_and(|b| b.running()) {
+        if std::time::Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    true
+}
+
+/// The Smart Preview build that starts by itself for arrived originals takes nobody's place: while the background
+/// preparation (or any build) runs, the arrivals stay listed and nothing is stopped for them.
+#[test]
+fn arrived_originals_wait_for_a_running_build_and_stop_none() {
+    let mut r = rig("arrive-waits");
+    r.fake.put("shoot/a.dng", dng());
+    r.fake.put("shoot/b.dng", dng());
+    let ids: Vec<u64> =
+        add_bare(&mut r.s, &["shoot/a.dng", "shoot/b.dng"])["imported"].as_array().unwrap().iter().filter_map(Value::as_u64).collect();
+    // the background preparation runs (held at its first photo)
+    let gate = crate::cmd::previews::test_gate::PreviewGate::new();
+    crate::cmd::previews::test_gate::install(gate.clone());
+    r.s.execute("library.buildPreviews", &json!({"ids": [ids[0]], "background": true, "force": true})).unwrap();
+    let prep = r.s.preview_build.clone().unwrap();
+    assert!(prep.background && prep.running());
+
+    let got = r.s.execute("bucket.fetch", &json!({"ids": ids})).unwrap();
+    assert_eq!(got["fetched"].as_array().map(Vec::len), Some(2), "{got}");
+    assert!(!super::arrivals::ready(&r.s) && r.store.has_arrivals(), "they wait, listed: {got}");
+    assert_eq!(got["smartPreviews"]["building"], json!([]), "{got}");
+    assert!(Arc::ptr_eq(&prep, r.s.preview_build.as_ref().unwrap()), "the preparation keeps its place");
+    assert!(!prep.cancel.load(Ordering::Relaxed), "and was not stopped");
+
+    gate.release();
+    assert!(build_ended(&r.s));
+    // the next drain builds them
+    assert!(super::arrivals::ready(&r.s));
+    let v = super::arrivals::drain(&mut r.s, &[], true);
+    assert_eq!(v["built"].as_array().map(Vec::len), Some(2), "{v}");
+}
+
+/// A build someone asks for is never refused, and never waits, because of the Smart Preview build that started by
+/// itself: that one makes way (as the background preparation does), and what it didn't get to is listed again and
+/// built afterwards.
+#[test]
+fn a_build_that_started_by_itself_gives_way_to_one_that_is_asked_for() {
+    let mut r = rig("arrive-yields");
+    for k in ["shoot/a.dng", "shoot/b.dng", "shoot/c.dng"] {
+        r.fake.put(k, dng());
+    }
+    let ids: Vec<u64> =
+        add_bare(&mut r.s, &["shoot/a.dng", "shoot/b.dng", "shoot/c.dng"])["imported"].as_array().unwrap().iter().filter_map(Value::as_u64).collect();
+    // (held before its first Smart Preview is written)
+    let gate = crate::cmd::previews::test_gate::PreviewGate::new();
+    crate::cmd::previews::test_gate::install(gate.clone());
+    let got = r.s.execute("bucket.fetch", &json!({"ids": ids})).unwrap();
+    assert_eq!(got["smartPreviews"]["building"].as_array().map(Vec::len), Some(3), "{got}");
+    let auto = r.s.preview_build.clone().unwrap();
+    assert!(auto.automatic && auto.running() && gate.wait_entered(1));
+
+    // Build Previews and Build Smart Previews, as the menu asks for them: both start
+    let asked = r.s.execute("library.smartPreviews", &json!({"ids": [ids[0]], "background": true}));
+    assert!(asked.is_ok(), "{asked:?}");
+    assert!(auto.gave_way.load(Ordering::Relaxed) && auto.cancel.load(Ordering::Relaxed));
+    let mine = r.s.preview_build.clone().unwrap();
+    assert!(!Arc::ptr_eq(&auto, &mine) && !mine.automatic);
+    gate.release();
+    assert!(build_ended(&r.s));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while auto.running() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(!auto.running());
+    let previews = r.s.execute("library.buildPreviews", &json!({"ids": [ids[0]]}));
+    assert!(previews.is_ok(), "{previews:?}");
+    assert!(build_ended(&r.s));
+
+    // what the first build didn't get to was listed again, and is built now; nothing is downloaded for it
+    assert!(r.store.has_arrivals(), "listed again");
+    let downloads = r.fake.whole_downloads();
+    let v = super::arrivals::drain(&mut r.s, &[], true);
+    assert_eq!(v["failed"], json!([]), "{v}");
+    for id in &ids {
+        assert!(crate::smart::is_valid(&smart_file(&r, PhotoId(*id))), "{id}: {v}");
+    }
+    assert_eq!(r.fake.whole_downloads(), downloads);
+}

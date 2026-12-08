@@ -193,7 +193,11 @@ impl Arrivals {
         if wait {
             return Ok((v, LocalSmartBuild::new(s, &build, held)));
         }
-        if let Err(e) = previews::smart_local(s, &build, held) {
+        // (should a build that is asked for take this one's place, what it didn't build is listed again: the next
+        // drain finds the ones it did build there, and builds the rest)
+        let (store, relist) = (self.store.clone(), again.clone());
+        let listed_again = Box::new(move || relist.iter().for_each(|path| store.note_arrival(path)));
+        if let Err(e) = previews::smart_local(s, &build, held, listed_again) {
             // (a build started meanwhile: they wait on the list for the next drain)
             log::info!("smart previews of arrived originals wait: {e}");
             for path in &again {

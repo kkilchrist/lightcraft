@@ -151,8 +151,12 @@ import into a bucket, from the copies waiting for their upload.
 - The grid thumbnail and previews kept under the old name are made again when next shown, from the cached
   original or the Smart Preview: no request.
 - The build is the Smart Preview one (`library.smartPreviews` with `localOnly`): one `smartPreviews` row on the
-  activity stack, the same single build slot, never a download. While a Smart Preview build runs or waits, what
-  arrives stays listed and is built after it, together.
+  activity stack, the same single build slot, never a download. It takes nobody's place: it starts only when no
+  build runs (not the background preparation either, which it never stops) and none waits in line; until then what
+  arrives stays listed and is built after, together. And it makes way: Build Previews or Build Smart Previews
+  asked for while it runs starts at once, as it does over the background preparation, and is never refused with
+  "a preview build is already running" because of it. What the automatic build had not got to is listed again
+  and built after the one that was asked for.
 - From the moment its file is read until its Smart Preview is built, the original is held in the cache: Remove
   Download and the cache limit leave it ("in use"). An original evicted before its turn (a cache much smaller than
   what a long grid scroll downloads) gets no Smart Preview this time and is not downloaded for one.
@@ -262,7 +266,7 @@ bytes as the per-file limit: that is the hard stop when a recorded size turns ou
   The answer lists what was left out in `needsDownload` (`{"files": [{"key", "size": bytes | null}], "bytes",
   "unknown": how many have no size, "limit": "perFile" | "perFolder" | "unknownSize" | null}`), and the rest is
   added as usual.
-- `bucket.fetch`, `app.export`, `library.smartPreviews`, `library.previews` (for photos with no Smart Preview),
+- `bucket.fetch`, `app.export`, `library.smartPreviews`, `library.buildPreviews` (for photos with no Smart Preview),
   `photo.convertToDng`, the Photo Merge commands and `photo.allMetadata` look at the originals of their photos that
   are not on this computer. Over a limit they are refused before anything is downloaded, with `BUCKET_CONFIRM`,
   everything they would download (count and bytes) and the limit (`…: the originals need to be downloaded in full

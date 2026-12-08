@@ -42,6 +42,11 @@ pub struct PreviewBuild {
     /// Started by the background preparation ([`crate::prep`]): it yields to the photo on screen,
     /// and a build the user (or an import) asks for replaces it.
     pub background: bool,
+    /// Started by itself, for originals that arrived on this computer ([`crate::bucket::arrivals`]): it only starts
+    /// when no build runs or waits, and a build someone asks for replaces it, as it does the background preparation.
+    pub automatic: bool,
+    /// A build that was asked for took this one's place ([`PreviewBuild::give_way`]): stopped, but not by a person.
+    pub gave_way: AtomicBool,
     /// The photos in build order (ids), and where the user is among them: the next photo built
     /// is the nearest one not built yet from there, in the direction of travel
     /// ([`PreviewBuild::focus_on`]).
@@ -55,6 +60,13 @@ pub struct PreviewBuild {
 }
 
 impl PreviewBuild {
+    /// A build that was asked for takes this one's place (the background preparation, or a Smart Preview build that
+    /// started by itself): it stops after the photo it is on.
+    pub(crate) fn give_way(&self) {
+        self.gave_way.store(true, Ordering::Relaxed);
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
     pub fn json(&self) -> Value {
         json!({
             "total": self.total,
@@ -604,8 +616,9 @@ fn build(s: &mut Session, p: &Value) -> Result<Value> {
     // (a build that runs and does not give way: this one is refused, or waits in line)
     let mut busy = false;
     if let Some(b) = s.preview_build.as_ref().filter(|b| b.running()) {
-        if b.background && !background {
-            gives_way = Some(b.cancel.clone());
+        // (so does a Smart Preview build that started by itself)
+        if (b.background || b.automatic) && !background {
+            gives_way = Some(b.clone());
         } else {
             busy = true;
         }
@@ -655,8 +668,8 @@ fn build(s: &mut Session, p: &Value) -> Result<Value> {
     let lanes = if background { crate::prep::background_lanes() } else { lanes(jobs.len(), edge.is_none()) };
     let wait = p.get("wait").and_then(Value::as_bool).unwrap_or(false) || cfg!(target_arch = "wasm32");
     if wait {
-        if let Some(cancel) = gives_way {
-            cancel.store(true, Ordering::Relaxed);
+        if let Some(other) = gives_way {
+            other.give_way();
         }
         run_all(jobs, &run.state, run.task.as_ref(), lanes, force);
         return Ok(state.json());
@@ -681,8 +694,8 @@ fn build(s: &mut Session, p: &Value) -> Result<Value> {
             s.preview_build = previous;
             return Err(bad(C, format!("could not start: {e}")));
         }
-        if let Some(cancel) = gives_way {
-            cancel.store(true, Ordering::Relaxed);
+        if let Some(other) = gives_way {
+            other.give_way();
         }
     }
     #[cfg(target_arch = "wasm32")]
@@ -794,6 +807,10 @@ fn smart_run(
         }
     }
     for (id, path, source, ages) in jobs {
+        #[cfg(test)]
+        if let Some(gate) = state.and_then(|(st, _)| st.gate.as_ref()) {
+            gate.enter();
+        }
         if state.is_some_and(|(st, _)| st.cancel.load(Ordering::Relaxed)) {
             break;
         }
@@ -891,20 +908,32 @@ fn smart_run(
 /// read and written on a worker thread; progress like Build Previews (`library.previewProgress`).
 #[cfg(not(target_arch = "wasm32"))]
 fn smart(s: &mut Session, p: &Value) -> Result<Value> {
-    smart_holding(s, p, Vec::new())
+    smart_holding(s, p, Vec::new(), None)
 }
 
-/// Whether a Smart Preview build asked for now would start at once: none runs that wouldn't give way, none waits.
+/// Whether a Smart Preview build that starts by itself may start now: no build runs (it takes nobody's place, not
+/// the background preparation's either) and none waits.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn smart_slot_free(s: &Session) -> bool {
-    !s.preview_build.as_ref().is_some_and(|b| b.running() && !b.background) && !line_ahead(s)
+    !s.preview_build.as_ref().is_some_and(|b| b.running()) && !line_ahead(s)
 }
 
 /// Build, in the background, the Smart Previews of `ids` from the originals on this computer, never downloading one
-/// (`localOnly`); `held` keeps those originals in the cache until the build ends.
+/// (`localOnly`); `held` keeps those originals in the cache until the build ends. A build nobody asked for
+/// ([`PreviewBuild::automatic`]): refused while any build runs or waits, and when one that was asked for takes its
+/// place, `again` is called (off the session's thread) so what it didn't get to can be listed again.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn smart_local(s: &mut Session, ids: &[lightcraft_catalog::PhotoId], held: Vec<crate::bucket::Lease>) -> Result<Value> {
-    smart_holding(s, &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "background": true, "localOnly": true}), held)
+pub(crate) fn smart_local(
+    s: &mut Session,
+    ids: &[lightcraft_catalog::PhotoId],
+    held: Vec<crate::bucket::Lease>,
+    again: Box<dyn FnOnce() + Send>,
+) -> Result<Value> {
+    if !smart_slot_free(s) {
+        return Err(bad("library.smartPreviews", REFUSED));
+    }
+    let p = json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "background": true, "localOnly": true});
+    smart_holding(s, &p, held, Some(again))
 }
 
 /// The Smart Previews of some photos built where [`LocalSmartBuild::run`] is called (any thread but the window's),
@@ -974,7 +1003,7 @@ fn smart_jobs(s: &mut Session, dir: &std::path::Path, ids: &[lightcraft_catalog:
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn smart_holding(s: &mut Session, p: &Value, held: Vec<crate::bucket::Lease>) -> Result<Value> {
+fn smart_holding(s: &mut Session, p: &Value, held: Vec<crate::bucket::Lease>, automatic: Option<Box<dyn FnOnce() + Send>>) -> Result<Value> {
     const C: &str = "library.smartPreviews";
     let dir = s.media.smart_dir.clone().ok_or_else(|| bad(C, "smart previews need a library on disk"))?;
     let discard = p.get("discard").and_then(Value::as_bool).unwrap_or(false);
@@ -996,8 +1025,9 @@ fn smart_holding(s: &mut Session, p: &Value, held: Vec<crate::bucket::Lease>) ->
     let mut gives_way = None;
     let mut busy = false;
     if background && let Some(b) = s.preview_build.as_ref().filter(|b| b.running()) {
-        if b.background {
-            gives_way = Some(b.cancel.clone());
+        // (and so does a Smart Preview build that started by itself, for originals that arrived)
+        if b.background || b.automatic {
+            gives_way = Some(b.clone());
         } else {
             busy = true;
         }
@@ -1019,7 +1049,13 @@ fn smart_holding(s: &mut Session, p: &Value, held: Vec<crate::bucket::Lease>) ->
     let jobs = smart_jobs(s, &dir, &ids, discard);
     let custom = s.smart_previews_dir.is_some();
     if background {
-        let state = Arc::new(PreviewBuild { total: jobs.len(), what, ..Default::default() });
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut build_state = PreviewBuild { total: jobs.len(), what, automatic: automatic.is_some(), ..Default::default() };
+        #[cfg(test)]
+        {
+            build_state.gate = test_gate::take();
+        }
+        let state = Arc::new(build_state);
         let previous = s.preview_build.clone();
         set_current(s, state.clone());
         // (this build always has its row)
@@ -1031,6 +1067,13 @@ fn smart_holding(s: &mut Session, p: &Value, held: Vec<crate::bucket::Lease>) ->
             if let Err(e) = r {
                 log::warn!("{C}: {e}");
                 *run.state.error.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(e);
+            }
+            // (a build that started by itself and made way for one that was asked for: what it didn't get to is
+            // listed again, and built after that one)
+            if run.state.gave_way.load(Ordering::Relaxed)
+                && let Some(again) = automatic
+            {
+                again();
             }
             run.state.finished.store(true, Ordering::Relaxed);
         };
@@ -1050,8 +1093,8 @@ fn smart_holding(s: &mut Session, p: &Value, held: Vec<crate::bucket::Lease>) ->
             s.preview_build = previous;
             return Err(bad(C, format!("could not start: {e}")));
         }
-        if let Some(cancel) = gives_way {
-            cancel.store(true, Ordering::Relaxed);
+        if let Some(other) = gives_way {
+            other.give_way();
         }
         return Ok(state.json());
     }
