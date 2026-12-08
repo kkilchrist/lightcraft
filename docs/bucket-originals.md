@@ -89,6 +89,23 @@ secret = ...
 
 Error messages name the file and the profile, never a line of it; `bucket.references` lists section names only.
 
+The file need not be written by hand: File ▸ Connect Bucket… takes new credentials and saves them as a profile (see
+[In the window](#in-the-window)). What it saves is one `[name]` section, added after everything already in the file: every
+other byte of the file is kept, comments included, and a section that is already there is never overwritten (the new
+one is named after the connection, then `name-2`, `name-3`…). The file is written whole to a temporary file beside
+it, created readable and writable by its owner only (mode 0600 on Unix, whatever the old file's mode was), and renamed
+into place; the file and its folder are made when they aren't there. A file that can't be read as it is (a line that
+is neither a section, a setting nor a comment) is not added to. On Windows no mode is set: the file has its folder's
+permissions.
+
+A key never goes through a command. Commands are logged, can be recorded, and are open to agents over MCP, so no
+`bucket.*` command takes a key or a secret, and `dialog.connectBucket` doesn't either: the secret is typed into the
+dialog, held there for as long as the form is shown, and handed to the bucket store by a plain function call
+(`BucketStore::check_profile`, then `BucketStore::save_profile`), which automation cannot call. A script or an agent
+that connects a bucket names a profile that is already in the file (`bucket.connect {readProfile}`), or opens the
+dialog and types into its fields as a person would (`ui.text`: what is typed that way travels through the control
+channel).
+
 ## The cache of originals
 
 Whole originals are downloaded into a cache folder chosen per computer, never by a library:
@@ -910,11 +927,34 @@ has none, so none of this shows there.
   (or "N Uploads Stopped", "N Uploads · M Stopped"; "Uploads Unknown" while the folder can't be read) opens Bucket
   Uploads. The header's + and the last row open
   Connect Bucket.
-- **File ▸ Connect Bucket…** (`dialog.connectBucket {name?, readProfile?, writeProfile?, prefix?}`): a name, the
-  credentials profile (the profiles found; with none, the file it reads and a section to add, without values),
-  an optional upload profile and folder. The profile's service, bucket, region and endpoint show read-only
-  (`bucket.profile`). Connect lists the bucket on a worker thread, then runs `bucket.connect`; a refusal stays under
-  the field it is about.
+- **File ▸ Connect Bucket…** (`dialog.connectBucket {name?, readProfile?, writeProfile?, prefix?, newCredentials?,
+  provider?}`): a name, the credentials profile (the profiles found), an optional upload profile and folder. The
+  profile's service, bucket, region and endpoint show read-only (`bucket.profile`). Connect lists the bucket on a
+  worker thread, then runs `bucket.connect`; a refusal stays under the field it is about.
+
+  **New Credentials…** (what the dialog shows when this computer has no profile; `newCredentials: true`, with
+  `provider: "s3" | "r2" | "b2" | "other"`) takes the keys in the dialog instead. The service is picked first, and its
+  fields are named as its own console names them, with one line on where to find them:
+
+  | Service | Fields | What is derived |
+  |---|---|---|
+  | Amazon S3 | Access key ID, Secret access key, Region, Bucket name | the endpoint, from the region |
+  | Cloudflare R2 | Account ID, Access Key ID, Secret Access Key, Bucket name | the endpoint `https://<account id>.r2.cloudflarestorage.com` and the region `auto`. The bucket's S3 API address pasted whole into Account ID is taken too, with a jurisdiction such as `.eu` kept |
+  | Backblaze B2 | keyID, applicationKey, Bucket name, Endpoint | the region, from the Endpoint (`s3.us-west-004.backblazeb2.com`, with or without `https://`, gives `us-west-004`) |
+  | Other S3-compatible service | Endpoint URL, Region, Access key ID, Secret access key, Bucket name, Addressing (path-style or virtual-hosted) | `https://` when the address has no scheme |
+
+  The secret's field shows dots and gives no value to a screen reader. Also upload with these credentials
+  makes the new profile the connection's upload profile too. Connect first checks what was typed, without a request,
+  and says what is wrong under each field: an empty field, an Account ID or Endpoint that isn't one, a bucket name
+  outside the naming rules, a key with a space or a line break in it, and plain `http://` to anything but this
+  computer. The white space a paste brings around a value is dropped. Then it lists the bucket with the typed
+  credentials on a worker thread, and only when the bucket answers saves them as a profile of the credentials file
+  (see [References and credentials](#references-and-credentials)) and runs `bucket.connect` with that profile's name.
+  A refusal saves nothing and stays under the field to look at: a key the bucket doesn't know under the key's ID, a
+  refused signature under the secret, no such bucket under the bucket's name, and a bucket that can't be reached or
+  that denies the listing under the form. What was typed is forgotten when the dialog closes, when Use a Saved
+  Profile… is chosen, and once it is saved; it is in no command, log, catalog, prefs file or report of the window's
+  state (`ui.inspect`), and a screenshot shows its dots.
 - **File ▸ Import to Bucket…** (`dialog.importToBucket {ref?, paths?, choose?: "files" |
   "folder"}`): the bucket (references with an upload profile; one whose profile isn't in this computer's credentials
   file says so and Import stays off), the files and folders (one per line, typed or pasted; Choose Files… / Choose
@@ -971,6 +1011,12 @@ has none, so none of this shows there.
   added here.
 - **No read roots for `bucket.import`.** Its paths are not limited to the automation read root (as for
   `library.import`: LightCraft holds no session to folders yet).
+- **Keys typed into Connect Bucket.** They go from the dialog to the credentials file by plain function calls, never
+  through a command (see [References and credentials](#references-and-credentials)). While the form is shown the
+  secret is in the window's memory, and the text field keeps its own copy for editing; closing the dialog overwrites
+  the form's copy and drops the field's Undo steps, which is as far as the process can reach (memory the allocator
+  moved earlier is not wiped). The credentials file itself holds the keys as text, readable by its owner: protect the
+  account, and prefer a key limited to the one bucket.
 - **Network shares.** The folder of waiting originals relies on advisory file locks (`flock`); on SMB or NFS they may
   not hold between computers. Two uploads of one key are harmless (same name, same content), but keep the folder
   on a local disk.
