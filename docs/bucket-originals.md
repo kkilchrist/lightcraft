@@ -129,6 +129,43 @@ is `BUCKET_REMOTE` (develop tools that read its picture use what is in memory, e
 the window downloads on a worker first where a command needs the original. A photo with a smart preview renders from it while its original is only
 in the bucket, as it does for an original on a drive that is offline.
 
+### Smart Previews made by themselves
+
+Whenever a photo's original is on this computer whole, its Smart Preview is made from it, with nobody asking, so
+the original never has to be downloaded again to look at the photo or edit it. Every whole download counts,
+whoever asked for it: `bucket.fetch` and Download Original, opening a photo at full size, an export, a merge, AI
+Denoise, a grid thumbnail's whole download, and an add that has to read the whole file to describe it. So does an
+import into a bucket, from the copies waiting for their upload.
+
+- The download itself only lists the arrival (`BucketStore::note_arrival`); it is never held up. The list is
+  drained by the window on its frame tick, and by `bucket.fetch`, `bucket.add` and `bucket.import` as they end
+  (sessions without a window). Other commands of a session without a window list arrivals and leave them for the
+  next of those three.
+- A photo added by ranged reads has no content hash. It gets the one an import computes, from the cached file,
+  read once off the window's thread (the object's SHA-256 was already checked while it was downloaded). This is
+  LightCraft's own bookkeeping: journaled, not an undo step, and not "the file was replaced", so the photo's faces
+  and decoded pictures are kept. A cached file of another size than the photo records is left for Reload from Disk.
+- The Smart Preview is written once, under the name its content gives. One made earlier under the name the
+  photo's location gave is moved to it, not built again. When the content has one already (made here before, or
+  from a file on this computer with the same bytes) nothing is built.
+- The grid thumbnail and previews kept under the old name are made again when next shown, from the cached
+  original or the Smart Preview: no request.
+- The build is the Smart Preview one (`library.smartPreviews` with `localOnly`): one `smartPreviews` row on the
+  activity stack, the same single build slot, never a download. While a Smart Preview build runs or waits, what
+  arrives stays listed and is built after it, together.
+- From the moment its file is read until its Smart Preview is built, the original is held in the cache: Remove
+  Download and the cache limit leave it ("in use"). An original evicted before its turn (a cache much smaller than
+  what a long grid scroll downloads) gets no Smart Preview this time and is not downloaded for one.
+- With `"wait": true`, `bucket.fetch`, `bucket.add` and `bucket.import` answer once the Smart Previews are there:
+  `"smartPreviews": {"hashed": [ids], "existing": [ids], "renamed": [ids], "built": [ids], "failed": [[id, why]]}`.
+  Without it they are built in the background and the answer says `"building": [ids]` (or `"waiting"`, behind
+  another build). A one-shot process that exits after the command should pass `wait`.
+
+A photo whose original is only in its bucket is known to be at once, from memory, and its Smart Preview is loaded
+before the original is tried. So neither a grid thumbnail nor opening the photo downloads the original of a photo
+that has a Smart Preview, also right after a start or a Remove Download, while the background check of which
+files are there has not answered yet.
+
 A ranged read sends `If-Match` with the ETag first seen: an object replaced in between is an error, never a mix of
 two versions. Small reads are gathered into 256 KiB blocks. In the background a file is not read past 75 % of its
 size in ranges; an interactive reader that asks for half of it or more gets the whole original downloaded instead.
@@ -302,8 +339,9 @@ whose original is an object the import puts in the bucket:
    reference, key, profiles, name, size, SHA-256, capture time, import and library. Nothing there
    is ever evicted or removed before its upload is verified.
 4. The normal import runs on those paths (mode add: presets, keywords, duplicates, one undo step). Everything it
-   reads (the header, the thumbnail, the metadata, and with `smartPreviews: true` the smart preview) comes from the
-   waiting copy: no request to the bucket. The photo is usable at once.
+   reads (the header, the thumbnail, the metadata, and then the Smart Preview, [made by
+   itself](#smart-previews-made-by-themselves)) comes from the waiting copy: no request to the bucket. The photo is
+   usable at once.
 5. The upload runs in the background (below). Once the object is verified the file moves into the cache of
    originals as an ordinary original (`local`), evicted like any other when the cache is over its limit, and its
    record goes.
@@ -614,11 +652,12 @@ Each file also has `"sha256"`: `{"value", "source": "provider" | "metadata" | "n
 
 Imports local files with their originals uploaded to the reference's bucket ([Importing with
 upload](#importing-with-upload)). `ref` must have a `writeProfile`. Optional: `preset`, `keywords`,
-`smartPreviews` (build them now, from the local files), `wait` (return once the uploads are done, at most `timeoutS`,
-default 3600). A `bucketImport` row counts the files hashed and the import, and can stop it.
+`wait` (return once the uploads are done, at most `timeoutS`, default 3600, and the Smart Previews are there).
+The Smart Previews are always made, from the local copies; `smartPreviews: true`, from before that, waits for
+them without waiting for the uploads. A `bucketImport` row counts the files hashed and the import, and can stop it.
 
 ```json
-→ {"ref": "main", "paths": ["/Volumes/Card/DCIM/100MSDCF"], "smartPreviews": true, "wait": true}
+→ {"ref": "main", "paths": ["/Volumes/Card/DCIM/100MSDCF"], "wait": true}
 ← {"imported": [41, 42], "duplicates": [], "restored": [], "failed": [],
    "files": [{"source": "/Volumes/Card/DCIM/100MSDCF/DSC00001.ARW",
               "path": "bucket://main/photos/originals/52/52a3…9645.arw",
@@ -629,7 +668,7 @@ default 3600). A `bucketImport` row counts the files hashed and the import, and 
    "uploads": {"batch": "18a2f…", "queued": 2, "finished": true,
                "report": {"batch": "18a2f…", "uploaded": 2, "skipped": 0,
                           "manifest": "photos/manifests/20261207T113524Z-6ba5d31c.json", "manifestError": null}},
-   "smartPreviews": {"built": 2, "repaired": 0, "refreshed": 0, "staleKept": 0, "newerKept": 0, "removed": 0, "failed": 0},
+   "smartPreviews": {"hashed": [], "existing": [], "renamed": [], "built": [41, 42], "failed": []},
    "cancelled": false,
    "undo": "undo removes the photos from the library only: uploads already queued go on, and nothing in the bucket is ever deleted"}
 ```
@@ -693,6 +732,10 @@ Downloads the originals now, one after another, and returns when done. Each has 
 `failed` entries carry `error`, often one of the sentinels. When one of the originals not on this computer is over
 the per-file limit, or several add up to more than the per-folder limit, the command is refused with
 `BUCKET_CONFIRM` and nothing is downloaded; `"allowDownloads": true` is the agreement.
+
+The Smart Previews of the originals now on this computer are [made by themselves](#smart-previews-made-by-themselves):
+in the background, or before the answer with `"wait": true` (`smartPreviews` in the answer). `bucket.add` takes
+`wait` the same way.
 
 ### `cmd:bucket.evict`
 
@@ -801,11 +844,10 @@ has none, so none of this shows there.
   an optional upload profile and folder. The profile's service, bucket, region and endpoint show read-only
   (`bucket.profile`). Connect lists the bucket on a worker thread, then runs `bucket.connect`; a refusal stays under
   the field it is about.
-- **File ▸ Import to Bucket…** (`dialog.importToBucket {ref?, paths?, smartPreviews?, choose?: "files" |
+- **File ▸ Import to Bucket…** (`dialog.importToBucket {ref?, paths?, choose?: "files" |
   "folder"}`): the bucket (references with an upload profile; one whose profile isn't in this computer's credentials
   file says so and Import stays off), the files and folders (one per line, typed or pasted; Choose Files… / Choose
-  Folder… where there is a file dialog, which add to the list), Build Smart Previews (on), and a sentence on what
-  happens. Import reads the files on a worker (`bucket.import` in steps: `bucket::UploadImport`; the `bucketImport`
+  Folder… where there is a file dialog, which add to the list), and a sentence on what happens. Import reads the files on a worker (`bucket.import` in steps: `bucket::UploadImport`; the `bucketImport`
   row counts and stops it), then adds the photos at once and queues their uploads (`bucketUpload` row); Smart
   Previews build in the background. The command is off, with the reason, when no bucket has an upload profile.
 - **File ▸ Bucket Uploads…** (`dialog.bucketUploads`): each original not in its bucket yet, the stopped ones first,
@@ -817,7 +859,8 @@ has none, so none of this shows there.
   Read from the store's memory (`BucketStore::state`), as `bucket.status`.
 - **Info**: the original's `s3://` address (selectable), its state ("Original in the bucket · editing the Smart
   Preview", "Original in the bucket · a copy is on this computer", "Bucket can't be reached · no Smart Preview"…),
-  its size, and Download Original (or Remove Download) and Build Smart Preview. No reveal or rename. An original not
+  its size, and Download Original (or Remove Download), and Build Smart Preview for a downloaded original that has
+  none (one whose build failed: they are otherwise made by themselves). No reveal or rename. An original not
   uploaded yet has a boxed "Original on this computer only · not in the bucket yet" under the camera card, and by
   its address "Waiting to upload", "Uploading… 3.1 of 20.0 MB", "Waiting: <reason>" or "Upload failed: <reason>"
   (the engine's full reason on hover) with Try Again and Bucket Uploads…; Remove Download shows off, saying why.
