@@ -1060,6 +1060,12 @@ has none, so none of this shows there.
   reach the bucket the connection records, or nothing is saved, so a crafted library can't have a person's keys
   saved for an address of its choosing under a name it picked; and a profile that is already on this computer is
   never replaced through the window.
+  What remains is the address itself: for a connection that records an endpoint, the form's address is the
+  library's word, and the keys typed are used with it (a signed request, which shows the key's ID and never the
+  secret) and saved for it. The form says the address in full with "check that it is yours" before the keys are
+  typed; only `https://` is accepted (plain `http://` to this computer only), and R2 and B2 addresses must be those
+  services' own. A person who types real keys into a form for a server they don't know, in a library from someone
+  else, sends that server signed requests.
 - **No read roots for `bucket.import`.** Its paths are not limited to the automation read root (as for
   `library.import`: LightCraft holds no session to folders yet).
 - **Keys typed into Connect Bucket.** They go from the dialog to the credentials file by plain function calls, never

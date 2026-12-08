@@ -557,6 +557,9 @@ fn keys_must_reach_the_connections_bucket_and_a_file_edited_by_hand_is_noticed()
     assert_eq!(crate::dialogs::connect_bucket::adding_keys(&h.app).map(|b| b.id.as_str()), Some("films"));
     assert!(has(h, "field:bucketAccount") && !has(h, "field:bucketBucket") && !has(h, "check:bucketUploadSame"));
     assert_eq!(h.app.ui.bucket.connect.typed.as_ref().unwrap().account, endpoint, "the address the library records");
+    // (the address is the library's word: said in full, as something to check, before any key is typed)
+    assert!(has(h, "text:bucketKeysAddress"));
+    assert!(h.painted_text().join(" ").contains("check that it is yours"), "{:?}", h.painted_text());
     type_into(h, "field:bucketKeyId", TYPED_KEY);
     type_into(h, "field:bucketSecret", TYPED_SECRET);
 

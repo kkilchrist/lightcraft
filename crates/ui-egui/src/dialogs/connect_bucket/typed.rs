@@ -567,6 +567,18 @@ pub(super) fn keys_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, 
             ui.end_row();
         }
     });
+    // The address is the library's word, and a library can come from anyone: the keys typed here are used with it, so
+    // it is said plainly before they are typed.
+    if let Some(address) = r.endpoint.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+        let line = crate::i18n::tr_format!(
+            "This library says the bucket is at {address}. The keys you type are used with that address and saved for it: check that it is yours.",
+            address = address
+        );
+        let warned = ui.add(egui::Label::new(egui::RichText::new(line).color(t.caution)).wrap());
+        if real {
+            crate::widgets::register_response("text:bucketKeysAddress", warned.rect, &warned);
+        }
+    }
     ui.add_space(4.0);
     super::dim(ui, t, crate::i18n::tr(help(form.provider)));
     field_rows(app, ui, t, confirm, &mut form, real, true);
