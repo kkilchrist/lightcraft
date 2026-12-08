@@ -713,6 +713,181 @@ fn typed_credentials_are_checked_then_saved_under_a_free_name() {
     );
 }
 
+/// What a person types for reference `main`: fake keys, for the bucket `bucket`.
+fn typed_keys(bucket: &str) -> lightcraft_bucket::Profile {
+    use lightcraft_bucket::{Credentials, Profile, Provider, Secret};
+    let typed = Credentials { key_id: "TYPED-NOT-A-KEY".into(), secret: Secret::new("typed-not-a-secret") };
+    Profile::new(Provider::S3, None, "us-east-1", bucket, typed)
+}
+
+/// The rig's store reading the credentials file `creds`, as on a computer that just opened the library: no
+/// connection made yet, and a reference without keys there is said to have none.
+fn on_this_computer(r: &Rig, creds: &Path) {
+    r.store.set_credentials_file(creds.to_path_buf());
+    r.store.set_connector(r.fake.connector());
+    r.store.set_profile_connector(r.fake.profile_connector());
+    r.store.set_keys_checked(true);
+}
+
+/// A library whose keys aren't on this computer (no credentials file, or one without the section its connection reads
+/// with): every load says so with one sentinel and asks nothing of the bucket, the state is found once and logged
+/// once per change, a photo with a smart preview still renders, and `bucket.status` and `bucket.references` say it as
+/// a value. Keys saved under the name the connection expects clear it without a restart.
+#[test]
+fn a_connection_without_keys_on_this_computer_says_so_once_and_asks_nothing() {
+    use super::{BUCKET_NO_KEYS, NoKeys};
+    let mut r = rig("no-keys");
+    let creds = r.lib.join("credentials");
+    r.fake.put("shoot/a.jpg", jpeg(96, 64, 3));
+    r.fake.put("shoot/b.jpg", jpeg(64, 48, 4));
+    add(&mut r.s, &["shoot/a.jpg", "shoot/b.jpg"]);
+    let ids: Vec<PhotoId> = r.s.catalog.photos().map(|p| p.id).collect();
+    let (a, b) = (path("shoot/a.jpg"), path("shoot/b.jpg"));
+    let smart = r.s.catalog.photos().find(|p| matches!(&p.source, lightcraft_catalog::Source::File { path } if *path == a)).unwrap().id;
+    r.s.execute("library.smartPreviews", &json!({"ids": [smart.0]})).unwrap();
+    r.s.execute("bucket.evict", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})).unwrap();
+    assert!(!r.store.is_local(&a) && !r.store.is_local(&b));
+
+    // (a) no credentials file
+    on_this_computer(&r, &creds);
+    r.fake.clear_calls();
+    let full = r.s.media.file_loader.clone().unwrap();
+    assert_eq!(r.store.state(&b), BucketState::Remote, "nothing was asked of it yet");
+    for _ in 0..20 {
+        assert_eq!(full(&b, 64, RawDecode::default()).map(|_| ()).unwrap_err(), BUCKET_NO_KEYS);
+    }
+    assert_eq!(r.store.fetch(&b).map(|_| ()).unwrap_err(), BUCKET_NO_KEYS);
+    assert!(r.s.execute("bucket.list", &json!({"ref": "main"})).unwrap_err().to_string().contains(BUCKET_NO_KEYS));
+    assert!(r.fake.calls().is_empty(), "no request without keys: {:?}", r.fake.calls());
+    assert_eq!(r.store.keys_logged(), 1, "said once for the reference, not once per load");
+    assert_eq!(r.store.state(&b), BucketState::NoKeys);
+    let missing = r.store.without_keys("main").unwrap();
+    assert_eq!((missing.why, missing.profile.as_str(), missing.file.as_path()), (NoKeys::NoFile, "test", creds.as_path()));
+    let status = r.s.execute("bucket.status", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})).unwrap();
+    assert!(status["photos"].as_array().unwrap().iter().all(|p| p["state"] == "noKeys"), "{status}");
+    assert_eq!(r.s.execute("bucket.references", &json!({})).unwrap()["references"][0]["keys"], "noFile");
+
+    // a photo with a smart preview renders as it does while the bucket can't be reached
+    r.s.media.rendered.clear();
+    r.s.media.clear_sources();
+    r.s.media.forget(smart);
+    r.s.render_now(smart, 48, 32).expect("renders from the smart preview");
+    assert!(r.fake.calls().is_empty(), "{:?}", r.fake.calls());
+
+    // (b) a credentials file without the section: the same state, said once more because it changed
+    std::fs::write(&creds, "# mine\n[elsewhere]\nprovider = s3\nregion = us-east-1\nbucket = other-photos\nkey_id = k\nsecret = s\n").unwrap();
+    for _ in 0..20 {
+        assert_eq!(full(&b, 64, RawDecode::default()).map(|_| ()).unwrap_err(), BUCKET_NO_KEYS);
+    }
+    assert_eq!(r.store.without_keys("main").unwrap().why, NoKeys::NoSection);
+    assert_eq!(r.store.keys_logged(), 2);
+    assert_eq!(r.s.execute("bucket.references", &json!({})).unwrap()["references"][0]["keys"], "noSection");
+    assert_eq!(r.store.keys_logged(), 2, "asking again logs nothing");
+    assert!(r.fake.calls().is_empty(), "{:?}", r.fake.calls());
+
+    // keys for another bucket are refused before any request, and nothing is saved
+    let before = std::fs::read_to_string(&creds).unwrap();
+    let e = r.store.save_keys(&reference(), &typed_keys("other-photos"), false).unwrap_err();
+    assert!(e.contains("doesn't match") && e.contains("(bucket)"), "{e}");
+    assert!(!e.contains("typed-not-a-secret") && !e.contains("TYPED-NOT-A-KEY"), "{e}");
+    assert_eq!(std::fs::read_to_string(&creds).unwrap(), before);
+    assert!(r.fake.calls().is_empty(), "{:?}", r.fake.calls());
+    assert_eq!(r.store.state(&b), BucketState::NoKeys);
+
+    // the keys, saved as the section the connection reads with: the rest of the file as it was, and the photos load
+    let keys = typed_keys("photos-1");
+    r.store.check_profile(&keys, "").unwrap();
+    r.store.save_keys(&reference(), &keys, false).unwrap();
+    let text = std::fs::read_to_string(&creds).unwrap();
+    assert!(text.starts_with(&before), "every other section is kept");
+    assert_eq!(lightcraft_bucket::load_profile(Some(&creds), "test").unwrap(), keys);
+    assert_eq!(r.store.without_keys("main"), None);
+    assert_eq!(r.store.state(&b), BucketState::Remote, "cleared without a restart");
+    assert_eq!(r.s.execute("bucket.references", &json!({})).unwrap()["references"][0]["keys"], "present");
+    // (the store reaches the test bucket through its fake connector; the file only says the keys are here)
+    full(&b, 64, RawDecode::default()).expect("loads now");
+    assert_eq!(r.store.keys_logged(), 2);
+}
+
+/// Keys are added, never replaced: a section of the name the connection reads with that is already in the file (one
+/// for another bucket, say) is left as it is, and the refusal names the profile and the file. The upload profile's
+/// section is checked before either is written.
+#[test]
+fn adding_keys_never_overwrites_a_section_that_is_there() {
+    let r = rig("keys-taken");
+    let creds = r.lib.join("credentials");
+    let other = "[test]\nprovider = s3\nregion = us-east-1\nbucket = someone-elses\nkey_id = k\nsecret = s\n";
+    std::fs::write(&creds, other).unwrap();
+    on_this_computer(&r, &creds);
+    let e = r.store.save_keys(&reference(), &typed_keys("photos-1"), false).unwrap_err();
+    assert!(e.contains("[test]") && e.contains(&*creds.to_string_lossy()) && e.contains("left as it is"), "{e}");
+    assert!(!e.contains("typed-not-a-secret") && !e.contains("TYPED-NOT-A-KEY"), "{e}");
+    assert_eq!(std::fs::read_to_string(&creds).unwrap(), other);
+
+    // the upload profile's name is taken: the read profile isn't written either
+    let mut both = reference();
+    both.read_profile = "reads".into();
+    both.write_profile = Some("test".into());
+    let e = r.store.save_keys(&both, &typed_keys("photos-1"), true).unwrap_err();
+    assert!(e.contains("[test]"), "{e}");
+    assert_eq!(std::fs::read_to_string(&creds).unwrap(), other);
+    // not asked to upload with them: only the read profile is added
+    r.store.save_keys(&both, &typed_keys("photos-1"), false).unwrap();
+    assert_eq!(lightcraft_bucket::profile_names(&std::fs::read_to_string(&creds).unwrap()).unwrap(), ["test", "reads"]);
+    // both, for a connection whose two profiles are missing
+    both.read_profile = "reads-2".into();
+    both.write_profile = Some("uploads-2".into());
+    r.store.save_keys(&both, &typed_keys("photos-1"), true).unwrap();
+    assert_eq!(lightcraft_bucket::profile_names(&std::fs::read_to_string(&creds).unwrap()).unwrap(), ["test", "reads", "reads-2", "uploads-2"]);
+    assert!(r.fake.calls().is_empty(), "saving asks nothing of the bucket: {:?}", r.fake.calls());
+}
+
+/// Keys on this computer are not its approval: a reference a copied library brought still makes no request once its
+/// keys are saved here, until `bucket.approve`. An upload profile that isn't here doesn't stand in the way of that
+/// approval (uploads wait for it); one that is here and can't be read does.
+#[test]
+fn keys_added_for_a_reference_dont_approve_it() {
+    let mut r = rig("keys-approval");
+    let creds = r.lib.join("credentials");
+    r.fake.put("lib/a.jpg", jpeg(32, 24, 1));
+    r.s.bucket_refs[0].write_profile = Some("uploads".into());
+    r.s.save_prefs().unwrap();
+    let (store, cache) = (r.store.clone(), r.lib.join("cache"));
+    drop(std::mem::take(&mut r.s));
+    // another computer's view: its own machine folder, no approvals, no credentials file
+    let mut t = Session::new().with_fs();
+    t.bucket_cache_dir = Some(cache);
+    t.bucket_machine_dir = Some(r.lib.join("other-machine"));
+    on_this_computer(&r, &creds);
+    t.install_bucket(store.clone());
+    t.open_library(r.lib.join("Library"), false).unwrap();
+    let main = t.bucket_refs[0].clone();
+    let refs = t.execute("bucket.references", &json!({})).unwrap();
+    assert_eq!((&refs["references"][0]["needsApproval"], &refs["references"][0]["keys"]), (&json!(true), &json!("noFile")), "{refs}");
+    assert!(t.execute("bucket.approve", &json!({"ref": "main"})).is_err(), "nothing to check the reference against");
+
+    store.save_keys(&main, &typed_keys("photos-1"), false).unwrap();
+    let refs = t.execute("bucket.references", &json!({})).unwrap();
+    assert_eq!((&refs["references"][0]["needsApproval"], &refs["references"][0]["keys"]), (&json!(true), &json!("present")), "{refs}");
+    let e = t.execute("bucket.list", &json!({"ref": "main"})).unwrap_err().to_string();
+    assert!(e.contains("isn't approved on this computer"), "{e}");
+    assert!(store.fetch(&path("lib/a.jpg")).is_err());
+    assert!(r.fake.calls().is_empty(), "keys alone let nothing through: {:?}", r.fake.calls());
+
+    // an upload profile that is here and unreadable still refuses the approval
+    let saved = std::fs::read_to_string(&creds).unwrap();
+    std::fs::write(&creds, format!("{saved}\n[uploads]\nprovider = s3\n")).unwrap();
+    let e = t.execute("bucket.approve", &json!({"ref": "main"})).unwrap_err().to_string();
+    assert!(e.contains("writeProfile"), "{e}");
+    std::fs::write(&creds, &saved).unwrap();
+    // one that isn't here at all doesn't: reading is approved, and recorded for this computer
+    assert_eq!(t.execute("bucket.approve", &json!({"ref": "main"})).unwrap()["approved"], "main");
+    assert!(r.fake.calls().is_empty(), "approving makes no request");
+    t.execute("bucket.list", &json!({"ref": "main"})).unwrap();
+    let approvals = std::fs::read_to_string(r.lib.join("other-machine").join(super::approvals::FILE)).unwrap();
+    assert!(approvals.contains("\"main\"") && !approvals.contains("typed-not-a-secret"), "{approvals}");
+}
+
 /// A bucket that can't be reached (or refuses, or lacks what was asked) is not the caller's parameters: its error kind
 /// isn't BadParams, and the bucket's words (the sentinel) stay whole in the message.
 #[test]

@@ -17,7 +17,7 @@ pub mod location;
 
 pub use location::{BucketRef, Location, SCHEME, display_path, is_bucket_path, valid_prefix, valid_ref_id};
 
-pub use crate::media::{BUCKET_CANCELLED, BUCKET_CONFIRM, BUCKET_OFFLINE, BUCKET_REMOTE};
+pub use crate::media::{BUCKET_CANCELLED, BUCKET_CONFIRM, BUCKET_NO_KEYS, BUCKET_OFFLINE, BUCKET_REMOTE};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod approvals;
@@ -58,12 +58,12 @@ pub use lightcraft_bucket::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use object_store::{
-    CREDENTIALS_ENV, Connector, ObjectStore, ProfileConnector, check_against_profile, connector_with_file, credentials_path, default_connector,
-    default_profile_connector,
+    CREDENTIALS_ENV, Connector, NoKeys, ObjectStore, ProfileConnector, check_against_profile, connector_with_file, credentials_path,
+    default_connector, default_profile_connector, missing_keys, profile_matches,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use store::{
-    BucketState, BucketStore, CacheReport, DownloadNeed, DownloadsAllowed, Lease, MAX_UNPROMPTED_DOWNLOAD_PER_FILE,
+    BucketState, BucketStore, CacheReport, DownloadNeed, DownloadsAllowed, KeysMissing, Lease, MAX_UNPROMPTED_DOWNLOAD_PER_FILE,
     MAX_UNPROMPTED_DOWNLOAD_PER_FOLDER, OFFLINE_BACKOFF, ObjectInfo, ProbeRoute, RangedTally, Sha256Info, UploadQueue,
 };
 #[cfg(not(target_arch = "wasm32"))]

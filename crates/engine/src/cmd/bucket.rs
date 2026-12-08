@@ -180,7 +180,9 @@ fn approve(s: &mut Session, p: &Value) -> Result<Value> {
     let file =
         s.bucket.as_ref().and_then(|st| st.credentials_file()).ok_or_else(|| bad(C, "no credentials file: set LIGHTCRAFT_BUCKET_CREDENTIALS"))?;
     crate::bucket::check_against_profile(&r, &file).map_err(|e| bad(C, e))?;
-    if let Some(w) = &r.write_profile {
+    // (an upload profile that isn't on this computer at all doesn't stand in the way of reading: uploads wait, saying
+    // so, until it is; one that is here and can't be used is refused as before)
+    if let Some(w) = r.write_profile.as_deref().filter(|w| crate::bucket::missing_keys(&file, w).is_none()) {
         lightcraft_bucket::load_profile(Some(&file), w).map_err(|e| bad(C, format!("credentials (writeProfile): {e}")))?;
     }
     s.approve_bucket_ref(&r).map_err(|e| EngineError::Other(format!("{C}: {e}")))?;
@@ -199,6 +201,9 @@ fn references(s: &mut Session, _: &Value) -> Result<Value> {
             v["photos"] = json!(photos_of(s, &r.id));
             v["offline"] = json!(store.as_ref().is_some_and(|st| st.in_backoff(&r.id)));
             v["needsApproval"] = json!(s.bucket_unapproved.contains(&r.id));
+            // (read from the credentials file now, without a request: `present`, or why this computer has none)
+            let keys = store.as_ref().and_then(|st| st.look_for_keys(r));
+            v["keys"] = keys.map_or(json!("present"), |k| json!(k));
             v
         })
         .collect();
@@ -1453,7 +1458,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Connect a Bucket on This Computer",
             [],
             None,
-            "{ref} — approves one of the library's bucket references on this computer as the library records it (a library from elsewhere, or one whose prefs.json changed: bucket.references says needsApproval). Its read profile must match the bucket it records (and its write profile must exist) in this computer's credentials file; no request is made. Recorded in bucket-approvals.json in this computer's settings folder, never in the library → {approved: id, reference, display}",
+            "{ref} — approves one of the library's bucket references on this computer as the library records it (a library from elsewhere, or one whose prefs.json changed: bucket.references says needsApproval). Its read profile must match the bucket it records in this computer's credentials file (a write profile that is there must be readable; one that isn't there at all leaves uploads waiting); no request is made. Recorded in bucket-approvals.json in this computer's settings folder, never in the library → {approved: id, reference, display}",
             has_bucket,
             approve
         ),
@@ -1462,7 +1467,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Bucket References",
             [],
             None,
-            "{} → {references: [{id, provider, endpoint, region, bucket, prefix, readProfile, writeProfile, display, photos: n in the library, offline: bool (in the backoff after an unreachable answer), needsApproval: bool (found in the library's prefs.json, not approved on this computer: no request until bucket.approve or bucket.connect)}], credentialsFile: path | null, profiles: [section names of the credentials file]}",
+            "{} → {references: [{id, provider, endpoint, region, bucket, prefix, readProfile, writeProfile, display, photos: n in the library, offline: bool (in the backoff after an unreachable answer), needsApproval: bool (found in the library's prefs.json, not approved on this computer: no request until bucket.approve or bucket.connect), keys: present|noFile|noSection (whether this computer's credentials file has the read profile: noFile, no credentials file; noSection, no section of that name; read now, no request; the window's Add Keys… takes them, dialog.connectBucket {reference})}], credentialsFile: path | null, profiles: [section names of the credentials file]}",
             super::always,
             references
         ),
@@ -1516,7 +1521,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Bucket Status of Photos",
             [],
             None,
-            "{ids?: default the selection} → {photos: [{id, path, location: s3://bucket/key, ref, key, state: local|remote|downloading|pendingUpload|uploading|unreachable, done?, total? (downloading, uploading: bytes), smartPreview: bool, sha256: {value, source: provider|download|metadata|name, verified: bool}|null (what the bucket holds of the object's SHA-256, as known here: no request), sha256Warning?}], notInBucket: [id]} — answered from memory and the smart previews folder: no request to the bucket",
+            "{ids?: default the selection} → {photos: [{id, path, location: s3://bucket/key, ref, key, state: local|remote|downloading|pendingUpload|uploading|unreachable|noKeys (this computer has no keys for its bucket, as found when it was last asked for or by bucket.references), done?, total? (downloading, uploading: bytes), smartPreview: bool, sha256: {value, source: provider|download|metadata|name, verified: bool}|null (what the bucket holds of the object's SHA-256, as known here: no request), sha256Warning?}], notInBucket: [id]} — answered from memory and the smart previews folder: no request to the bucket",
             has_bucket,
             status
         ),

@@ -127,6 +127,13 @@ pub(crate) fn profile_for(r: &BucketRef, name: &str, file: Option<&Path>) -> Res
     // (the error names the file and the profile, never a line of it)
     let mut p = lightcraft_bucket::load_profile(Some(&file), name).map_err(|e| format!("credentials: {e}"))?;
     p.prefix = None;
+    profile_matches(r, name, &p)?;
+    Ok(p)
+}
+
+/// Whether profile `p` (the section `name` of the credentials file, or credentials a person typed to be saved as it)
+/// reaches the bucket reference `r` records: the reason when it doesn't. No request is made.
+pub fn profile_matches(r: &BucketRef, name: &str, p: &lightcraft_bucket::Profile) -> Result<(), String> {
     // a reference always records where it expects the bucket (bucket.connect does): one that doesn't is refused,
     // never matched against whatever the profile says
     if r.provider.trim().is_empty() || r.bucket.trim().is_empty() {
@@ -153,7 +160,41 @@ pub(crate) fn profile_for(r: &BucketRef, name: &str, file: Option<&Path>) -> Res
     if expected != actual {
         return Err(mismatch("endpoint"));
     }
-    Ok(p)
+    Ok(())
+}
+
+/// Why this computer has no keys for a reference: nothing is wrong with the reference or the bucket, the credentials
+/// were never put on this computer (a library opened on a second computer).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NoKeys {
+    /// There is no credentials file.
+    NoFile,
+    /// The credentials file has no section of the profile's name.
+    NoSection,
+}
+
+/// Whether the credentials file `file` lacks the profile `name` altogether (no request, and no value of the file is
+/// kept). `None` when the section is there, and for any other trouble (a file that can't be read or isn't a
+/// credentials file): that is worded by whoever loads the profile.
+pub fn missing_keys(file: &Path, name: &str) -> Option<NoKeys> {
+    match std::fs::read_to_string(file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(NoKeys::NoFile),
+        Err(_) => None,
+        Ok(text) => match lightcraft_bucket::profile_names(&text) {
+            Ok(names) if !names.iter().any(|n| n == name) => Some(NoKeys::NoSection),
+            _ => None,
+        },
+    }
+}
+
+/// What tells one state of the credentials file from the next without reading it: whether it is there, when it was
+/// written and how long it is.
+pub(crate) type FileStamp = Option<(std::time::SystemTime, u64)>;
+
+pub(crate) fn file_stamp(file: &Path) -> FileStamp {
+    let m = std::fs::metadata(file).ok()?;
+    Some((m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len()))
 }
 
 /// Whether reference `r` matches its read profile in `file` (see [`profile_for`]): the reason when it doesn't.

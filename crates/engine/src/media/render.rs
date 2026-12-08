@@ -90,6 +90,12 @@ pub const BUCKET_REMOTE: &str = "the original is in the bucket; it isn't downloa
 /// down), or was found unreachable moments ago ([`crate::bucket::BucketStore`]'s backoff). Frontends match on it.
 pub const BUCKET_OFFLINE: &str = "the bucket can't be reached";
 
+/// The error of a load of a photo whose original is in a bucket this computer has no keys for: the credentials file is
+/// missing, or has no section of the name the library's connection reads with (a library opened on a second
+/// computer). Known without a request, and once per connection ([`crate::bucket::BucketStore::without_keys`] says
+/// which of the two, and where the file is). Frontends match on it, and offer to add the keys.
+pub const BUCKET_NO_KEYS: &str = "this computer has no keys for the bucket";
+
 /// The error of a load whose download of the original from its bucket was cancelled (the activity stack's cancel).
 pub const BUCKET_CANCELLED: &str = "the download of the original was cancelled";
 

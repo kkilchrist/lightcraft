@@ -15,7 +15,7 @@ fn worded(e: String, file: &Path, path: &str) -> String {
     if super::confirm_of(&e).is_some() {
         return e;
     }
-    for sentinel in [BUCKET_OFFLINE, BUCKET_REMOTE, super::BUCKET_CANCELLED] {
+    for sentinel in [BUCKET_OFFLINE, BUCKET_REMOTE, super::BUCKET_CANCELLED, super::BUCKET_NO_KEYS] {
         if e.contains(sentinel) {
             return sentinel.to_string();
         }

@@ -14,9 +14,11 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::cache::{Cache, DEFAULT_LIMIT_MB, Destination, Pin};
-use super::object_store::{Connector, ObjectStore, ProfileConnector, default_connector, default_profile_connector};
+use super::object_store::{
+    Connector, FileStamp, NoKeys, ObjectStore, ProfileConnector, default_connector, default_profile_connector, file_stamp, missing_keys,
+};
 use super::pending::{Claim, Item, ItemLock, Kept, PendingDir, Record, Staged};
-use super::{BUCKET_CANCELLED, BUCKET_OFFLINE, BUCKET_REMOTE, BucketRef, Location};
+use super::{BUCKET_CANCELLED, BUCKET_NO_KEYS, BUCKET_OFFLINE, BUCKET_REMOTE, BucketRef, Location};
 use crate::activity::{Activity, Cancel, Unit};
 use crate::media::{ProbeInfo, RangeFile};
 
@@ -132,6 +134,9 @@ pub enum BucketState {
     Uploading { done: u64, total: u64 },
     /// Not in the cache, and the last request to its bucket found it unreachable.
     Unreachable,
+    /// Not in the cache, and this computer has no keys for its bucket ([`BucketStore::without_keys`]): nothing is
+    /// asked of the bucket until they are added.
+    NoKeys,
     /// Not in the cache, and the folder of originals waiting to upload can't be read now: it may wait there (this
     /// computer's only copy), so it is never said to be in the bucket.
     Unknown,
@@ -282,6 +287,8 @@ impl Remote {
 #[derive(Debug)]
 pub(crate) enum Failure {
     Offline,
+    /// This computer has no keys for the bucket ([`BUCKET_NO_KEYS`]): no request was made.
+    NoKeys,
     Missing,
     /// The object changed (its ETag) while it was being read.
     Changed,
@@ -304,6 +311,7 @@ impl Failure {
     fn text(&self, shown: &str) -> String {
         match self {
             Failure::Offline => BUCKET_OFFLINE.to_string(),
+            Failure::NoKeys => BUCKET_NO_KEYS.to_string(),
             Failure::Cancelled => BUCKET_CANCELLED.to_string(),
             Failure::Missing => format!("{shown}: no such object in the bucket"),
             Failure::Changed => format!("{shown}: the object changed in the bucket while it was being read"),
@@ -360,6 +368,14 @@ pub struct BucketStore {
     credentials: Mutex<Option<PathBuf>>,
     /// The library's references this computer hasn't approved: named in their refusals.
     unapproved: RwLock<Vec<String>>,
+    /// The references this computer has no keys for, by id ([`Self::without_keys`]): found when one is first asked
+    /// for, and looked at again only when the credentials file changed.
+    keys: RwLock<HashMap<String, KeysMissing>>,
+    /// Whether the credentials file says which references have keys here: not for a store whose connector was
+    /// replaced (tests: an in-memory bucket needs none), unless it asks ([`Self::set_keys_checked`]).
+    keys_checked: AtomicBool,
+    /// How many times a reference without keys was logged (once per reference and change; tests count them).
+    keys_logged: AtomicU64,
     /// Originals waiting for their upload ([`super::pending`]).
     pending: RwLock<PendingState>,
     /// References checked lately ([`Self::take_recent_check`]).
@@ -402,6 +418,20 @@ impl SharedBlocks {
     fn bytes(&self) -> u64 {
         self.blocks.values().map(|b| b.len() as u64).sum()
     }
+}
+
+/// A reference this computer has no keys for: why, and where they were looked for. Never a value of the file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeysMissing {
+    pub why: NoKeys,
+    /// The section of the credentials file the reference reads with.
+    pub profile: String,
+    /// The credentials file.
+    pub file: PathBuf,
+    /// The file as it was when this was found: looked at again only once it changed.
+    #[serde(skip)]
+    stamp: FileStamp,
 }
 
 /// The whole originals an action would download: those not on this computer, with their sizes.
@@ -534,6 +564,7 @@ impl BucketStore {
     pub fn new(activity: Activity) -> BucketStore {
         let store = BucketStore::with_connector(activity, default_connector());
         store.set_profile_connector(default_profile_connector());
+        store.set_keys_checked(true);
         store
     }
 
@@ -556,6 +587,9 @@ impl BucketStore {
             uploads: Mutex::new(None),
             credentials: Mutex::new(None),
             unapproved: RwLock::new(Vec::new()),
+            keys: RwLock::new(HashMap::new()),
+            keys_checked: AtomicBool::new(false),
+            keys_logged: AtomicU64::new(0),
             pending: RwLock::new(PendingState::default()),
             checked: Mutex::new(HashMap::new()),
             unprompted_limits: (AtomicU64::new(MAX_UNPROMPTED_DOWNLOAD_PER_FILE), AtomicU64::new(MAX_UNPROMPTED_DOWNLOAD_PER_FOLDER)),
@@ -574,6 +608,7 @@ impl BucketStore {
     pub fn set_connector(&self, connector: Connector) {
         *self.connector.write().unwrap_or_else(PoisonError::into_inner) = connector;
         *self.profile_connector.write().unwrap_or_else(PoisonError::into_inner) = None;
+        self.set_keys_checked(false);
         for r in self.refs.read().unwrap_or_else(PoisonError::into_inner).values() {
             *lock(&r.client) = None;
         }
@@ -585,6 +620,94 @@ impl BucketStore {
         *lock(&self.credentials) = Some(file.clone());
         self.set_connector(super::object_store::connector_with_file(Some(file)));
         self.set_profile_connector(default_profile_connector());
+        self.set_keys_checked(true);
+    }
+
+    /// Whether a reference whose profile isn't in the credentials file is refused as having no keys here
+    /// ([`BUCKET_NO_KEYS`]) before its connector is asked. On for a real session; a test with an in-memory bucket
+    /// turns it on to have that state.
+    pub fn set_keys_checked(&self, on: bool) {
+        self.keys_checked.store(on, Ordering::Relaxed);
+        if !on {
+            self.keys.write().unwrap_or_else(PoisonError::into_inner).clear();
+        }
+    }
+
+    /// Whether the credentials file has the section `profile` that reference `id` reads with: `Some` when this
+    /// computer has no keys for it (no file, or no such section). The file is read once; after that only its date and
+    /// length are looked at, and it is read again when they changed. One log line per reference per change.
+    fn keys_now(&self, id: &str, profile: &str) -> Option<NoKeys> {
+        if !self.keys_checked.load(Ordering::Relaxed) {
+            return None;
+        }
+        let file = self.credentials_file()?;
+        let stamp = file_stamp(&file);
+        let same = |k: &KeysMissing| k.file == file && k.profile == profile;
+        if let Some(k) = self.keys.read().unwrap_or_else(PoisonError::into_inner).get(id)
+            && same(k)
+            && k.stamp == stamp
+        {
+            return Some(k.why);
+        }
+        let why = missing_keys(&file, profile);
+        let mut keys = self.keys.write().unwrap_or_else(PoisonError::into_inner);
+        match why {
+            Some(why) => {
+                if !keys.get(id).is_some_and(|k| same(k) && k.why == why) {
+                    // (once per reference and change, never per photo: the path and the section's name, no value)
+                    self.keys_logged.fetch_add(1, Ordering::Relaxed);
+                    match why {
+                        NoKeys::NoFile => log::warn!("bucket `{id}`: this computer has no keys for it (no credentials file at {})", file.display()),
+                        NoKeys::NoSection => {
+                            log::warn!("bucket `{id}`: this computer has no keys for it (no profile [{profile}] in {})", file.display())
+                        }
+                    }
+                }
+                keys.insert(id.to_string(), KeysMissing { why, profile: profile.to_string(), file, stamp });
+            }
+            None => {
+                if keys.remove(id).is_some() {
+                    log::info!("bucket `{id}`: its keys are on this computer now");
+                }
+            }
+        }
+        why
+    }
+
+    /// How many log lines said a reference has no keys here.
+    #[cfg(test)]
+    pub(crate) fn keys_logged(&self) -> u64 {
+        self.keys_logged.load(Ordering::Relaxed)
+    }
+
+    /// Why this computer has no keys for reference `id`, as last found (memory only: no file is read): `None` when it
+    /// has them, or nothing was asked of the reference yet.
+    pub fn without_keys(&self, id: &str) -> Option<KeysMissing> {
+        let keys = self.keys.read().unwrap_or_else(PoisonError::into_inner);
+        if keys.is_empty() { None } else { keys.get(id).cloned() }
+    }
+
+    /// Whether any reference is known to have no keys on this computer (memory only).
+    pub fn any_without_keys(&self) -> bool {
+        !self.keys.read().unwrap_or_else(PoisonError::into_inner).is_empty()
+    }
+
+    /// Look at the credentials file for reference `r` now (no request): why this computer has no keys for it, if it
+    /// has none. For a command that reads the file anyway (`bucket.references`), and for a reference not in use yet.
+    pub fn look_for_keys(&self, r: &BucketRef) -> Option<NoKeys> {
+        self.keys_now(&r.id, &r.read_profile)
+    }
+
+    /// Look again for the keys of the references that had none (the credentials file may have changed: a stat each,
+    /// the file read only when it did). Whether any has its keys now: its photos can be asked for again.
+    pub fn refresh_keys(&self) -> bool {
+        let had: Vec<(String, String)> =
+            self.keys.read().unwrap_or_else(PoisonError::into_inner).iter().map(|(id, k)| (id.clone(), k.profile.clone())).collect();
+        let mut found = false;
+        for (id, profile) in had {
+            found |= self.keys_now(&id, &profile).is_none();
+        }
+        found
     }
 
     /// How a profile that isn't in the credentials file yet is reached ([`Self::check_profile`]).
@@ -620,6 +743,13 @@ impl BucketStore {
     /// The ids of the library's references that wait for this computer's approval (not in use: no request).
     pub fn set_unapproved(&self, ids: &[String]) {
         *self.unapproved.write().unwrap_or_else(PoisonError::into_inner) = ids.to_vec();
+        // (what was known of the keys of a reference that is gone, or reads with another profile now, goes with it)
+        let refs = self.refs.read().unwrap_or_else(PoisonError::into_inner);
+        let mut keys = self.keys.write().unwrap_or_else(PoisonError::into_inner);
+        keys.retain(|id, k| match refs.get(id) {
+            Some(r) => r.reference.read_profile == k.profile,
+            None => ids.contains(id),
+        });
     }
 
     pub fn references(&self) -> Vec<BucketRef> {
@@ -831,6 +961,10 @@ impl BucketStore {
             match c.as_ref() {
                 Some(c) => c.clone(),
                 None => {
+                    // (no keys here: said as that, once, instead of the connector's refusal for every photo)
+                    if self.keys_now(&remote.reference.id, &remote.reference.read_profile).is_some() {
+                        return Err(Failure::NoKeys);
+                    }
                     let connector = self.connector.read().unwrap_or_else(PoisonError::into_inner).clone();
                     let made = connector(&remote.reference, &self.counters).map_err(|e| Failure::Other(sanitize(&e)))?;
                     *c = Some(made.clone());
@@ -987,6 +1121,40 @@ impl BucketStore {
         let r = BucketRef { id: id.to_string(), read_profile: saved.clone(), prefix: prefix.to_string(), ..Default::default() };
         lock(&self.checked).insert(check_key(&r), (Instant::now(), seen.0, seen.1));
         Ok(saved)
+    }
+
+    /// Save `profile` (credentials a person typed for reference `r`, checked with [`Self::check_profile`]) in the
+    /// credentials file this store reads, as the section `r` reads with (its `readProfile`), and with `also_write`
+    /// as the section it uploads with too, when that is another one. Refused before anything is written: a profile
+    /// that doesn't reach the bucket `r` records (the rule every connection is made under,
+    /// [`super::object_store::profile_matches`]), and a section of either name that is already in the file (it is
+    /// left as it is: this adds keys that are missing, it replaces none).
+    ///
+    /// A plain function on purpose, not a command, as [`Self::save_profile`]. It approves nothing: a reference this
+    /// computer hasn't approved still waits for `bucket.approve`.
+    pub fn save_keys(&self, r: &BucketRef, profile: &lightcraft_bucket::Profile, also_write: bool) -> Result<(), String> {
+        super::object_store::profile_matches(r, &r.read_profile, profile)?;
+        let file = self.credentials_file().ok_or("no credentials file: set LIGHTCRAFT_BUCKET_CREDENTIALS")?;
+        let write = r.write_profile.as_deref().map(str::trim).filter(|w| also_write && !w.is_empty() && *w != r.read_profile);
+        let taken = |name: &str| format!("the credentials file {} already has a profile [{name}]: it was left as it is", file.display());
+        // (both names before either is written: section names only, never a value of the file)
+        let names = match std::fs::read_to_string(&file) {
+            Ok(text) => lightcraft_bucket::profile_names(&text).map_err(|e| format!("credentials: {e}"))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(format!("credentials: {}: {e}", file.display())),
+        };
+        if let Some(name) = [Some(r.read_profile.as_str()), write].into_iter().flatten().find(|n| names.iter().any(|t| t == n)) {
+            return Err(taken(name));
+        }
+        for name in [Some(r.read_profile.as_str()), write].into_iter().flatten() {
+            // (written since: still refused, by the writer)
+            lightcraft_bucket::save_profile(&file, name, profile, lightcraft_bucket::IfTaken::Refuse).map_err(|e| {
+                let e = e.to_string();
+                if e.contains("already has a profile") { taken(name) } else { e }
+            })?;
+        }
+        self.refresh_keys();
+        Ok(())
     }
 
     /// A check of `r` ([`Self::check_reference`], with its read profile, bucket and prefix) that succeeded in the last
@@ -1541,6 +1709,7 @@ impl BucketStore {
             let mut file = match self.open_range_counting(path, Some(fetched.clone())) {
                 Ok(f) => f,
                 Err(e) if e.to_string() == BUCKET_OFFLINE => return Some(Err(BUCKET_OFFLINE.to_string())),
+                Err(e) if e.to_string() == BUCKET_NO_KEYS => return Some(Err(BUCKET_NO_KEYS.to_string())),
                 Err(_) => return None,
             };
             let size = file.len();
@@ -1609,7 +1778,11 @@ impl BucketStore {
             Some(None) => BucketState::Local,
             None if self.pending.read().unwrap_or_else(PoisonError::into_inner).unreadable.is_some() => BucketState::Unknown,
             None => {
-                let down = Location::parse(path).and_then(|l| self.remote(&l.reference).ok()).is_some_and(|r| r.unreachable.load(Ordering::Relaxed));
+                let l = Location::parse(path);
+                if l.as_ref().is_some_and(|l| self.without_keys(&l.reference).is_some()) {
+                    return BucketState::NoKeys;
+                }
+                let down = l.and_then(|l| self.remote(&l.reference).ok()).is_some_and(|r| r.unreachable.load(Ordering::Relaxed));
                 if down { BucketState::Unreachable } else { BucketState::Remote }
             }
         }
