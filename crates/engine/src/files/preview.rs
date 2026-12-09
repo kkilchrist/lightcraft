@@ -310,6 +310,8 @@ fn planned_preview(file: &mut dyn RangeFile, path: &str, total: u64, max_edge: u
                 if wanted.saturating_mul(10) > total.saturating_mul(MAX_PREVIEW_PLAN_SHARE) {
                     return Ok(None);
                 }
+                // (the round's ranges at once: a file in a bucket fetches them together)
+                file.prefetch(ranges.spans()).map_err(|e| format!("{path}: {e}"))?;
                 for &(start, end) in ranges.spans() {
                     let (Ok(a), Ok(b)) = (usize::try_from(start), usize::try_from(end)) else { return Ok(None) };
                     let Some(dst) = buf.get_mut(a..b) else { return Ok(None) };

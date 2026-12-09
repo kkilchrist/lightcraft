@@ -297,6 +297,10 @@ pub fn planned_header_probe(file: &mut dyn RangeFile, path: &str) -> Option<Resu
     for _ in 0..MAX_PLANNED_ROUNDS {
         match lightcraft_raw::sparse::header_plan(&buf, &loaded) {
             lightcraft_raw::sparse::HeaderPlan::Need(ranges) => {
+                // (the round's ranges at once: a file in a bucket fetches them together)
+                if let Err(e) = file.prefetch(ranges.spans()) {
+                    return Some(Err(format!("{path}: {e}")));
+                }
                 for &(start, end) in ranges.spans() {
                     let (a, b) = (usize::try_from(start).ok()?, usize::try_from(end).ok()?);
                     if let Err(e) = file.read_at(start, buf.get_mut(a..b)?) {

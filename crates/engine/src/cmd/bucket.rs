@@ -394,12 +394,12 @@ pub struct BucketAdd {
     unread: Vec<(String, String)>,
     /// The limit that left them out.
     limit_hit: Option<crate::bucket::DownloadLimit>,
-    /// The objects whose blocks are kept between this add's readers.
+    /// The objects whose fetched bytes are kept between this add's readers.
     shared: SharedRanges,
 }
 
-/// The objects an add reads through one set of blocks each ([`BucketStore::share_ranges`]): describing one and
-/// making its thumbnail ask for no block twice. Dropped, it lets go of the blocks of every path it still holds; the
+/// The objects an add reads through one set of fetched bytes each ([`BucketStore::share_ranges`]): describing one and
+/// making its thumbnail ask for no byte twice. Dropped, it lets go of the bytes of every path it still holds; the
 /// photos an add made are handed on to their thumbnails ([`crate::bucket::KeepThumbnails`], which lets go of each).
 struct SharedRanges {
     store: Arc<BucketStore>,
@@ -500,7 +500,7 @@ impl BucketAdd {
             let fresh: Vec<String> = paths.iter().filter(|p| !self.known.contains(*p)).cloned().collect();
             let handle = task.handle();
             let total = fresh.len() as u64;
-            // (each object's blocks are read once for the add: its description, then its thumbnail)
+            // (each object's bytes are read once for the add: its description, then its thumbnail)
             self.store.share_ranges(&fresh);
             self.shared.paths = fresh.clone();
             // (the row counts the files and says how much was read for them so far, ranged reads and downloads)
@@ -607,7 +607,7 @@ impl BucketAdd {
                 store.note_arrival(path);
             }
         }
-        // (the photos added keep their blocks for their thumbnails, made next; the rest let go of theirs now)
+        // (the photos added keep their fetched bytes for their thumbnails, made next; the rest let go of theirs now)
         self.shared.paths.retain(|p| !by_path.get(p).is_some_and(|id| imported.contains(&id.0)));
         let mut routes: std::collections::BTreeMap<&'static str, (u64, u64, u64)> = std::collections::BTreeMap::new();
         let files: Vec<Value> = paths

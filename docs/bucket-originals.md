@@ -239,8 +239,32 @@ two versions. The client doesn't rely on the endpoint for that: it compares the 
 read (a range, and a whole download bound to a version) with the one it asked for, and treats another as the same
 failed precondition, so an endpoint that ignores `If-Match` can't serve a replaced object's bytes under the size
 and ETag this computer remembers. What was known of the object is then dropped and asked for afresh, and the read
-is tried once more. Blocks shared between readers are kept per ETag, so they are never mixed either. Small reads are gathered into 256 KiB blocks. In the background a file is not read past 75 % of its
-size in ranges; an interactive reader that asks for half of it or more gets the whole original downloaded instead.
+is tried once more. Bytes shared between readers are kept per ETag, so they are never mixed either. In the
+background a file is not read past 75 % of its size in ranges (counted in the bytes the requests carried); an
+interactive reader that asks for half of it or more gets the whole original downloaded instead.
+
+What a ranged read fetches is the bytes asked for, kept by where they are in the object for as long as the file is
+open, so no byte is asked for twice:
+
+- **Announced ranges** are fetched as they are. The readers that know their ranges ahead say so one round at a
+  time (`RangeFile::prefetch`: a raw's header and preview readers, whose planner names the ranges of each round).
+  Ranges at most 32 KiB apart go in one request with the bytes between them; the others are one request each (S3
+  has no request for several ranges), up to 8 at once per bucket, which is the number of connections the client
+  keeps open, shared by every object being read.
+- **A read nobody announced** fetches what it lacks and at least 64 KiB from there, stopping at bytes already held
+  and at the object's end, so a parser that walks a header in small reads makes a few requests. A read of 64 KiB or
+  more is fetched as it is. A HEIF's readers take this path: their reads are already the extents they need.
+- The numbers are from adding Sony a7 V files from S3 (2026-12-09), three runs each way. A compressed ARW's planner
+  reads 1.53 MB in some 20 ranges: before, in 256 KiB blocks, that was 4.2 to 4.6 MB in 12 or 13 requests one after
+  another; now it is 1.53 to 1.55 MB in 16 or 17 requests, the 12 of the last round at once, and adding a folder of
+  them takes about a fifth less time. A lossless ARW went from 1.6 to 2.6 MB in 3 requests to 1.5 to 2.2 MB in 6,
+  and a HIF's probe from 262,144 bytes in 1 request to the 155,648 it reads in 2, in the same time. The requests
+  added are the small rounds and reads just past the first 64 KiB, which the first block used to cover by chance.
+- The 32 KiB gap: in those files the ranges of one round are either under 1 KiB apart or over 80 KiB, a request
+  there takes 30 to 100 ms, and 32 KiB take no longer than that on a 10 Mbit/s link; where downloaded bytes are
+  billed (S3: about $0.09 per GB, against $0.0004 per 1,000 requests) a joined gap costs at most a few requests'
+  worth. The 64 KiB read-ahead is the prefix the header readers start with, so the first small reads of a file are
+  one request.
 
 ### The object index
 
@@ -403,9 +427,9 @@ bytes are in hand and kept at every grid size: from the original when it is on t
 that downloaded it whole), else from ranged reads only (a raw's embedded preview, a HEIF's thumbnail; never a whole
 download). Each file of the answer says so: `"thumbnail": {"stored": true, "source": "embedded", "bytesDown": 0}`
 (`source`: `cached`, `embedded`, `rendered`; `stored: false` with `error` when it couldn't be made). Describing an
-object and making its thumbnail read through one set of blocks for the add, so no block of it is asked for twice
-(a raw's header and embedded preview are the same bytes for both); the blocks are let go as each thumbnail is made,
-and at most 512 MiB of them are kept at once (past that a later reader asks again). The window does
+object and making its thumbnail read through one set of fetched bytes for the add, so no byte of it is asked for
+twice (a raw's header and embedded preview are the same bytes for both); the bytes are let go as each thumbnail is
+made, and at most 512 MiB of them are kept at once (past that a later reader asks again). The window does
 the same off its UI thread for those commands, for Import into Bucket and for its sidebar's Add to My Photos (which
 is `bucket.add` in its steps). The thumbnail cache is the library's (`thumbs/` in its cache folder): kept across restarts, at
 most the library's preview cache size (Settings, default the larger of 2 GB and 1.5 MB a photo), least recently

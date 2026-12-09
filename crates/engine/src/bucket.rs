@@ -38,6 +38,8 @@ pub(crate) mod owner;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pending;
 #[cfg(not(target_arch = "wasm32"))]
+mod spans;
+#[cfg(not(target_arch = "wasm32"))]
 mod store;
 #[cfg(not(target_arch = "wasm32"))]
 mod thumbs;

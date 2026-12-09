@@ -330,6 +330,10 @@ fn a_changed_object_is_noticed_between_ranged_reads() {
     changed.iter_mut().skip(len / 2).for_each(|b| *b ^= 0xff);
     r.fake.put("shoot/c.dng", changed);
     assert!(file.read_at(len as u64 - 600_000, &mut buf).is_err(), "a read of the new version is refused");
+    let end = len as u64;
+    assert!(file.prefetch(&[(end - 500_000, end - 499_000), (end - 200_000, end - 199_000)]).is_err(), "and so is a round of them");
+    assert!(file.read_at(end - 200_000, &mut buf).is_err(), "nothing of the new version was kept");
+    file.read_at(0, &mut buf).expect("what was read of the old version still reads");
 }
 
 /// The references and cache settings are saved with the library and read back when it opens.
@@ -1255,7 +1259,7 @@ fn an_added_photo_keeps_its_grid_thumbnail() {
 }
 
 /// One `bucket.add` asks for no byte of an object twice: describing a raw and making its grid thumbnail read the same
-/// header and preview, through one set of blocks kept for the add. After the add those blocks are gone.
+/// header and preview, through one set of fetched bytes kept for the add. After the add those bytes are gone.
 #[test]
 fn an_add_reads_no_range_twice() {
     let mut r = rig("add-once");
@@ -1281,7 +1285,7 @@ fn an_add_reads_no_range_twice() {
         assert!(!ranges.is_empty(), "{k}: read by ranges");
         assert!(ranges.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0), "{k}: a range was asked for twice: {ranges:?}");
     }
-    assert_eq!(r.store.shared_range_bytes(), 0, "the add's blocks are let go when it ends");
+    assert_eq!(r.store.shared_range_bytes(), 0, "the add's bytes are let go when it ends");
 }
 
 /// Another session with the rig's cache folder, reading the same bucket (its library stays the rig's: open there): a
@@ -1965,4 +1969,230 @@ fn an_object_the_add_could_not_read_is_failed_not_downloaded_whole() {
     r.fake.ranges_offline.store(false, Ordering::Relaxed);
     let got = add(&mut r.s, &["shoot/a.dng", "shoot/b.dng"]);
     assert_eq!((got["imported"].as_array().map(Vec::len), &got["failed"]), (Some(2), &json!([])), "{got}");
+}
+
+/// The ranged requests made for `key` so far, as `(offset, len)` by offset.
+fn range_calls(fake: &FakeBucket, key: &str) -> Vec<(u64, u64)> {
+    let mut ranges: Vec<(u64, u64)> = fake
+        .calls()
+        .iter()
+        .filter_map(|c| if let Call::Range { key: k, offset, len } = c { (k == key).then_some((*offset, *len)) } else { None })
+        .collect();
+    ranges.sort();
+    ranges
+}
+
+/// Bytes that differ from place to place, so a range read from the wrong offset shows.
+fn patterned(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i % 251) as u8 ^ (i / 251) as u8).collect()
+}
+
+/// `file`'s bytes `start..end`.
+fn read(file: &mut dyn crate::media::RangeFile, start: u64, end: u64) -> std::io::Result<Vec<u8>> {
+    let mut buf = vec![0u8; (end - start) as usize];
+    file.read_at(start, &mut buf).map(|()| buf)
+}
+
+/// The ranges a caller announces are fetched as they are: those that lie close in one request with the bytes
+/// between, the others one request each, nothing rounded up to a block. The reads that follow ask for nothing.
+#[test]
+fn an_announced_round_fetches_its_ranges_and_no_more() {
+    use super::store::RANGE_MERGE_GAP as GAP;
+    let r = rig("round");
+    let o = patterned(4_000_000);
+    r.fake.put("shoot/a.bin", o.clone());
+    let mut file = r.store.open_range(&path("shoot/a.bin")).unwrap();
+    r.fake.clear_calls();
+    // a and b are as far apart as two ranges may be and still be fetched as one; c is one byte further from b; d and
+    // e overlap, far from the rest, and are named first
+    let a = (1_000_000, 1_000_500);
+    let b = (a.1 + GAP, a.1 + GAP + 700);
+    let c = (b.1 + GAP + 1, b.1 + GAP + 301);
+    let (d, e) = ((3_000_000, 3_001_000), (3_000_500, 3_001_200));
+    file.prefetch(&[d, e, a, b, c]).unwrap();
+    assert_eq!(range_calls(&r.fake, "shoot/a.bin"), vec![(a.0, b.1 - a.0), (c.0, c.1 - c.0), (d.0, e.1 - d.0)]);
+    for (start, end) in [a, b, c, d, e, (a.1, b.0)] {
+        assert_eq!(read(&mut *file, start, end).unwrap(), o[start as usize..end as usize], "{start}..{end}");
+    }
+    file.prefetch(&[a, c, e]).unwrap();
+    assert_eq!(range_calls(&r.fake, "shoot/a.bin").len(), 3, "what is held is not asked for again: {:?}", r.fake.calls());
+    assert_eq!(r.fake.whole_downloads(), 0);
+    // the tally counts the bytes the requests carried
+    drop(file);
+    let (_, ranged) = r.store.stats(false);
+    let t = ranged.get("other").expect("a tally");
+    assert_eq!((t.requests, t.bytes_fetched), (3, r.fake.range_bytes()), "{t:?}");
+}
+
+/// What one reader of an object being added fetched, the next one has: it asks only for the bytes it lacks.
+#[test]
+fn a_second_reader_fetches_only_what_the_first_lacks() {
+    let r = rig("round-shared");
+    let o = patterned(2_000_000);
+    r.fake.put("shoot/a.bin", o.clone());
+    let p = path("shoot/a.bin");
+    r.store.share_ranges(std::slice::from_ref(&p));
+    let mut first = r.store.open_range(&p).unwrap();
+    first.prefetch(&[(100_000, 150_000), (900_000, 901_000)]).unwrap();
+    read(&mut *first, 0, 1000).unwrap();
+    drop(first);
+    r.fake.clear_calls();
+
+    let mut second = r.store.open_range(&p).unwrap();
+    second.prefetch(&[(100_000, 150_000), (900_500, 901_000)]).unwrap();
+    assert_eq!(read(&mut *second, 0, 1000).unwrap(), o[..1000]);
+    assert_eq!(range_calls(&r.fake, "shoot/a.bin"), vec![], "all of it was the first reader's");
+    second.prefetch(&[(120_000, 400_000)]).unwrap();
+    assert_eq!(range_calls(&r.fake, "shoot/a.bin"), vec![(150_000, 250_000)], "only what is lacking");
+    assert_eq!(read(&mut *second, 120_000, 400_000).unwrap(), o[120_000..400_000]);
+    drop(second);
+    r.store.release_shared(std::slice::from_ref(&p));
+    assert_eq!(r.store.shared_range_bytes(), 0);
+}
+
+/// A reader that walks a file in small reads and announces nothing makes few requests, and fetches little more than
+/// it walked. A read of some size is fetched as it is, and reading ahead stops at the object's end and at bytes held.
+#[test]
+fn small_reads_nobody_announced_are_few_requests() {
+    use super::store::READ_AHEAD;
+    let r = rig("read-ahead");
+    let o = patterned(3_000_000);
+    r.fake.put("shoot/a.bin", o.clone());
+    let mut file = r.store.open_range(&path("shoot/a.bin")).unwrap();
+    r.fake.clear_calls();
+    let (step, walked) = (512u64, 300_000u64);
+    let reads = walked / step;
+    for i in 0..reads {
+        assert_eq!(read(&mut *file, i * step, (i + 1) * step).unwrap(), o[(i * step) as usize..((i + 1) * step) as usize]);
+    }
+    let requests = range_calls(&r.fake, "shoot/a.bin").len() as u64;
+    assert!(requests * 50 < reads, "{requests} requests for {reads} reads");
+    assert!(r.fake.range_bytes() < walked + READ_AHEAD, "{} bytes fetched for {walked} walked", r.fake.range_bytes());
+
+    r.fake.clear_calls();
+    let big = (1_000_000, 1_000_000 + READ_AHEAD + 5);
+    read(&mut *file, big.0, big.1).unwrap();
+    let before = (big.0 - 1000, big.0 - 900);
+    read(&mut *file, before.0, before.1).unwrap();
+    let tail = (o.len() as u64 - 100, o.len() as u64);
+    assert_eq!(read(&mut *file, tail.0, tail.1).unwrap(), o[tail.0 as usize..]);
+    assert_eq!(
+        range_calls(&r.fake, "shoot/a.bin"),
+        vec![(before.0, big.0 - before.0), (big.0, big.1 - big.0), (tail.0, 100)],
+        "up to the bytes held, as it is, and up to the end"
+    );
+}
+
+/// In the background a reader may fetch a share of the object, counted in the bytes its requests carry: a round that
+/// would pass it is refused before any request, and reading ahead never refuses a read that fits by itself.
+#[test]
+fn a_background_readers_share_counts_the_bytes_fetched() {
+    let r = rig("round-share");
+    r.fake.put("shoot/a.bin", patterned(1_000_000));
+    let mut file = crate::memory::in_background(|| r.store.open_range(&path("shoot/a.bin"))).unwrap();
+    file.prefetch(&[(0, 400_000)]).unwrap();
+    r.fake.clear_calls();
+    let e = file.prefetch(&[(500_000, 700_000), (750_000, 950_000)]).expect_err("past the share");
+    assert!(e.to_string().contains(BUCKET_REMOTE), "{e}");
+    assert_eq!(range_calls(&r.fake, "shoot/a.bin"), vec![], "refused before asking");
+    file.prefetch(&[(500_000, 700_000), (750_000, 850_000)]).unwrap();
+    // 70 % is fetched: a small read fits, the read-ahead that usually comes with it would not
+    r.fake.clear_calls();
+    read(&mut *file, 900_000, 900_100).unwrap();
+    assert_eq!(range_calls(&r.fake, "shoot/a.bin"), vec![(900_000, 100)]);
+    let e = read(&mut *file, 710_000, 740_000).and(read(&mut *file, 860_000, 890_000)).expect_err("past the share");
+    assert!(e.to_string().contains(BUCKET_REMOTE), "{e}");
+    assert_eq!(r.fake.whole_downloads(), 0);
+}
+
+/// A round announced as the first request for an object this computer kept from an earlier session, replaced since
+/// by one of the same size: the bucket is asked once what it is now and the round is the new object's.
+#[test]
+fn an_announced_round_of_an_object_changed_since_it_was_kept_reads_the_new_one() {
+    let mut r = rig("round-changed");
+    r.fake.put("shoot/a.dng", raw_with_preview(3_000_000));
+    add(&mut r.s, &["shoot/a.dng"]);
+    let mut now = raw_with_preview(3_000_000);
+    now.iter_mut().skip(1_000_000).for_each(|b| *b ^= 0xff);
+    r.fake.put("shoot/a.dng", now.clone());
+
+    let (_s, store) = reopened(&r);
+    r.fake.clear_calls();
+    let mut file = crate::memory::in_background(|| store.open_range(&path("shoot/a.dng"))).unwrap();
+    let round = [(1_500_000, 1_501_000), (2_000_000, 2_001_000), (2_500_000, 2_501_000)];
+    file.prefetch(&round).unwrap();
+    assert_eq!(r.fake.calls().iter().filter(|c| matches!(c, Call::Head(_))).count(), 1, "{:?}", r.fake.calls());
+    for (start, end) in round {
+        assert_eq!(read(&mut *file, start, end).unwrap(), now[start as usize..end as usize]);
+    }
+}
+
+/// A request answered with fewer bytes than it asked for fails the round, and the read; the ranges that were
+/// answered in full are kept.
+#[test]
+fn a_short_answer_fails_the_round() {
+    let r = rig("round-short");
+    let o = patterned(500_000);
+    r.fake.put("shoot/a.bin", o.clone());
+    r.fake.claim_size("shoot/a.bin", 2_000_000);
+    let mut file = r.store.open_range(&path("shoot/a.bin")).unwrap();
+    let e = file.prefetch(&[(100_000, 101_000), (499_000, 501_000), (300_000, 301_000)]).expect_err("a short range");
+    assert!(e.to_string().contains("short range"), "{e}");
+    assert!(read(&mut *file, 499_000, 501_000).is_err());
+    r.fake.clear_calls();
+    assert_eq!(read(&mut *file, 100_000, 101_000).unwrap(), o[100_000..101_000]);
+    assert_eq!(range_calls(&r.fake, "shoot/a.bin"), vec![]);
+}
+
+/// A bucket that stops answering fails the round with the offline sentinel, and the next round asks nothing while
+/// the bucket is left alone.
+#[test]
+fn an_unreachable_bucket_fails_the_round_and_backs_off() {
+    let r = rig("round-offline");
+    r.fake.put("shoot/a.bin", patterned(2_000_000));
+    let mut file = r.store.open_range(&path("shoot/a.bin")).unwrap();
+    r.fake.ranges_offline.store(true, Ordering::Relaxed);
+    let round = [(100_000, 101_000), (500_000, 501_000), (900_000, 901_000), (1_300_000, 1_301_000)];
+    let e = file.prefetch(&round).expect_err("unreachable");
+    assert!(e.to_string().contains(BUCKET_OFFLINE), "{e}");
+    r.fake.ranges_offline.store(false, Ordering::Relaxed);
+    r.fake.clear_calls();
+    assert!(file.prefetch(&round).is_err(), "still in its backoff");
+    assert_eq!(r.fake.calls(), vec![], "nothing is asked meanwhile");
+    r.store.try_again("main");
+    file.prefetch(&round).unwrap();
+}
+
+/// A file in memory that adds up the bytes its readers ask for.
+struct Counted {
+    bytes: Vec<u8>,
+    asked: u64,
+}
+
+impl crate::media::RangeFile for Counted {
+    fn len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        let from = self.bytes.get(offset as usize..offset as usize + buf.len()).ok_or(std::io::ErrorKind::UnexpectedEof)?;
+        buf.copy_from_slice(from);
+        self.asked += buf.len() as u64;
+        Ok(())
+    }
+}
+
+/// Describing a raw in a bucket from the ranges its header readers name fetches about the bytes they read: what
+/// they ask of the file itself, and no more than one read-ahead over it.
+#[test]
+fn a_planned_probe_fetches_about_what_its_readers_ask_for() {
+    let r = rig("planned-bytes");
+    let fixture = crate::files::tests::Fixture { dng: true, sony: true, ..Default::default() };
+    let raw = crate::files::tests::tiff_with_preview_strip(&jpeg(256, 172, 3), 3_000_000, fixture);
+    let mut local = Counted { bytes: raw.clone(), asked: 0 };
+    crate::files::planned_header_probe(&mut local, "a.dng").expect("described from its ranges").unwrap();
+    r.fake.put("shoot/a.dng", raw);
+    r.store.ranged_probe(&path("shoot/a.dng")).expect("described from its ranges").unwrap();
+    let fetched = r.fake.range_bytes();
+    assert!(fetched < local.asked + super::store::READ_AHEAD, "{fetched} bytes fetched for the {} its readers ask for", local.asked);
 }

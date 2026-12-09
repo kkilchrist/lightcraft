@@ -126,6 +126,12 @@ pub trait RangeFile: Send {
     }
     /// Fill `buf` from `offset`; an error if the range is not all there.
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> std::io::Result<()>;
+    /// Says that the ranges `start..end` are read next ([`Self::read_at`]), so a file that is fetched over a network
+    /// can ask for them together (an object in a bucket: just those bytes, several requests at once). Nothing is
+    /// handed back; a file on the local file system does nothing. An error is one the reads would have met.
+    fn prefetch(&mut self, _ranges: &[(u64, u64)]) -> std::io::Result<()> {
+        Ok(())
+    }
     /// The file's modification time as the catalog stores it ([`ProbeInfo::file_modified`]), when known.
     fn modified(&self) -> Option<String> {
         None

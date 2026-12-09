@@ -18,6 +18,7 @@ use super::object_store::{
     Connector, FileStamp, NoKeys, ObjectStore, ProfileConnector, default_connector, default_profile_connector, file_stamp, missing_keys,
 };
 use super::pending::{Claim, Item, ItemLock, Kept, PendingDir, Record, Staged};
+use super::spans::{Spans, joined, union};
 use super::{BUCKET_CANCELLED, BUCKET_NO_KEYS, BUCKET_OFFLINE, BUCKET_REMOTE, BucketRef, Location};
 use crate::activity::{Activity, Cancel, Unit};
 use crate::media::{ProbeInfo, RangeFile};
@@ -26,13 +27,31 @@ use crate::media::{ProbeInfo, RangeFile};
 /// meanwhile, so a grid of remote photos doesn't wait out one timeout per cell. The next request after it goes out.
 pub const OFFLINE_BACKOFF: Duration = Duration::from_secs(15);
 
-/// Ranged reads of an object not in the cache are made in aligned blocks of this size, kept for the life of the open
-/// file, so the many small reads of a header parser become a few requests.
-pub const BLOCK: u64 = 256 * 1024;
+/// Ranges to fetch of an object that lie at most this far apart are fetched in one request, the bytes between them
+/// included. Those bytes are paid for and thrown away, so the gap is small: on a 10 Mbit/s link 32 KiB take about as
+/// long as the quickest request does to be answered (some 30 ms), so joining never makes a read slower, and where
+/// downloaded bytes are billed it costs a few times the request it saves, at most (measured on S3: the ranges a Sony
+/// raw's readers name in one round are either under 1 KiB apart or over 80 KiB).
+pub const RANGE_MERGE_GAP: u64 = 32 * 1024;
+
+/// A read nobody announced ([`RangeFile::prefetch`]) asks for at least this much from where what it lacks begins (up
+/// to bytes already held, or the object's end), so the small reads of a parser that walks a header in order become a
+/// few requests instead of one each. It is the prefix the header readers start with (`files::PLAN_PREFIX`): the 4 KiB
+/// a preview reads first and the 64 KiB it reads next are one request. A read of this much or more, and every
+/// announced range, is fetched as it is.
+pub const READ_AHEAD: u64 = 64 * 1024;
+
+/// Ranged requests to one bucket at once, at most: the connections the client keeps open to a host
+/// (`lightcraft_bucket::ClientConfig::max_idle_per_host`), so none of them waits for a new connection to be set up.
+const RANGE_REQUESTS_AT_ONCE: usize = 8;
+
+/// Requests one open object makes at once for the ranges of a round ([`RangeFile::prefetch`]), at most: all the turns
+/// there are, which the objects read at once share.
+const ROUND_THREADS: usize = RANGE_REQUESTS_AT_ONCE;
 
 /// A ranged read in the background may fetch at most this share (in percent) of an object: past it the read fails
 /// with [`BUCKET_REMOTE`]. A reader that falls back to the whole file (an embedded preview the header can't locate)
-/// would otherwise download the original block by block.
+/// would otherwise download the original range by range.
 const BACKGROUND_SHARE_PCT: u64 = 75;
 
 /// Why a key no request may name is refused ([`lightcraft_bucket::valid_key`]).
@@ -237,6 +256,18 @@ struct Remote {
     down_until: Mutex<Option<Instant>>,
     /// The last request found the bucket unreachable (cleared by the next one that reaches it).
     unreachable: AtomicBool,
+    /// Ranged requests running now, and their turn ([`RANGE_REQUESTS_AT_ONCE`]).
+    range_slots: (Mutex<usize>, std::sync::Condvar),
+}
+
+/// One of a bucket's [`RANGE_REQUESTS_AT_ONCE`] turns, until dropped.
+struct RangeSlot<'a>(&'a Remote);
+
+impl Drop for RangeSlot<'_> {
+    fn drop(&mut self) {
+        *lock(&self.0.range_slots.0) -= 1;
+        self.0.range_slots.1.notify_one();
+    }
 }
 
 impl Remote {
@@ -248,7 +279,18 @@ impl Remote {
             unconfirmed: RwLock::new(std::collections::HashSet::new()),
             down_until: Mutex::new(None),
             unreachable: AtomicBool::new(false),
+            range_slots: (Mutex::new(0), std::sync::Condvar::new()),
         }
+    }
+
+    /// Wait for a turn to make a ranged request.
+    fn range_slot(&self) -> RangeSlot<'_> {
+        let mut n = lock(&self.range_slots.0);
+        while *n >= RANGE_REQUESTS_AT_ONCE {
+            n = self.range_slots.1.wait(n).unwrap_or_else(PoisonError::into_inner);
+        }
+        *n += 1;
+        RangeSlot(self)
     }
 
     fn known(&self, key: &str) -> Option<ObjectInfo> {
@@ -391,9 +433,9 @@ pub struct BucketStore {
     probed: Mutex<HashMap<String, ProbeInfo>>,
     /// The bytes of objects read in this session, by ranges and whole ([`BucketStore::bytes_read`]).
     read_bytes: AtomicU64,
-    /// The blocks read of the objects an add is reading, by catalog path, between its readers
+    /// The bytes read of the objects an add is reading, by catalog path, between its readers
     /// ([`BucketStore::share_ranges`]).
-    shared: Mutex<HashMap<String, SharedBlocks>>,
+    shared: Mutex<HashMap<String, SharedSpans>>,
     /// This computer's object index ([`super::objects`]): what earlier sessions learned of the objects.
     index: Arc<Mutex<super::objects::ObjectIndex>>,
     /// The paths whose kept entry turned out to be of an older version while they were being read, and was replaced
@@ -401,22 +443,22 @@ pub struct BucketStore {
     refreshed: Mutex<std::collections::HashSet<String>>,
 }
 
-/// The most bytes of blocks kept between the readers of objects being added ([`BucketStore::share_ranges`]).
+/// The most bytes kept between the readers of objects being added ([`BucketStore::share_ranges`]).
 pub const SHARED_RANGES_MAX: u64 = 512 << 20;
 
-/// How long blocks kept for an add stay when nothing let go of them (an add that never made its thumbnails).
+/// How long bytes kept for an add stay when nothing let go of them (an add that never made its thumbnails).
 const SHARED_RANGES_AGE: Duration = Duration::from_secs(600);
 
-/// One object's blocks between readers: of the version `etag`, by block number.
-struct SharedBlocks {
+/// One object's bytes between readers: of the version `etag`, by where they are in it.
+struct SharedSpans {
     etag: String,
-    blocks: HashMap<u64, Vec<u8>>,
+    spans: Spans,
     since: Instant,
 }
 
-impl SharedBlocks {
+impl SharedSpans {
     fn bytes(&self) -> u64 {
-        self.blocks.values().map(|b| b.len() as u64).sum()
+        self.spans.bytes()
     }
 }
 
@@ -1535,7 +1577,7 @@ impl BucketStore {
         let info = self.object(&remote, &l).map_err(|f| io(f.text(&remote.reference.display(&l.key))))?;
         let background = !super::downloads_allowed();
         // (what another reader of this add read already)
-        let blocks = self.take_shared(path, &info.etag);
+        let spans = self.take_shared(path, &info.etag);
         let recalled = remote.unconfirmed(&l.key);
         Ok(Box::new(BucketRange {
             store: self.clone(),
@@ -1543,7 +1585,7 @@ impl BucketStore {
             path: path.to_string(),
             location: l,
             info,
-            blocks,
+            spans,
             fetched: 0,
             requests: 0,
             background,
@@ -1615,19 +1657,19 @@ impl BucketStore {
         (whole.into_iter().map(|(_, p)| p).collect(), failed.into_iter().map(|(_, p, e)| (p, e)).collect())
     }
 
-    /// Keep the blocks read of each of `paths` between its readers, until [`Self::release_shared`]: an add describes
+    /// Keep the bytes read of each of `paths` between its readers, until [`Self::release_shared`]: an add describes
     /// an object and then makes its thumbnail from the same header and preview, each through its own open file, and
-    /// asks for no block twice. At most [`SHARED_RANGES_MAX`] bytes are kept in all (past it a later reader asks
+    /// asks for no byte twice. At most [`SHARED_RANGES_MAX`] bytes are kept in all (past it a later reader asks
     /// again), and what an add left behind goes after [`SHARED_RANGES_AGE`].
     pub fn share_ranges(&self, paths: &[String]) {
         let mut shared = lock(&self.shared);
         shared.retain(|_, e| e.since.elapsed() < SHARED_RANGES_AGE);
         for p in paths {
-            shared.entry(p.clone()).or_insert_with(|| SharedBlocks { etag: String::new(), blocks: HashMap::new(), since: Instant::now() });
+            shared.entry(p.clone()).or_insert_with(|| SharedSpans { etag: String::new(), spans: Spans::default(), since: Instant::now() });
         }
     }
 
-    /// Let go of the blocks kept for `paths` ([`Self::share_ranges`]).
+    /// Let go of the bytes kept for `paths` ([`Self::share_ranges`]).
     pub fn release_shared(&self, paths: &[String]) {
         let mut shared = lock(&self.shared);
         for p in paths {
@@ -1635,50 +1677,40 @@ impl BucketStore {
         }
     }
 
-    /// The bytes of blocks kept between readers now ([`Self::share_ranges`]).
+    /// The bytes kept between readers now ([`Self::share_ranges`]).
     pub fn shared_range_bytes(&self) -> u64 {
-        lock(&self.shared).values().map(SharedBlocks::bytes).sum()
+        lock(&self.shared).values().map(SharedSpans::bytes).sum()
     }
 
-    /// The blocks kept of `path` at version `etag`, for a reader that opens it (it gives them back when it closes).
-    fn take_shared(&self, path: &str, etag: &str) -> HashMap<u64, Vec<u8>> {
+    /// The bytes kept of `path` at version `etag`, for a reader that opens it (it gives them back when it closes).
+    fn take_shared(&self, path: &str, etag: &str) -> Spans {
         let mut shared = lock(&self.shared);
         match shared.get_mut(path) {
-            Some(e) if e.etag == etag => std::mem::take(&mut e.blocks),
-            // (another version's blocks are of no use to anyone now)
+            Some(e) if e.etag == etag => std::mem::take(&mut e.spans),
+            // (another version's bytes are of no use to anyone now)
             Some(e) => {
-                e.blocks.clear();
-                HashMap::new()
+                e.spans = Spans::default();
+                Spans::default()
             }
-            None => HashMap::new(),
+            None => Spans::default(),
         }
     }
 
-    /// A reader of `path` at version `etag` closes: its blocks are kept for the next one, while the path is shared and
+    /// A reader of `path` at version `etag` closes: its bytes are kept for the next one, while the path is shared and
     /// there is room.
-    fn give_shared(&self, path: &str, etag: &str, blocks: HashMap<u64, Vec<u8>>) {
-        if blocks.is_empty() {
+    fn give_shared(&self, path: &str, etag: &str, spans: Spans) {
+        if spans.is_empty() {
             return;
         }
         let mut shared = lock(&self.shared);
-        let kept: u64 = shared.values().map(SharedBlocks::bytes).sum();
+        let kept: u64 = shared.values().map(SharedSpans::bytes).sum();
         let Some(e) = shared.get_mut(path) else { return };
         if e.etag != etag {
-            e.blocks.clear();
+            e.spans = Spans::default();
             e.etag = etag.to_string();
         }
         let mut room = SHARED_RANGES_MAX.saturating_sub(kept);
-        for (i, block) in blocks {
-            if e.blocks.contains_key(&i) {
-                continue;
-            }
-            let n = block.len() as u64;
-            if n > room {
-                continue;
-            }
-            room -= n;
-            e.blocks.insert(i, block);
-        }
+        e.spans.absorb(spans, &mut room);
     }
 
     /// Drop the descriptions [`Self::probe_ahead`] kept for `paths` that no import took.
@@ -2169,6 +2201,7 @@ impl BucketStore {
     }
 
     fn get_range(&self, remote: &Remote, l: &Location, etag: &str, offset: u64, len: u64) -> Result<Vec<u8>, Failure> {
+        let _turn = remote.range_slot();
         let r =
             self.call(remote, |c| if etag.is_empty() { c.get_range(&l.key, offset, len) } else { c.get_range_if_match(&l.key, etag, offset, len) });
         if matches!(r, Err(Failure::Changed) | Err(Failure::Missing)) {
@@ -2202,9 +2235,13 @@ impl RangeFile for Leased {
     }
 }
 
-/// An object not in the cache, read in ranges: aligned [`BLOCK`]s fetched with `If-Match` on the ETag it was opened
-/// with (an object replaced meanwhile fails the read rather than mixing two versions), runs of missing blocks in one
-/// request each, and every block kept for the life of the open file.
+/// An object not in the cache, read in ranges, each fetched with `If-Match` on the ETag the object was opened with (an
+/// object replaced meanwhile fails the read rather than mixing two versions). What is fetched is kept for the life of
+/// the open file, so no byte is asked for twice.
+///
+/// The ranges a caller announces ([`RangeFile::prefetch`]) are fetched as they are, those at most
+/// [`RANGE_MERGE_GAP`] apart in one request, several requests at once. A read that was not announced fetches what it
+/// lacks, and at least [`READ_AHEAD`] from there.
 ///
 /// In the background the reads may fetch at most [`BACKGROUND_SHARE_PCT`] of the object. On an interactive thread a
 /// single read of half the object or more downloads the original into the cache instead and reads that.
@@ -2214,7 +2251,7 @@ struct BucketRange {
     path: String,
     location: Location,
     info: ObjectInfo,
-    blocks: HashMap<u64, Vec<u8>>,
+    spans: Spans,
     fetched: u64,
     requests: u64,
     background: bool,
@@ -2241,18 +2278,84 @@ impl BucketRange {
         false
     }
 
-    fn fetch_run(&mut self, first: u64, last: u64) -> std::io::Result<()> {
-        let start = first * BLOCK;
-        let end = ((last + 1) * BLOCK).min(self.info.size);
-        let len = end.saturating_sub(start);
-        if self.background && self.fetched.saturating_add(len).saturating_mul(100) > self.info.size.saturating_mul(BACKGROUND_SHARE_PCT) {
+    /// Whether fetching `more` bytes would take a background reader past its share of the object.
+    fn past_share(&self, more: u64) -> bool {
+        self.background && self.fetched.saturating_add(more).saturating_mul(100) > self.info.size.saturating_mul(BACKGROUND_SHARE_PCT)
+    }
+
+    /// Whether a read of `len` bytes is one an interactive thread downloads the whole original for.
+    fn wants_whole(&self, len: u64) -> bool {
+        !self.background && len.saturating_mul(2) >= self.info.size
+    }
+
+    /// Fetch `pieces` (ranges `start..end` in order, apart, none held), one request each, and hold them. The first
+    /// request for an object not confirmed yet goes alone (it may find the object changed, [`Self::refresh`]); the
+    /// rest run [`ROUND_THREADS`] at once. What arrived is held and counted even when another piece failed; the error
+    /// is that of the first piece that did.
+    fn fetch(&mut self, pieces: &[(u64, u64)]) -> std::io::Result<()> {
+        let total: u64 = pieces.iter().map(|(s, e)| e - s).sum();
+        if self.past_share(total) {
             return Err(std::io::Error::other(BUCKET_REMOTE));
         }
-        let mut got = self.store.get_range(&self.remote, &self.location, &self.info.etag, start, len);
-        if matches!(got, Err(Failure::Changed)) && self.recalled && self.blocks.is_empty() && self.refresh() {
-            got = self.store.get_range(&self.remote, &self.location, &self.info.etag, start, len);
+        let mut rest = pieces;
+        if let Some((&(start, end), more)) = pieces.split_first()
+            && (self.recalled || more.is_empty())
+        {
+            let len = end - start;
+            let mut got = self.store.get_range(&self.remote, &self.location, &self.info.etag, start, len);
+            if matches!(got, Err(Failure::Changed)) && self.recalled && self.spans.is_empty() && self.refresh() {
+                got = self.store.get_range(&self.remote, &self.location, &self.info.etag, start, len);
+            }
+            self.recalled = false;
+            self.hold(start, len, got)?;
+            rest = more;
         }
-        self.recalled = false;
+        if rest.is_empty() {
+            return Ok(());
+        }
+        let results: Vec<Mutex<Option<Result<Vec<u8>, Failure>>>> = rest.iter().map(|_| Mutex::new(None)).collect();
+        {
+            let (store, remote, location, etag) = (&self.store, &self.remote, &self.location, self.info.etag.as_str());
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let failed = AtomicBool::new(false);
+            let work = || {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let (Some(&(start, end)), Some(slot)) = (rest.get(i), results.get(i)) else { break };
+                    if failed.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let got = store.get_range(remote, location, etag, start, end - start);
+                    if got.is_err() {
+                        failed.store(true, Ordering::Relaxed);
+                    }
+                    *lock(slot) = Some(got);
+                }
+            };
+            // (the other threads' requests are counted under this thread's label)
+            let label = LABEL.with(|l| l.borrow().clone());
+            std::thread::scope(|sc| {
+                for _ in 1..ROUND_THREADS.min(rest.len()) {
+                    sc.spawn(|| match &label {
+                        Some(label) => store.labelled(label, work),
+                        None => work(),
+                    });
+                }
+                work();
+            });
+        }
+        let mut first_error = None;
+        for (&(start, end), slot) in rest.iter().zip(results) {
+            let Some(got) = slot.into_inner().unwrap_or_else(PoisonError::into_inner) else { continue };
+            if let Err(e) = self.hold(start, end - start, got) {
+                first_error.get_or_insert(e);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    /// Hold and count what a request for `len` bytes from `start` answered, or word its failure.
+    fn hold(&mut self, start: u64, len: u64, got: Result<Vec<u8>, Failure>) -> std::io::Result<()> {
         let data = got.map_err(|f| std::io::Error::other(f.text(&self.remote.reference.display(&self.location.key))))?;
         if data.len() as u64 != len {
             return Err(std::io::Error::other(format!("{}: short range ({} of {len} bytes)", self.path, data.len())));
@@ -2262,9 +2365,7 @@ impl BucketRange {
         if let Some(s) = &self.sink {
             s.fetch_add(len, Ordering::Relaxed);
         }
-        for (i, chunk) in data.chunks(BLOCK as usize).enumerate() {
-            self.blocks.insert(first + i as u64, chunk.to_vec());
-        }
+        self.spans.insert(start, data);
         Ok(())
     }
 }
@@ -2272,6 +2373,19 @@ impl BucketRange {
 impl RangeFile for BucketRange {
     fn len(&self) -> u64 {
         self.info.size
+    }
+
+    fn prefetch(&mut self, ranges: &[(u64, u64)]) -> std::io::Result<()> {
+        // (a cached file reads itself; a range the read downloads the whole original for is left to that read, and
+        // so is the rest of its round: they are read from the download)
+        if self.local.is_some() || ranges.iter().any(|(s, e)| self.wants_whole(e.saturating_sub(*s))) {
+            return Ok(());
+        }
+        let lacking: Vec<(u64, u64)> = union(ranges, self.info.size).into_iter().flat_map(|(s, e)| self.spans.missing(s, e)).collect();
+        if lacking.is_empty() {
+            return Ok(());
+        }
+        self.fetch(&joined(lacking, RANGE_MERGE_GAP))
     }
 
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
@@ -2285,7 +2399,7 @@ impl RangeFile for BucketRange {
             .checked_add(buf.len() as u64)
             .filter(|e| *e <= self.info.size)
             .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))?;
-        if !self.background && (buf.len() as u64).saturating_mul(2) >= self.info.size {
+        if self.wants_whole(buf.len() as u64) {
             // most of the object at once: the original, downloaded into the cache (with its activity row)
             let (file, lease) = self.store.fetch(&self.path).map_err(std::io::Error::other)?;
             let inner = crate::files::fs_range_opener()(&file.to_string_lossy())?;
@@ -2294,38 +2408,21 @@ impl RangeFile for BucketRange {
             self.local = Some(local);
             return r;
         }
-        let (first, last) = (offset / BLOCK, (end - 1) / BLOCK);
-        let mut b = first;
-        while b <= last {
-            if self.blocks.contains_key(&b) {
-                b += 1;
-                continue;
+        let mut pieces = joined(self.spans.missing(offset, end), RANGE_MERGE_GAP);
+        if !pieces.is_empty() {
+            let exact = pieces.clone();
+            // (nobody said what comes next: more is asked for than a small read lacks, up to what is held already)
+            if let Some(last) = pieces.last_mut()
+                && last.1 == end
+            {
+                let stop = self.spans.next_start(end).unwrap_or(self.info.size).min(self.info.size);
+                last.1 = end.max(last.0.saturating_add(READ_AHEAD).min(stop));
             }
-            let mut run_end = b;
-            while run_end < last && !self.blocks.contains_key(&(run_end + 1)) {
-                run_end += 1;
-            }
-            self.fetch_run(b, run_end)?;
-            b = run_end + 1;
+            // (in the background, when the extra would take the reads past their share, only what is lacking)
+            let ahead: u64 = pieces.iter().map(|(s, e)| e - s).sum();
+            self.fetch(if self.past_share(ahead) { &exact } else { &pieces })?;
         }
-        let mut at = offset;
-        let mut out = 0usize;
-        while at < end {
-            let block = at / BLOCK;
-            let within = (at - block * BLOCK) as usize;
-            let data = self.blocks.get(&block).ok_or_else(|| std::io::Error::other("block missing"))?;
-            let take = (data.len().saturating_sub(within)).min(buf.len() - out);
-            if take == 0 {
-                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
-            }
-            let (Some(dst), Some(src)) = (buf.get_mut(out..out + take), data.get(within..within + take)) else {
-                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
-            };
-            dst.copy_from_slice(src);
-            out += take;
-            at += take as u64;
-        }
-        Ok(())
+        if self.spans.read(offset, buf) { Ok(()) } else { Err(std::io::Error::other("range missing")) }
     }
 
     fn modified(&self) -> Option<String> {
@@ -2335,7 +2432,7 @@ impl RangeFile for BucketRange {
 
 impl Drop for BucketRange {
     fn drop(&mut self) {
-        self.store.give_shared(&self.path, &self.info.etag, std::mem::take(&mut self.blocks));
+        self.store.give_shared(&self.path, &self.info.etag, std::mem::take(&mut self.spans));
         let mut ranged = lock(&self.store.ranged);
         let t = ranged.entry(self.label.clone()).or_default();
         t.opens += 1;
