@@ -10,7 +10,7 @@ use lightcraft_pipeline::finish::{FinishParams, FinishParamsInput, MASK_TERMS, m
 use lightcraft_pipeline::geometry::SampleMode;
 use lightcraft_pipeline::local::plane_at;
 use lightcraft_pipeline::nrc_joint::JointNoise;
-use lightcraft_pipeline::{Plan, RenderRequest, Rendered, SourceInfo, local};
+use lightcraft_pipeline::{DeepImage, DeepSamples, Plan, RenderRequest, Rendered, SourceInfo, local};
 use lightcraft_raster::resample::Filter;
 use lightcraft_raster::{Histogram, Plane, Rgb32f, Rgba8};
 
@@ -685,11 +685,23 @@ pub struct DisplayFrame {
     pub height: usize,
 }
 
-/// What a render produced: pixels in host memory, or (asked for with `display` and possible) a
+/// What a render produced: pixels in host memory, or (asked for with a window target and possible) a
 /// texture on the window's device plus the histogram.
 pub enum Output {
     Image(Rendered),
     Display { frame: DisplayFrame, histogram: Histogram },
+}
+
+pub(crate) enum Target {
+    Host,
+    Window,
+    Hdr,
+}
+
+// Keep the public Output exhaustive for display clients. Only try_render_hdr requests Hdr.
+pub(crate) enum Product {
+    Standard(Output),
+    Hdr(DeepImage),
 }
 
 /// Whether a render of this plan can end in a texture instead of a readback: the device is the
@@ -700,11 +712,11 @@ fn can_display(gpu: &Gpu, plan: &Plan<'_>, req: &RenderRequest) -> bool {
     gpu.window && req.overlay == lightcraft_pipeline::Overlay::None && plan.keep.is_none() && plan.w <= max && plan.h <= max && plan.w * plan.h > 0
 }
 
-/// Render on `gpu`, reusing `stages` (if given); with `display`, into a texture when
+/// Render on `gpu`, reusing `stages` (if given); with a window target, into a texture when
 /// [`can_display`]. `None` (or a result the caller discards) when the render failed: the reason is
 /// recorded with [`crate::ctx::fail`].
 #[allow(clippy::too_many_arguments)]
-pub fn render(
+pub(crate) fn render(
     gpu: &Gpu,
     src: &Arc<Rgb32f>,
     info: &SourceInfo,
@@ -712,8 +724,8 @@ pub fn render(
     req: &RenderRequest,
     stages: Option<&GpuStages>,
     fault: Option<crate::Fault>,
-    display: bool,
-) -> Option<Output> {
+    target: Target,
+) -> Option<Product> {
     let _in_flight = InFlight::new();
     let mut t = profiling().then(std::time::Instant::now);
     // Each stage is submitted on its own; under `LIGHTCRAFT_PROFILE` also waited for, so the
@@ -878,12 +890,12 @@ pub fn render(
         );
     }
     if deep {
-        let rendered = read_deep(&mut cx, &out, &plan, req);
+        let rendered = read_deep(&mut cx, &out, &plan, req, matches!(target, Target::Hdr));
         lap("finish + readback (deep)", &mut t, &mut cx);
-        return rendered.map(Output::Image);
+        return rendered;
     }
-    if display && can_display(gpu, &plan, req) {
-        return to_texture(&mut cx, &out, w, h).map(|(frame, histogram)| Output::Display { frame, histogram });
+    if matches!(target, Target::Window) && can_display(gpu, &plan, req) {
+        return to_texture(&mut cx, &out, w, h).map(|(frame, histogram)| Product::Standard(Output::Display { frame, histogram }));
     }
     // the alpha a mask overlay shows: copied out before the readback below submits
     let overlay_mask = req.overlay.mask(s).map(|m| {
@@ -961,13 +973,12 @@ pub fn render(
     if let Some(k) = plan.keep {
         image = image.crop(k.x, k.y, k.w, k.h);
     }
-    Some(Output::Image(Rendered { image, histogram, deep: None }))
+    Some(Product::Standard(Output::Image(Rendered { image, histogram, deep: None })))
 }
 
 /// The finished float output `out` (three words per pixel) read back as the CPU's float render
 /// returns it, with the same checks as an 8-bit readback: every pixel written, not entirely black.
-fn read_deep(cx: &mut Cx<'_>, out: &Buf, plan: &Plan<'_>, req: &RenderRequest) -> Option<Rendered> {
-    use lightcraft_pipeline::{DeepImage, DeepSamples};
+fn read_deep(cx: &mut Cx<'_>, out: &Buf, plan: &Plan<'_>, req: &RenderRequest, hdr_only: bool) -> Option<Product> {
     let (w, h) = (plan.w, plan.h);
     let n = w * h;
     let words: Vec<u32> = cx.read(out, 3 * n);
@@ -985,13 +996,33 @@ fn read_deep(cx: &mut Cx<'_>, out: &Buf, plan: &Plan<'_>, req: &RenderRequest) -
         Some(k) => deep.crop(k.x, k.y, k.w, k.h),
         None => deep,
     };
-    let image = deep.to_rgba8();
-    let histogram = Histogram::of_srgb8(&image);
-    if n >= 4096 && [&histogram.r, &histogram.g, &histogram.b].iter().all(|c| c.first() == Some(&histogram.total)) {
+    if n >= 4096 && sampled_black(&deep) {
         fail(FailKind::Blank, "the GPU result is entirely black; rendering it on the CPU to be sure".into());
         return None;
     }
-    Some(Rendered { image, histogram, deep: Some(deep) })
+    if hdr_only {
+        return Some(Product::Hdr(deep));
+    }
+    let image = deep.to_rgba8();
+    let histogram = Histogram::of_srgb8(&image);
+    Some(Product::Standard(Output::Image(Rendered { image, histogram, deep: Some(deep) })))
+}
+
+// Reproduce DeepImage::to_rgba8 followed by the Histogram::of_srgb8 sample grid on the
+// *cropped* result. Stop at the first nonzero code. A positive float can still round to black.
+fn sampled_black(deep: &DeepImage) -> bool {
+    let DeepSamples::F32(v) = &deep.samples else { return true };
+    let step = (((deep.width * deep.height) as f64 / 1_000_000.).sqrt().ceil() as usize).max(1);
+    let trc = deep.space.trc();
+    for y in (0..deep.height).step_by(step) {
+        for x in (0..deep.width).step_by(step) {
+            let i = (y * deep.width + x) * 3;
+            if v[i..i + 3].iter().any(|&value| (trc.encode(value) * 255. + 0.5) as u8 != 0) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// The finished output `out` (`w × h` packed RGBA8) as a texture on the device, with its
@@ -1759,6 +1790,18 @@ fn masks(cx: &mut Cx<'_>, lin: &Buf, prep: &Prep, plan: &Plan<'_>, host: &mut Ho
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hdr_blank_detection_matches_the_display_companion() {
+        // More than a megapixel, so the histogram skips alternate samples.
+        for (x, signal) in [(0, 1e-7), (1, 1.), (2, 1.)] {
+            let mut v = vec![0.; 1001 * 1000 * 3];
+            v[x * 3 + 2] = signal;
+            let deep = DeepImage { width: 1001, height: 1000, space: lightcraft_pipeline::OutputSpace::Rec2020, samples: DeepSamples::F32(v) };
+            let h = Histogram::of_srgb8(&deep.to_rgba8());
+            assert_eq!(sampled_black(&deep), [h.r, h.g, h.b].iter().all(|c| c.first() == Some(&h.total)));
+        }
+    }
 
     /// Two exports side by side: each band plan leaves room for the other render, so the two together
     /// stay within the free memory they both measured.

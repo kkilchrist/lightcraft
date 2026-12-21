@@ -641,10 +641,10 @@ pub fn try_render(
 ) -> Result<Rendered, Fallback> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        match run(src, info, s, req, stages, false)? {
-            render::Output::Image(r) => Ok(r),
+        match run(src, info, s, req, stages, render::Target::Host)? {
+            render::Product::Standard(Output::Image(r)) => Ok(r),
             // (not asked for)
-            render::Output::Display { .. } => Err(Fallback::NotTried),
+            _ => Err(Fallback::NotTried),
         }
     }
     #[cfg(target_arch = "wasm32")]
@@ -654,12 +654,36 @@ pub fn try_render(
     }
 }
 
+/// Render just the scene's float HDR output, without allocating a display companion or histogram.
+/// The same readback and blank-output checks apply as in [`try_render`]. As there, callers must
+/// fall back to the CPU on error. Only [`lightcraft_pipeline::OutputDepth::F32Hdr`] is supported.
+pub fn try_render_hdr(
+    src: &Arc<Rgb32f>,
+    info: &SourceInfo,
+    s: &DevelopSettings,
+    req: &RenderRequest,
+    stages: Option<&StageCache>,
+) -> Result<lightcraft_pipeline::DeepImage, Fallback> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if req.depth == lightcraft_pipeline::OutputDepth::F32Hdr
+        && let render::Product::Hdr(deep) = run(src, info, s, req, stages, render::Target::Hdr)?
+    {
+        return Ok(deep);
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (src, info, s, req, stages);
+    Err(Fallback::NotTried)
+}
+
 /// [`render`] for the window: when the device is the window's ([`adopt_window_device`]) and the
 /// render allows it, the result stays on the device as a texture to draw ([`Output::Display`]);
 /// otherwise pixels as from [`render`]. `None`: render on the CPU instead.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn render_display(src: &Arc<Rgb32f>, info: &SourceInfo, s: &DevelopSettings, req: &RenderRequest, stages: Option<&StageCache>) -> Option<Output> {
-    run(src, info, s, req, stages, true).ok()
+    match run(src, info, s, req, stages, render::Target::Window).ok()? {
+        render::Product::Standard(out) => Some(out),
+        render::Product::Hdr(_) => None,
+    }
 }
 
 /// Whether renders run on the window's device (and so can be handed over as textures).
@@ -746,8 +770,8 @@ fn run(
     s: &DevelopSettings,
     req: &RenderRequest,
     stages: Option<&StageCache>,
-    display: bool,
-) -> Result<Output, Fallback> {
+    target: render::Target,
+) -> Result<render::Product, Fallback> {
     {
         // sections switched off with their eye render as if at their defaults (issue #316)
         let effective = s.effective();
@@ -772,7 +796,7 @@ fn run(
         let (r, scoped) = {
             let _scope = ctx::RenderScope::new(gpu);
             let errors = ctx::ErrorScopes::push(gpu);
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render::render(gpu, src, info, s, req, ext.as_deref(), fault, display)));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render::render(gpu, src, info, s, req, ext.as_deref(), fault, target)));
             (r, errors.pop())
         };
         // An error the device raised explains the readback failures that follow it; a buffer
@@ -793,8 +817,9 @@ fn run(
                     e.clear();
                 }
                 let what = match &r {
-                    Some(Output::Image(r)) => format!("{}×{}", r.image.width, r.image.height),
-                    Some(Output::Display { frame, .. }) => format!("{}×{}", frame.width, frame.height),
+                    Some(render::Product::Hdr(d)) => format!("{}×{}", d.width, d.height),
+                    Some(render::Product::Standard(Output::Image(r))) => format!("{}×{}", r.image.width, r.image.height),
+                    Some(render::Product::Standard(Output::Display { frame, .. })) => format!("{}×{}", frame.width, frame.height),
                     None => "GPU render".into(),
                 };
                 let reason = match f.kind {

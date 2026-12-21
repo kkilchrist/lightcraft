@@ -1424,6 +1424,30 @@ fn check_hdr(name: &str, src: &Arc<Rgb32f>, info: &SourceInfo, s: &DevelopSettin
     assert_eq!(cpu.histogram.total, gpu.histogram.total, "{name}");
 }
 
+#[test]
+fn hdr_export_without_a_display_companion_preserves_the_float_samples() {
+    if !gpu() {
+        return;
+    }
+    use lightcraft_pipeline::{DeepSamples, OutputDepth, OutputSpace, PixelWindow};
+    let src = scene(1, 900, 600);
+    let info = SourceInfo::default();
+    let mut s = DevelopSettings::default();
+    s.hdr.enabled = true;
+    s.light.exposure = 1.5;
+    let req = RenderRequest {
+        depth: OutputDepth::F32Hdr,
+        space: OutputSpace::Rec2020,
+        window: Some(PixelWindow { x: 0, y: 175, w: 900, h: 256 }),
+        ..RenderRequest::exact(900, 600)
+    };
+    let full = lightcraft_gpu::try_render(&src, &info, &s, &req, None).expect("GPU image").deep.expect("HDR image");
+    let hdr = lightcraft_gpu::try_render_hdr(&src, &info, &s, &req, None).expect("GPU export");
+    assert_eq!((full.width, full.height, full.space), (hdr.width, hdr.height, hdr.space));
+    let (DeepSamples::F32(a), DeepSamples::F32(b)) = (full.samples, hdr.samples) else { panic!("expected float HDR") };
+    assert!(a == b, "dropping the display companion must leave the samples unchanged");
+}
+
 /// The float HDR render matches the CPU's on every process, through every stage with an HDR rule:
 /// tone map and highlight desaturation to the peak, V4's operators, vignette, gamut map, curves
 /// above SDR white, grain and LUT profiles.
