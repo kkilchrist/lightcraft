@@ -22,8 +22,19 @@ use crate::params::{DEEP_WRITTEN, Present, finish_block};
 #[derive(Default)]
 pub struct GpuStages {
     entries: Mutex<Vec<Entry>>,
+    window_noise: Mutex<Option<WindowNoise>>,
     /// The uploaded source (a view renders one photo at several sizes).
     source: Mutex<Option<(Arc<Rgb32f>, Arc<Buf>)>>,
+}
+
+// A sequence of windows samples the same whole-frame tiles even when each strip's
+// sampled image, planes and linear stage are discarded. Do not pin the source pixels.
+struct WindowNoise {
+    source: std::sync::Weak<Rgb32f>,
+    full: (lightcraft_pipeline::geometry::Frame, usize, usize),
+    wb: Option<[[f32; 3]; 3]>,
+    luminance: Option<local::NrLum>,
+    model: JointNoise,
 }
 
 const CAPACITY: usize = 2;
@@ -118,10 +129,48 @@ impl GpuStages {
         total
     }
 
-    /// Drop everything (e.g. when memory is needed).
-    pub fn clear(&self) {
+    /// Release the device buffers after drawing a strip, keeping only the noise fit for
+    /// the next strip. The fit holds a weak reference to the source.
+    pub fn release_window(&self) {
         self.lock().clear();
         *self.source.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Drop everything (e.g. when memory is needed).
+    pub fn clear(&self) {
+        self.release_window();
+        *self.window_noise.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn window_model(&self, src: &Arc<Rgb32f>, info: &SourceInfo, plan: &Plan<'_>, fit: impl FnOnce() -> Option<JointNoise>) -> Option<JointNoise> {
+        // Whole images can measure noise directly on the device. Local tone also depends
+        // on the camera's gain table. Leave those on their existing path.
+        let s = &*plan.settings;
+        if (plan.w, plan.h) == (plan.full.1, plan.full.2) || lightcraft_pipeline::local_tone::enabled(info, s) {
+            return fit();
+        }
+        if !local::joint_colour_nr(s) || local::nrc_params(s, plan.detail_scale).is_none() {
+            return None;
+        }
+
+        // Match colour_noise's actual inputs. Only white balance and luminance NR
+        // change the sampled tiles before the fit. Colour NR applies its tolerance later.
+        let wb = local::wb_matrix_for(info, s);
+        let luminance = local::nr_params(s, plan.detail_scale).0;
+        let source = Arc::downgrade(src);
+        let lock = || self.window_noise.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = lock().as_ref()
+            && hit.source.ptr_eq(&source)
+            && hit.full == plan.full
+            && hit.wb == wb
+            && hit.luminance == luminance
+        {
+            return Some(hit.model);
+        }
+
+        let model = fit()?;
+        *lock() = Some(WindowNoise { source, full: plan.full.clone(), wb, luminance, model });
+        Some(model)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -792,7 +841,12 @@ pub(crate) fn render(
         Some((_, b)) => b,
         None => {
             if colour_noise.is_none() {
-                colour_noise = lightcraft_pipeline::colour_noise(src, info, &plan).map(|n| (plan.noise_key, n));
+                let fit = || lightcraft_pipeline::colour_noise(src, info, &plan);
+                colour_noise = match stages {
+                    Some(c) => c.window_model(src, info, &plan, fit),
+                    None => fit(),
+                }
+                .map(|n| (plan.noise_key, n));
             }
             Arc::new(linear(&mut cx, &sampled, info, &plan, &mut host, colour_noise.as_ref().map(|c| &c.1)))
         }
@@ -1801,6 +1855,39 @@ mod tests {
             let h = Histogram::of_srgb8(&deep.to_rgba8());
             assert_eq!(sampled_black(&deep), [h.r, h.g, h.b].iter().all(|c| c.first() == Some(&h.total)));
         }
+    }
+
+    #[test]
+    fn adjacent_windows_reuse_only_the_same_frame_fit() {
+        use lightcraft_pipeline::{PixelWindow, plan};
+        let src = Arc::new(Rgb32f::new(400, 1000));
+        let info = SourceInfo::default();
+        let mut settings = DevelopSettings::default();
+        settings.detail.nr_color = 25.;
+        let stages = GpuStages::default();
+        let calls = std::cell::Cell::new(0);
+        let render_window = |source: &Arc<Rgb32f>, y, settings: &DevelopSettings| {
+            let mut req = RenderRequest::exact(400, 1000);
+            req.window = Some(PixelWindow { x: 0, y, w: 400, h: 120 });
+            let p = plan(source, &info, settings, &req);
+            let model = stages.window_model(source, &info, &p, || {
+                calls.set(calls.get() + 1);
+                lightcraft_pipeline::colour_noise(source, &info, &p)
+            });
+            assert!(model.is_some());
+            stages.release_window();
+        };
+        render_window(&src, 0, &settings);
+        render_window(&src, 400, &settings);
+        assert_eq!(calls.get(), 1);
+        settings.detail.nr_luminance = 60.;
+        render_window(&src, 400, &settings);
+        assert_eq!(calls.get(), 2);
+        stages.clear();
+        render_window(&src, 400, &settings);
+        assert_eq!(calls.get(), 3);
+        render_window(&Arc::new((*src).clone()), 400, &settings);
+        assert_eq!(calls.get(), 4);
     }
 
     /// Two exports side by side: each band plan leaves room for the other render, so the two together
