@@ -54,6 +54,7 @@ lightcraft-faces = { path = "crates/faces" }
 lightcraft-sysmem = { path = "crates/sysmem" }
 lightcraft-wincolor = { path = "crates/wincolor" }
 lightcraft-color = { path = "crates/color" }
+lightcraft-filmsim = { path = "crates/filmsim" }
 lightcraft-raster = { path = "crates/raster" }
 # TIFF/IFD: the shared reader and writer (moved from crates/tiff; craft-libs#783).
 craft-tiff = { git = "https://github.com/storytold/craft-libs", rev = "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39" }
@@ -196,6 +197,7 @@ opt-level = "s"
 lightcraft-pipeline = { opt-level = 3 }
 lightcraft-raster = { opt-level = 3 }
 lightcraft-color = { opt-level = 3 }
+lightcraft-filmsim = { opt-level = 3 }
 lightcraft-develop = { opt-level = 3 }
 lightcraft-geom = { opt-level = 3 }
 lightcraft-raw = { opt-level = 3 }

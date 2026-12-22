@@ -24,6 +24,23 @@ Foundation project licensed under the Apache License 2.0, and from the CIE 1931 
 functions it ships (CIE, CC-BY-4.0). The matrices were fitted by the LightCraft contributors
 (2026) with tools/spectral_camera_table.py. See assets/ATTRIBUTION.md.
 
+crates/filmsim/src/cie_table.rs (lightcraft-filmsim) holds the CIE 1931 2° colour-matching functions as
+shipped in rawtoaces-data (CIE, CC-BY-4.0) and the CIE daylight basis functions S0, S1, S2 (CIE 15:2004)
+as shipped in colour-science (BSD-3-Clause), generated with tools/film_cie_table.py. See
+assets/ATTRIBUTION.md.
+
+crates/filmsim/src/training_table.rs (lightcraft-filmsim) holds the 190 measured surface reflectances of
+rawtoaces-data (https://github.com/AcademySoftwareFoundation/rawtoaces-data, v1.1.0, training data),
+an Academy Software Foundation project licensed under the Apache License 2.0, generated with
+tools/film_training_table.py. The lab-scan colour correction is fitted to them. See
+assets/ATTRIBUTION.md.
+
+assets/film/spektrafilm/ holds film and print-paper stock profiles from spektrafilm by Andrea Volpato
+(https://github.com/andreavolpato/spektrafilm), unmodified, licensed under CC BY-SA 4.0 (see
+assets/film/spektrafilm/SPEKTRAFILM_LICENSE.txt). They are compiled into lightcraft-filmsim. This licence
+covers those data only; LightCraft's own code, including its film model, is MIT OR Apache-2.0 and
+uses no spektrafilm code.
+
 crates/inpaint (lightcraft-inpaint) ports the inpainting (PatchMatch completion) and Poisson membrane
 fill code of PhotoCraft (https://github.com/storytold/photocraft, crates/algo/src/inpaint.rs and
 poisson.rs), Copyright the PhotoCraft contributors, licensed under the MIT License or the Apache

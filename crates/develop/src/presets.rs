@@ -37,6 +37,7 @@ pub enum SettingsGroup {
     Effects,
     Vignette,
     Grain,
+    Film,
     Detail,
     Optics,
     Geometry,
@@ -49,7 +50,7 @@ pub enum SettingsGroup {
 }
 
 impl SettingsGroup {
-    pub const ALL: [SettingsGroup; 20] = [
+    pub const ALL: [SettingsGroup; 21] = [
         SettingsGroup::Profile,
         SettingsGroup::Treatment,
         SettingsGroup::WhiteBalance,
@@ -61,6 +62,7 @@ impl SettingsGroup {
         SettingsGroup::Effects,
         SettingsGroup::Vignette,
         SettingsGroup::Grain,
+        SettingsGroup::Film,
         SettingsGroup::Detail,
         SettingsGroup::Optics,
         SettingsGroup::Geometry,
@@ -93,6 +95,7 @@ impl SettingsGroup {
             SettingsGroup::Effects => "Effects",
             SettingsGroup::Vignette => "Vignette",
             SettingsGroup::Grain => "Grain",
+            SettingsGroup::Film => "Film Simulation",
             SettingsGroup::Detail => "Detail",
             SettingsGroup::Optics => "Optics",
             SettingsGroup::Geometry => "Geometry",
@@ -119,6 +122,7 @@ impl SettingsGroup {
             SettingsGroup::Effects => &["effects"],
             SettingsGroup::Vignette => &["vignette"],
             SettingsGroup::Grain => &["grain"],
+            SettingsGroup::Film => &["film"],
             SettingsGroup::Detail => &["detail", "enhance"],
             SettingsGroup::Optics => &["optics"],
             SettingsGroup::Geometry => &["geometry"],
@@ -140,6 +144,10 @@ pub fn extract_groups(s: &DevelopSettings, groups: &[SettingsGroup]) -> Value {
         for k in g.keys() {
             if let Some(v) = full.get(*k) {
                 out.insert((*k).to_string(), v.clone());
+            } else if *k == "film" {
+                // film is omitted from the JSON while default: copy that default explicitly, so pasting the Film
+                // group onto a photo with film on turns it off
+                out.insert((*k).to_string(), serde_json::to_value(crate::Film::default()).unwrap_or(Value::Null));
             }
         }
     }
@@ -187,6 +195,9 @@ fn blend_base(s: &DevelopSettings) -> Value {
     let mut v = s.to_json_for_merge();
     if let (Some(o), Ok(hdr)) = (v.as_object_mut(), serde_json::to_value(s.hdr)) {
         o.entry("hdr").or_insert(hdr);
+    }
+    if let (Some(o), Ok(film)) = (v.as_object_mut(), serde_json::to_value(&s.film)) {
+        o.entry("film").or_insert(film);
     }
     v
 }

@@ -777,7 +777,8 @@ fn run(
         let effective = s.effective();
         let s: &DevelopSettings = &effective;
         let device_proof = req.proof.is_some_and(|p| lightcraft_pipeline::proof_profile(p.profile).is_some());
-        if !enabled() || !handles(req.depth, device_proof, req.overlay) {
+        // film simulation has no GPU stage yet: the CPU renders it
+        if !enabled() || !handles(req.depth, device_proof, req.overlay) || lightcraft_pipeline::finish::film_look(s).is_some() {
             return Err(Fallback::NotTried);
         }
         let s = &*lightcraft_pipeline::settings_for(s, req);

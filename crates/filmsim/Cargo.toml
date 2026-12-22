@@ -1,0 +1,14 @@
+[package]
+name = "lightcraft-filmsim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "LightCraft film simulation: spectral film, print and scan model fed by measured film-stock data (L1)"
+
+[lints]
+workspace = true
+
+[dependencies]
+lightcraft-color = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

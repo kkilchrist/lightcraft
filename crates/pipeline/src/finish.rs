@@ -255,6 +255,10 @@ pub fn mask_terms(j: &LocalAdjustments) -> [f32; MASK_TERMS] {
 pub struct FinishParams {
     /// A LUT profile and its amount (0..2), applied to the display-encoded colour.
     pub lut: Option<(std::sync::Arc<crate::lut::Lut3d>, f32)>,
+    /// Film simulation ([`film_look`]): replaces the tone map (CPU only; the GPU path declines film renders).
+    pub film: Option<lightcraft_filmsim::Look>,
+    /// Where the film's grain starts (the Grain panel's seed).
+    pub film_seed: u32,
     pub tone: ToneMap,
     /// Process V4's calibrated Contrast and Blacks on the camera-look path, applied after
     /// the tone map (`None`: another process or path, or both at 0; see [`crate::light_v3`]).
@@ -343,13 +347,19 @@ impl FinishParams {
             && out_to_norm.0.iter().all(|v| v.is_finite());
         let grain = if effects && finite_frame { GrainModel::new(s, px_per_long, draft) } else { None };
         let calibration = s.section_enabled("calibration");
-        let peak = s.hdr.peak();
+        let film = film_look(s);
+        // the film look is display-referred (the paper or slide base is white): an HDR render of it peaks at SDR
+        // white, so the output-space conversion and gamut map below can't carry it past 1
+        let peak = if film.is_some() { 1.0 } else { s.hdr.peak() };
         FinishParams {
             peak,
             calib: if calibration { crate::colorops::calibration_matrix(&s.calibration) } else { None },
             shadow_tint: if calibration { (s.calibration.shadows_tint / 100.0) as f32 } else { 0.0 },
             tone: base_tone(s, info, peak),
-            light: crate::light_v3::LightOps::new(s, info),
+            // (a film look applies Contrast and Blacks to its scan or print itself)
+            light: if film.is_some() { None } else { crate::light_v3::LightOps::new(s, info) },
+            film,
+            film_seed: s.grain.seed,
             lut: crate::lut::get(&s.profile.id).map(|l| (l, (s.profile.amount / 100.0).clamp(0.0, 2.0) as f32)),
             ops: ColorOps::new(s),
             curves: curve_luts(&s.curve),
@@ -473,6 +483,35 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
     }
 }
 
+/// The film look `s` asks for: `None` while film simulation is off, its section's eye is off, or its stock or paper
+/// is not one that ships (a hand-edited file) — then the photo renders without film rather than failing.
+pub fn film_look(s: &DevelopSettings) -> Option<lightcraft_filmsim::Look> {
+    let f = &s.film;
+    if !f.enabled || !s.section_enabled("film") {
+        return None;
+    }
+    lightcraft_filmsim::look(&lightcraft_filmsim::LookParams {
+        stock: f.stock.clone(),
+        output: match f.output {
+            lightcraft_develop::FilmOutput::Scan => lightcraft_filmsim::Output::Scan,
+            lightcraft_develop::FilmOutput::Print => lightcraft_filmsim::Output::Print,
+        },
+        paper: f.paper.clone(),
+        exposure_ev: f.exposure,
+        print_exposure_ev: f.print_exposure,
+        print_magenta: f.print_magenta,
+        print_yellow: f.print_yellow,
+        // the tone map's Contrast, Whites and Blacks act on the scan or print instead (paper grade, end points)
+        contrast: s.light.contrast,
+        whites: s.light.whites,
+        blacks: s.light.blacks,
+        halation: f.halation / 100.0,
+        highlight_boost: f.highlight_boost,
+        grain: f.grain / 100.0,
+    })
+    .ok()
+}
+
 /// Finish the prepared pipeline stages into an 8-bit RGBA image in `space` (or `display`).
 pub(crate) fn finish(p: &Prepared, s: &DevelopSettings, frame: &Frame, info: &SourceInfo, req: &crate::RenderRequest) -> Rgba8 {
     let (space, display, proof) = (req.space, req.display.as_ref(), req.proof);
@@ -570,6 +609,13 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
     let preview_light = if exact { None } else { light.as_ref().and_then(|lo| crate::light_v3::PreviewOps::new(lo, &|v| encode_srgb(srgb, v))) };
     let peak = fp.peak;
     let hdr = peak > 1.0;
+    // light reflected off the film base, spread over the whole frame (from the scene: local edits don't move it)
+    let halo = fp.film.as_ref().and_then(|look| {
+        let hal = look.halation()?;
+        let (img, ppl) = p.halo_frame.as_ref().map_or((&*p.img, p.px_per_long), |(i, ppl)| (i, *ppl));
+        Some((hal, crate::halation::spread(img, look, &hal, fp.gain, ppl)))
+    });
+    let film_grain = fp.film.as_ref().filter(|l| l.has_grain()).map(|_| crate::grain::GrainField::new(p.px_per_long, fp.film_seed));
     let mut out = vec![T::default(); w * h];
     // the vignette splits into a column term and a row term, so each is computed once
     let vig_fall = vig.as_ref().map(|v| VigFalloff::new(v, aspect));
@@ -603,19 +649,29 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
                 c = crate::colorops::calibrate(c, fp.calib.as_ref(), fp.shadow_tint);
             }
 
-            // --- tone map on luminance, highlight desaturation
-            let yl = luminance_2020(c);
-            let o = fp.tone.apply(yl);
-            let mut d = if yl > 1e-9 { c.map(|v| v * o / yl) } else { [0.0; 3] };
-            let k = fp.tone.chroma_scale(o);
-            if k != 1.0 {
-                d = d.map(|v| o + (v - o) * k);
-            }
-            let mx = d[0].max(d[1]).max(d[2]);
-            if mx > peak {
-                let t = ((mx - peak) / (mx - o).max(1e-6)).clamp(0.0, 1.0);
-                d = d.map(|v| v + (o - v) * t);
-            }
+            // --- film simulation (exposure → print → scan) or the tone map on luminance, highlight desaturation
+            let mut d = if let Some(film) = &fp.film {
+                let (fx, fy) = (vx + x as f32, vy + y as f32);
+                let mut e = film.exposure(c);
+                if let Some((hal, field)) = &halo {
+                    e = hal.expose(e, crate::halation::at(field, fx, fy, vw, vh));
+                }
+                film.develop_grained(e, film_grain.as_ref().map_or([0.0; 3], |g| g.at(fx, fy)))
+            } else {
+                let yl = luminance_2020(c);
+                let o = fp.tone.apply(yl);
+                let mut d = if yl > 1e-9 { c.map(|v| v * o / yl) } else { [0.0; 3] };
+                let k = fp.tone.chroma_scale(o);
+                if k != 1.0 {
+                    d = d.map(|v| o + (v - o) * k);
+                }
+                let mx = d[0].max(d[1]).max(d[2]);
+                if mx > peak {
+                    let t = ((mx - peak) / (mx - o).max(1e-6)).clamp(0.0, 1.0);
+                    d = d.map(|v| v + (o - v) * t);
+                }
+                d
+            };
 
             // --- process V4: calibrated Contrast, Blacks (ProPhoto with the sRGB transfer)
             d = apply_light(d, light.as_ref(), preview_light.as_ref(), exact, srgb);

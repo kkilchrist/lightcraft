@@ -34,6 +34,8 @@ pub mod curve_input;
 pub mod dust;
 pub mod finish;
 pub mod geometry;
+mod grain;
+mod halation;
 pub mod lens_blur;
 pub mod light_v3;
 // generated (`light_v3_params.rs`), kept in its own compact layout
@@ -308,6 +310,9 @@ pub(crate) struct Prepared {
     pub masks: Vec<masks::Evaluated>,
     /// Output pixels per unit of the source long edge.
     pub px_per_long: f64,
+    /// A windowed film render's whole frame, reduced, and its `px_per_long`: its halation comes from there
+    /// ([`halation`]), so it doesn't change with the window. `None`: `img` is the whole frame.
+    pub halo_frame: Option<(Rgb32f, f64)>,
 }
 
 /// Output size for a source of `src_w × src_h` under `s`, fitting `max_w × max_h`.
@@ -483,6 +488,8 @@ pub struct Plan<'a> {
     pub eyes: Vec<redeye::EyeK>,
     /// The whole frame's dehaze airlight, for a windowed render (which can't see the whole frame).
     pub fixed_air: Option<f32>,
+    /// See [`Prepared::halo_frame`].
+    halo_frame: Option<(Rgb32f, f64)>,
     /// A windowed render works on a larger window when spots reach into it (see
     /// [`spots::window_for_reads`]); this is the requested window inside the rendered one, which
     /// the result is cut to.
@@ -525,6 +532,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     let native_long = info.native_long.unwrap_or(0).max(src_long).max(1);
     let detail_scale = local::detail_scale(px_per_long, native_long);
     let mut fixed_air = None;
+    let mut halo_frame = None;
     let mut keep = None;
     let full = (frame.clone(), full_w, full_h);
     let (frame, w, h) = match req.window {
@@ -534,6 +542,12 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
                 let k = (AIRLIGHT_PROXY_EDGE as f64 / full_w.max(full_h) as f64).min(1.0);
                 let (pw, ph) = (((full_w as f64 * k).round() as usize).max(1), ((full_h as f64 * k).round() as usize).max(1));
                 fixed_air = Some(local::frame_airlight(src, info, s, &frame, pw, ph));
+            }
+            if finish::film_look(s).is_some_and(|l| l.halation().is_some()) {
+                let (pw, ph) = halation::proxy_size(full_w, full_h);
+                let mut img = frame.sample(src, pw, ph);
+                local::white_balance(&mut img, info, s);
+                halo_frame = Some((img, frame.px_per_long(pw)));
             }
             // (spots grow the rendered window of 8-bit renders, the lens blur that of every
             // render; a grown window is cut back to the request)
@@ -603,6 +617,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         noise_key,
         eyes,
         fixed_air,
+        halo_frame,
         keep,
         mattes: info.mattes.clone(),
         lens_subject,
@@ -641,6 +656,7 @@ pub fn colour_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<nrc
                 h: t.h,
                 eyes: Vec::new(),
                 fixed_air: None,
+                halo_frame: None,
                 keep: None,
                 mattes: None,
                 lens_subject: None,
@@ -832,6 +848,7 @@ fn render_impl(
     if let Some(a) = plan.fixed_air {
         prep.air = a;
     }
+    prep.halo_frame = plan.halo_frame.clone();
     lap("prepare", &mut t);
     if let Some((a, c)) = shared {
         c.put(CacheEntry { src: a.clone(), geo, sampled, lin: Some((lin_key, lin)), colour_noise, planes });
@@ -995,6 +1012,8 @@ fn plan_preserves_matching_box_size() {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_film;
 #[cfg(test)]
 mod tests_geometry;
 #[cfg(test)]

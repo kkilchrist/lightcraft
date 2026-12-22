@@ -5869,6 +5869,7 @@ dependencies = [
  "lightcraft-develop",
  "lightcraft-faces",
  "lightcraft-fetch",
+ "lightcraft-filmsim",
  "lightcraft-geocode",
  "lightcraft-geom",
  "lightcraft-gpu",
@@ -5926,6 +5927,15 @@ name = "lightcraft-film"
 version = "0.22.0"
 dependencies = [
  "libm",
+]
+
+[[package]]
+name = "lightcraft-filmsim"
+version = "0.22.0"
+dependencies = [
+ "lightcraft-color",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -6043,6 +6053,7 @@ dependencies = [
  "dhat",
  "lightcraft-color",
  "lightcraft-develop",
+ "lightcraft-filmsim",
  "lightcraft-geom",
  "lightcraft-inpaint",
  "lightcraft-raster",
@@ -6163,6 +6174,7 @@ dependencies = [
  "lightcraft-develop",
  "lightcraft-engine",
  "lightcraft-faces",
+ "lightcraft-filmsim",
  "lightcraft-geom",
  "lightcraft-gpu",
  "lightcraft-merge",
