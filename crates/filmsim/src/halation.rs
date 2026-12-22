@@ -33,9 +33,10 @@ const CROWD_FULL: f32 = 0.5;
 /// Standard deviation of that neighbourhood on the film, µm.
 pub const AROUND_UM: f32 = 900.0;
 
-/// The spread of the returned light, as Gaussians: (standard deviation on the film in µm, weight). Total internal
-/// reflection in a ~0.12 mm base returns most light some 0.1–0.3 mm away; the wide term is light that bounces again.
-pub const SPREAD: [(f32, f32); 3] = [(80.0, 0.35), (200.0, 0.5), (550.0, 0.15)];
+/// The spread of the returned light, as Gaussians: (standard deviation on the film in µm, weight). Fitted to 70 % of a
+/// smooth glow and 30 % of the ring that total internal reflection in a 120 µm base makes (from 2·120·tan 41.8° ≈
+/// 215 µm out), chosen by eye: a full ring draws circles around small lights. The fit misplaces 3 % of the light.
+pub const SPREAD: [(f32, f32); 3] = [(64.0, 0.14), (198.0, 0.615), (450.0, 0.245)];
 /// Long edge of the simulated frame (35 mm film), µm.
 pub const FRAME_LONG_UM: f32 = 36_000.0;
 
