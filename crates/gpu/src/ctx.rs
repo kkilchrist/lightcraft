@@ -43,6 +43,11 @@ const MODULES: &[Module] = &[
         entries: &["resize_h", "resize_v"],
     },
     Module {
+        src: include_str!("wgsl/film.wgsl"),
+        bindings: &[("a", false, "f32"), ("table", false, "u32"), ("c", false, "f32"), ("dst", true, "f32")],
+        entries: &["film_bright_h", "film_source_h", "film_add"],
+    },
+    Module {
         src: include_str!("wgsl/map.wgsl"),
         bindings: &[("a", false, "f32"), ("b", false, "f32"), ("c", false, "f32"), ("dst", true, "f32")],
         entries: &[
@@ -405,6 +410,8 @@ pub struct Gpu {
     /// Shared with each render that recorded a copy from them until it submits: replacing them
     /// while another thread's copy is unsubmitted must not hand the buffer back to the pool.
     grain: std::sync::Mutex<Option<(std::sync::Arc<lightcraft_pipeline::crystal::CrystalTile>, std::sync::Arc<Buf>)>>,
+    /// The film grain tile of the last film render, resident (`crate::film`).
+    film_grain: std::sync::Mutex<Option<(std::sync::Arc<Vec<f32>>, std::sync::Arc<Buf>)>>,
     /// The device is the window's (eframe's): renders can hand it textures to draw directly.
     pub window: bool,
 }
@@ -458,6 +465,18 @@ fn constants() -> String {
         "const CRYSTAL_T0: u32 = {}u;\nconst CRYSTAL_T1: u32 = {}u;\nconst CRYSTAL_TPL: f32 = {:?};\n",
         TORI[0], TORI[1], TILE_PER_LONG as f32
     );
+    {
+        use lightcraft_filmsim::halation::{BOOST_FROM, BOOST_FULL, CROWD_FROM, CROWD_FULL};
+        s += &format!("const BOOST_FROM: f32 = {BOOST_FROM:?};\nconst BOOST_FULL: f32 = {BOOST_FULL:?};\n");
+        s += &format!("const CROWD_FROM: f32 = {CROWD_FROM:?};\nconst CROWD_FULL: f32 = {CROWD_FULL:?};\n");
+        use lightcraft_filmsim::{CURVE_SAMPLES, GRID, TABLES_HEADER};
+        s += &format!("const FILM_HEADER: u32 = {TABLES_HEADER}u;\nconst FILM_CURVE: u32 = {CURVE_SAMPLES}u;\nconst FILM_GRID: u32 = {GRID}u;\n");
+        use lightcraft_pipeline::grain::{N, OFFSETS};
+        s += &format!("const FILM_TILE: u32 = {N}u;\nconst FILM_SHARED: f32 = {:?};\n", lightcraft_filmsim::grain::SHARED);
+        for (i, (x, y)) in OFFSETS.iter().enumerate() {
+            s += &format!("const FILM_AT{i} = vec2<f32>({x:?}, {y:?});\n");
+        }
+    }
     s += &format!("const DEEP_WRITTEN: u32 = {}u;\n", crate::params::DEEP_WRITTEN);
     for (name, idx) in crate::params::finish_fields() {
         s += &format!("const F_{name}: u32 = {idx}u;\n");
@@ -577,7 +596,18 @@ impl Gpu {
             max_buffer >> 20,
             if window { ", the window's device" } else { "" }
         );
-        Ok(Gpu { device, queue, info, kernels, dummy, free: Default::default(), max_buffer, window, grain: Default::default() })
+        Ok(Gpu {
+            device,
+            queue,
+            info,
+            kernels,
+            dummy,
+            free: Default::default(),
+            max_buffer,
+            window,
+            grain: Default::default(),
+            film_grain: Default::default(),
+        })
     }
 
     /// A buffer of `len` 32-bit values with undefined contents (a recycled one when possible).
@@ -789,6 +819,20 @@ impl Gpu {
         let (_, src) = resident.as_ref()?;
         enc.copy_buffer_to_buffer(src.raw(), 0, dst.raw(), start, bytes);
         Some(src.clone())
+    }
+
+    /// The film grain tile's buffer, uploaded unless it is the resident one. The caller keeps it until it has submitted.
+    pub fn film_grain(&self, tile: &std::sync::Arc<Vec<f32>>) -> std::sync::Arc<Buf> {
+        let mut resident = self.film_grain.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, b)) = resident.as_ref().filter(|(t, _)| std::sync::Arc::ptr_eq(t, tile)) {
+            return b.clone();
+        }
+        *resident = None;
+        let buf = std::sync::Arc::new(self.upload(tile.as_slice()));
+        if !failed() {
+            *resident = Some((tile.clone(), buf.clone()));
+        }
+        buf
     }
 
     /// Stands in for a buffer that could not be created (the render has failed already).

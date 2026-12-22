@@ -34,8 +34,8 @@ pub mod curve_input;
 pub mod dust;
 pub mod finish;
 pub mod geometry;
-mod grain;
-mod halation;
+pub mod grain;
+pub mod halation;
 pub mod lens_blur;
 pub mod light_v3;
 // generated (`light_v3_params.rs`), kept in its own compact layout
@@ -489,7 +489,7 @@ pub struct Plan<'a> {
     /// The whole frame's dehaze airlight, for a windowed render (which can't see the whole frame).
     pub fixed_air: Option<f32>,
     /// See [`Prepared::halo_frame`].
-    halo_frame: Option<(Rgb32f, f64)>,
+    pub halo_frame: Option<(Rgb32f, f64)>,
     /// A windowed render works on a larger window when spots reach into it (see
     /// [`spots::window_for_reads`]); this is the requested window inside the rendered one, which
     /// the result is cut to.

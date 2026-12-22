@@ -39,6 +39,8 @@ mod ctx;
 mod exit;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod faces;
+#[cfg(not(target_arch = "wasm32"))]
+mod film;
 #[cfg(all(feature = "denoise", not(target_arch = "wasm32")))]
 pub mod nn;
 #[cfg(not(target_arch = "wasm32"))]
@@ -777,8 +779,7 @@ fn run(
         let effective = s.effective();
         let s: &DevelopSettings = &effective;
         let device_proof = req.proof.is_some_and(|p| lightcraft_pipeline::proof_profile(p.profile).is_some());
-        // film simulation has no GPU stage yet: the CPU renders it
-        if !enabled() || !handles(req.depth, device_proof, req.overlay) || lightcraft_pipeline::finish::film_look(s).is_some() {
+        if !enabled() || !handles(req.depth, device_proof, req.overlay) {
             return Err(Fallback::NotTried);
         }
         let s = &*lightcraft_pipeline::settings_for(s, req);

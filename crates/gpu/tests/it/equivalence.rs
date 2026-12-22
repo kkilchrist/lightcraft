@@ -1723,3 +1723,68 @@ fn device_histogram_is_exact() {
     assert_eq!((r.image.width, r.image.height), (500, 400));
     assert_eq!(r.histogram, lightcraft_raster::Histogram::of_srgb8(&r.image), "window");
 }
+
+/// Film simulation: every path of the look (print, scan, slide), its controls, and its spatial parts, without the
+/// CPU fallback.
+#[test]
+fn film_matches() {
+    if !gpu() {
+        return;
+    }
+    use lightcraft_develop::FilmOutput;
+    use lightcraft_pipeline::PixelWindow;
+    // small lights far over white, for halation's boost
+    let mut lit = (*scene(1, 960, 640)).clone();
+    for (cx, cy, r) in [(200usize, 150usize, 6usize), (610, 420, 14), (930, 30, 9)] {
+        for y in cy.saturating_sub(r)..(cy + r).min(640) {
+            for x in cx.saturating_sub(r)..(cx + r).min(960) {
+                lit.data[y * 960 + x] = [9.0, 7.0, 4.0];
+            }
+        }
+    }
+    let lit = Arc::new(lit);
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let cases: Vec<(&str, Edit)> = vec![
+        ("print", |_| {}),
+        ("scan", |s| s.film.output = FilmOutput::Scan),
+        ("slide", |s| s.film.stock = "fujifilm_velvia_100".into()),
+        ("colour only", |s| (s.film.halation, s.film.grain) = (0.0, 0.0)),
+        ("halation only", |s| (s.film.halation, s.film.grain) = (300.0, 0.0)),
+        ("grain only", |s| (s.film.halation, s.film.grain) = (0.0, 300.0)),
+        ("no boost", |s| s.film.highlight_boost = 0.0),
+        ("push, print controls", |s| {
+            (s.film.exposure, s.film.print_exposure, s.film.print_magenta, s.film.print_yellow) = (1.5, 0.4, 12.0, -9.0);
+        }),
+        ("light sliders up", |s| (s.light.exposure, s.light.contrast, s.light.whites, s.light.blacks) = (0.7, 60.0, 50.0, 40.0)),
+        ("light sliders down", |s| (s.light.exposure, s.light.contrast, s.light.whites, s.light.blacks) = (-1.2, -60.0, -50.0, -40.0)),
+        ("with other tools", typical),
+        ("rotated crop", |s| {
+            s.crop.geometry.rect = Rect::new(0.1, 0.15, 0.85, 0.9);
+            s.crop.geometry.angle = 4.0;
+        }),
+    ];
+    let whole = RenderRequest::fit(900, 600);
+    // larger than halation's reduced copy
+    let big = RenderRequest::fit(2400, 1600);
+    let window = RenderRequest { window: Some(PixelWindow { x: 1300, y: 900, w: 512, h: 384 }), ..RenderRequest::fit(2400, 1600) };
+    for (name, edit) in cases {
+        let mut s = DevelopSettings::default();
+        (s.film.enabled, s.film.stock, s.film.output) = (true, "kodak_gold_200".into(), FilmOutput::Print);
+        edit(&mut s);
+        for (at, req) in [("whole", &whole), ("big", &big), ("window", &window)] {
+            lightcraft_gpu::try_render(&lit, &info, &s, req, None).expect("film on the GPU, without the CPU fallback");
+            check(&format!("film {at}: {name}"), &lit, &info, &s, req);
+        }
+        check_hdr(&format!("film float: {name}"), &lit, &info, &s, &whole, false);
+    }
+    // the stages of a view: an edit of the film reuses them
+    let cache = StageCache::default();
+    for grain in [100.0, 0.0, 250.0] {
+        let mut s = DevelopSettings::default();
+        (s.film.enabled, s.film.grain) = (true, grain);
+        let cpu = render(&lit, &info, &s, &whole).image;
+        let gpu = lightcraft_gpu::render(&lit, &info, &s, &whole, Some(&cache)).expect("gpu render").image;
+        let (mean, max, _) = diff(&cpu, &gpu);
+        assert!(mean < MEAN_LSB && max <= MAX_LSB, "cached, grain {grain}: mean {mean:.4}, max {max}");
+    }
+}

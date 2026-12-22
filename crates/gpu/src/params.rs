@@ -118,6 +118,12 @@ const FIELDS: &[(&str, usize)] = &[
     // a float render (`finish_deep`): the exact sRGB curve, and three words per pixel in `out`, each
     // a linear value with `DEEP_WRITTEN` set
     ("DEEP", 1),
+    // film simulation (`crate::film`): on; where in `aux` the look's tables are, and its grain tile and halation
+    // field (0: none)
+    ("FILM", 1),
+    ("FILM_OFF", 1),
+    ("FILM_GRAIN", 1),
+    ("FILM_HALO", 1),
 ];
 
 /// `(name, index)` of every field (for the WGSL constants).

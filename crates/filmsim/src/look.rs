@@ -18,9 +18,9 @@ use crate::stocks::{DEFAULT_PAPER, stock};
 /// The scene grey that exposes a film to log10 exposure 0 (mid-scale on every shipped curve).
 const MID_GREY: f64 = 0.184;
 /// Side of the baked 3-D grids.
-const GRID: usize = 33;
+pub const GRID: usize = 33;
 /// Samples of each baked characteristic curve.
-const CURVE_SAMPLES: usize = 1024;
+pub const CURVE_SAMPLES: usize = 1024;
 /// (film, paper or scan) pairs kept baked.
 const CACHE: usize = 6;
 /// Cache key of a negative's lab scan (paper ids are lower-case words, never this).
@@ -129,7 +129,65 @@ impl std::fmt::Debug for Look {
     }
 }
 
+/// Values before the first table of [`Look::tables`].
+pub const TABLES_HEADER: usize = 64;
+
 impl Look {
+    /// The look as one table, for a renderer that evaluates it elsewhere (`lightcraft-gpu`'s `finish.wgsl` reads it by
+    /// these positions; keep them in step). [`TABLES_HEADER`] values:
+    /// 0: 1 for a print, 0 for a scan or slide · 1..10: scene → exposure matrix by rows · 10: push contrast ·
+    /// 11..14: mid-grey densities · 14..17: print offsets with the balance · 17..20: grain · 20..23: Contrast, Whites,
+    /// Blacks · 23: their pivot · 24..27: halation · 27..33, 33..39, 39..45: start and samples per unit of the film,
+    /// paper and black-point curves · 45..51, 51..57: low corner and cells per unit of the two grids; the rest 0.
+    ///
+    /// Then the film curves (3 × [`CURVE_SAMPLES`]) and the first grid ([`GRID`]³ × 3); a print adds its paper curves,
+    /// black-point curves and second grid.
+    pub fn tables(&self) -> Vec<f32> {
+        let b = &*self.baked;
+        let mut h = Vec::with_capacity(TABLES_HEADER);
+        let print = matches!(b.path, Path::Print { .. });
+        h.push(f32::from(u8::from(print)));
+        h.extend(b.to_exposure.as_flattened());
+        h.push(self.push_gamma);
+        h.extend(self.mid_density);
+        let balance = if let Path::Print { balance, .. } = &b.path { *balance } else { [0.0; 3] };
+        h.extend((0..3).map(|k| balance[k] + self.print_offset[k]));
+        h.extend(self.grain);
+        h.extend(self.post);
+        h.push(self.pivot);
+        h.extend(self.halation.map_or([0.0; 3], |v| v.parts().0));
+        let mut t: Vec<f32> = Vec::new();
+        let curves = |h: &mut Vec<f32>, t: &mut Vec<f32>, c: &[Table1; 3]| {
+            for c in c {
+                let (at, ys) = c.parts();
+                h.extend(at);
+                t.extend(ys);
+            }
+        };
+        curves(&mut h, &mut t, &b.film_curves);
+        let grid = |t: &mut Vec<f32>, g: &Grid3| {
+            let (lo, inv, data) = g.parts();
+            t.extend(data.as_flattened());
+            [lo, inv]
+        };
+        match &b.path {
+            Path::Direct { view } => {
+                h.extend([0.0; 12]);
+                h.extend(grid(&mut t, view).as_flattened());
+            }
+            Path::Print { to_paper, paper_curves, scan, black, .. } => {
+                let first = grid(&mut t, to_paper);
+                curves(&mut h, &mut t, paper_curves);
+                curves(&mut h, &mut t, black);
+                h.extend(first.as_flattened());
+                h.extend(grid(&mut t, scan).as_flattened());
+            }
+        }
+        h.resize(TABLES_HEADER, 0.0);
+        h.extend(t);
+        h
+    }
+
     /// Linear Rec.2020 (scene) → display-linear Rec.2020 in 0..1 (the paper or slide base is white).
     pub fn apply(&self, rgb: [f32; 3]) -> [f32; 3] {
         self.develop(self.exposure(rgb))

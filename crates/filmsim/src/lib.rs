@@ -9,7 +9,7 @@ mod basis;
 mod cie_table;
 pub mod grain;
 mod grid;
-mod halation;
+pub mod halation;
 mod look;
 mod profile;
 pub mod spectrum;
@@ -17,7 +17,7 @@ mod stocks;
 mod training_table;
 
 pub use halation::{AROUND_UM, AntiHalation, FRAME_LONG_UM, Halation, SPREAD};
-pub use look::{Look, LookParams, Output, look};
+pub use look::{CURVE_SAMPLES, GRID, Look, LookParams, Output, TABLES_HEADER, look};
 pub use profile::{Curve, Kind, Stock};
 pub use stocks::{DEFAULT_PAPER, StockInfo, films, papers, stock};
 

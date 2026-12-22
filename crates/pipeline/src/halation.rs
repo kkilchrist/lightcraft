@@ -7,10 +7,10 @@ use lightcraft_raster::resample::{Filter, resize};
 use lightcraft_raster::{Plane, Rgb32f, blur::gaussian};
 
 /// Longest edge of the reduced copy.
-pub(crate) const EDGE: usize = 1536;
+pub const EDGE: usize = 1536;
 
 /// `w × h` reduced to fit [`EDGE`].
-pub(crate) fn proxy_size(w: usize, h: usize) -> (usize, usize) {
+pub fn proxy_size(w: usize, h: usize) -> (usize, usize) {
     let k = (EDGE as f64 / w.max(h).max(1) as f64).min(1.0);
     (((w as f64 * k).round() as usize).max(1), ((h as f64 * k).round() as usize).max(1))
 }

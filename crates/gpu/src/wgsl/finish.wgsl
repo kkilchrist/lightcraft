@@ -122,6 +122,124 @@ fn light_ops(d: vec3<f32>) -> vec3<f32> {
     return mul3(PRO_TO_2020, p);
 }
 
+// Film simulation: `lightcraft_filmsim::Look` from its tables in `aux` (`Look::tables` says what is where).
+fn film_h(k: u32) -> f32 {
+    return aux[pu(F_FILM_OFF) + k];
+}
+
+fn film_h3(k: u32) -> vec3<f32> {
+    return vec3<f32>(film_h(k), film_h(k + 1u), film_h(k + 2u));
+}
+
+// `Table1::eval`: the curve at `o` in the tables, its start and samples per unit at `at` in the header.
+fn film_curve(at: u32, o: u32, x: f32) -> f32 {
+    let t = clamp((x - film_h(at)) * film_h(at + 1u), 0.0, f32(FILM_CURVE - 1u));
+    let i = min(u32(t), FILM_CURVE - 2u);
+    let b = pu(F_FILM_OFF) + FILM_HEADER + o + i;
+    return aux[b] + (aux[b + 1u] - aux[b]) * (t - f32(i));
+}
+
+fn film_curves(at: u32, o: u32, v: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(film_curve(at, o, v.x), film_curve(at + 2u, o + FILM_CURVE, v.y), film_curve(at + 4u, o + 2u * FILM_CURVE, v.z));
+}
+
+fn film_cell(o: u32, i: vec3<u32>) -> vec3<f32> {
+    let b = pu(F_FILM_OFF) + FILM_HEADER + o + 3u * ((i.z * FILM_GRID + i.y) * FILM_GRID + i.x);
+    return vec3<f32>(aux[b], aux[b + 1u], aux[b + 2u]);
+}
+
+// `Grid3::sample`.
+fn film_grid(at: u32, o: u32, p: vec3<f32>) -> vec3<f32> {
+    let t = clamp((p - film_h3(at)) * film_h3(at + 3u), vec3<f32>(0.0), vec3<f32>(f32(FILM_GRID - 1u)));
+    let i = min(vec3<u32>(t), vec3<u32>(FILM_GRID - 2u));
+    let f = t - vec3<f32>(i);
+    let a = mix(film_cell(o, i), film_cell(o, i + vec3<u32>(1u, 0u, 0u)), f.x);
+    let b = mix(film_cell(o, i + vec3<u32>(0u, 1u, 0u)), film_cell(o, i + vec3<u32>(1u, 1u, 0u)), f.x);
+    let c = mix(film_cell(o, i + vec3<u32>(0u, 0u, 1u)), film_cell(o, i + vec3<u32>(1u, 0u, 1u)), f.x);
+    let d = mix(film_cell(o, i + vec3<u32>(0u, 1u, 1u)), film_cell(o, i + vec3<u32>(1u, 1u, 1u)), f.x);
+    return mix(mix(a, b, f.y), mix(c, d, f.y), f.z);
+}
+
+// `GrainField::sample`.
+fn film_noise(p: vec2<f32>) -> f32 {
+    let q = floor(p);
+    let f = p - q;
+    let i = vec2<u32>(q) % FILM_TILE;
+    let j = (i + 1u) % FILM_TILE;
+    let o = pu(F_FILM_GRAIN);
+    let a = mix(aux[o + i.y * FILM_TILE + i.x], aux[o + i.y * FILM_TILE + j.x], f.x);
+    let b = mix(aux[o + j.y * FILM_TILE + i.x], aux[o + j.y * FILM_TILE + j.x], f.x);
+    return mix(a, b, f.y);
+}
+
+// `halation::at`: the spread light at whole-output pixel `p`.
+fn film_halo(p: vec2<f32>) -> vec3<f32> {
+    let size = vec2<f32>(film_h(60u), film_h(61u));
+    let full = vec2<f32>(pf(F_VIG_VIEW + 2u), pf(F_VIG_VIEW + 3u));
+    let q = clamp((p + 0.5) * size / full - 0.5, vec2<f32>(0.0), size - 1.0);
+    let i = vec2<u32>(q);
+    let w = u32(size.x);
+    let j = min(i + 1u, vec2<u32>(w - 1u, u32(size.y) - 1u));
+    let f = q - vec2<f32>(i);
+    let o = pu(F_FILM_HALO);
+    let a = o + 3u * (i.y * w + i.x);
+    let b = o + 3u * (i.y * w + j.x);
+    let c = o + 3u * (j.y * w + i.x);
+    let d = o + 3u * (j.y * w + j.x);
+    let u = mix(vec3<f32>(aux[a], aux[a + 1u], aux[a + 2u]), vec3<f32>(aux[b], aux[b + 1u], aux[b + 2u]), f.x);
+    let v = mix(vec3<f32>(aux[c], aux[c + 1u], aux[c + 2u]), vec3<f32>(aux[d], aux[d + 1u], aux[d + 2u]), f.x);
+    return mix(u, v, f.y);
+}
+
+// `look::post_tone`: Contrast, Whites and Blacks on the scan or print.
+fn film_post(c: vec3<f32>) -> vec3<f32> {
+    let m = clamp(film_h(23u), 0.05, 0.6);
+    let post = film_h3(20u);
+    var o = max(c, vec3<f32>(0.0));
+    if (post.x != 0.0) {
+        let y = lum2020(o);
+        if (y > 1e-7) {
+            o = o * min(m * pow(y / m, pow(1.5, post.x)) / y, 1e4);
+        }
+    }
+    if (post.y != 0.0) {
+        o = o * exp2(post.y * select(1.0, 2.0, post.y > 0.0) * sstep(m, 0.8, lum2020(o)));
+    }
+    if (post.z != 0.0) {
+        let w = 1.0 - sstep(0.0, m, lum2020(o));
+        o = max(o + select(0.03, 0.05, post.z > 0.0) * post.z * w, vec3<f32>(0.0));
+    }
+    return o;
+}
+
+// Scene colour at whole-output pixel `p` → the finished scan, print or slide (`Look::develop_grained`).
+fn film(c: vec3<f32>, p: vec2<f32>) -> vec3<f32> {
+    var e = max(vec3<f32>(dot(film_h3(1u), c), dot(film_h3(4u), c), dot(film_h3(7u), c)), vec3<f32>(0.0));
+    if (pu(F_FILM_HALO) != 0u) {
+        let s = film_h3(24u);
+        e = (e + s * max(film_halo(p), vec3<f32>(0.0))) / (1.0 + s);
+    }
+    var d = film_curves(27u, 0u, log2(max(e, vec3<f32>(1e-7))) * 0.30102999566398120);
+    var n = vec3<f32>(0.0);
+    if (pu(F_FILM_GRAIN) != 0u) {
+        let q = vec2<f32>(film_h(58u), film_h(59u)) + (p + 0.5) * film_h(57u);
+        let own = vec3<f32>(film_noise(q + FILM_AT1), film_noise(q + FILM_AT2), film_noise(q + FILM_AT3));
+        n = sqrt(FILM_SHARED) * film_noise(q + FILM_AT0) + sqrt(1.0 - FILM_SHARED) * own;
+        n = n * film_h3(17u) * sqrt(max(d, vec3<f32>(0.0)) + 0.02);
+    }
+    let mid = film_h3(11u);
+    d = mid + (d + n - mid) * film_h(10u);
+    let g1 = 3u * FILM_CURVE;
+    var o = film_grid(45u, g1, d);
+    if (film_h(0u) != 0.0) {
+        let paper = g1 + 3u * FILM_GRID * FILM_GRID * FILM_GRID;
+        let black = paper + 3u * FILM_CURVE;
+        o = film_grid(51u, black + 3u * FILM_CURVE, film_curves(33u, paper, o + film_h3(14u)));
+        o = o + film_curves(39u, black, o);
+    }
+    return clamp(film_post(o), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
 fn band_weights(h: f32) -> array<f32, 8> {
     var w: array<f32, 8>;
     for (var i = 0u; i < 8u; i++) {
@@ -642,21 +760,25 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         c = calibrate(c);
     }
 
-    // --- tone map on luminance, highlight desaturation
-    let yl = lum2020(c);
-    let o = tone_apply(yl);
+    // --- film simulation, or the tone map on luminance, highlight desaturation
     var d = vec3<f32>(0.0);
-    if (yl > 1e-9) {
-        d = c * o / yl;
-    }
-    let k = chroma_scale(o);
-    if (k != 1.0) {
-        d = vec3<f32>(o) + (d - vec3<f32>(o)) * k;
-    }
-    let mx = max(d.x, max(d.y, d.z));
-    if (mx > peak) {
-        let t = clamp((mx - peak) / max(mx - o, 1e-6), 0.0, 1.0);
-        d = d + (o - d) * t;
+    if (pu(F_FILM) != 0u) {
+        d = film(c, vec2<f32>(pf(F_VIG_VIEW) + f32(x), pf(F_VIG_VIEW + 1u) + f32(y)));
+    } else {
+        let yl = lum2020(c);
+        let o = tone_apply(yl);
+        if (yl > 1e-9) {
+            d = c * o / yl;
+        }
+        let k = chroma_scale(o);
+        if (k != 1.0) {
+            d = vec3<f32>(o) + (d - vec3<f32>(o)) * k;
+        }
+        let mx = max(d.x, max(d.y, d.z));
+        if (mx > peak) {
+            let t = clamp((mx - peak) / max(mx - o, 1e-6), 0.0, 1.0);
+            d = d + (o - d) * t;
+        }
     }
 
     // --- process V4: calibrated Contrast, Blacks

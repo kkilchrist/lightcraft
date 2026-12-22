@@ -27,6 +27,11 @@ impl Table1 {
         Table1 { x0: lo as f32, inv_dx: (1.0 / dx) as f32, ys }
     }
 
+    /// Where the samples start, samples per unit, and the samples (for the GPU's copy).
+    pub(crate) fn parts(&self) -> ([f32; 2], &[f32]) {
+        ([self.x0, self.inv_dx], &self.ys)
+    }
+
     pub(crate) fn eval(&self, x: f32) -> f32 {
         let last = self.ys.len().saturating_sub(1);
         let t = (x - self.x0) * self.inv_dx;
@@ -96,6 +101,11 @@ impl Grid3 {
             }
         }
         Ok(Grid3 { n, lo: lo.map(|v| v as f32), inv_step: step.map(|s| (1.0 / s) as f32), data })
+    }
+
+    /// The low corner, cells per unit, and the samples (for the GPU's copy).
+    pub(crate) fn parts(&self) -> ([f32; 3], [f32; 3], &[[f32; 3]]) {
+        (self.lo, self.inv_step, &self.data)
     }
 
     /// Trilinear lookup, clamped to the grid; NaN reads as the low end.

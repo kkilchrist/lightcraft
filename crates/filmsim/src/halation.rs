@@ -25,11 +25,11 @@ pub enum AntiHalation {
 /// Red, green and blue layers' returned light as a fraction of their direct light, for a weak anti-halation layer.
 const WEAK: [f32; 3] = [0.12, 0.028, 0.003];
 /// Stops over mid grey where the highlight boost starts, and where it is complete.
-const BOOST_FROM: f32 = 2.0;
-const BOOST_FULL: f32 = 4.0;
+pub const BOOST_FROM: f32 = 2.0;
+pub const BOOST_FULL: f32 = 4.0;
 /// Share of bright neighbourhood where the boost starts to fade, and where it is gone.
-const CROWD_FROM: f32 = 0.12;
-const CROWD_FULL: f32 = 0.5;
+pub const CROWD_FROM: f32 = 0.12;
+pub const CROWD_FULL: f32 = 0.5;
 /// Standard deviation of that neighbourhood on the film, µm.
 pub const AROUND_UM: f32 = 900.0;
 
@@ -63,6 +63,11 @@ impl Halation {
                 AntiHalation::None => 2.5,
             };
         (k > 0.0).then(|| Halation { strength: WEAK.map(|v| v * k), boost: finite(boost, 6.0) })
+    }
+
+    /// Each layer's share of returned light, and the boost in stops (for the GPU's copy).
+    pub fn parts(&self) -> ([f32; 3], f32) {
+        (self.strength, self.boost)
     }
 
     /// How likely `e` is a clipped light, 0..1: what the boost works from.

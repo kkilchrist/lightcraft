@@ -8,12 +8,12 @@ use lightcraft_filmsim::grain::{APERTURE_UM, CLUMP_UM, CLUMP_WEIGHT, FINE_UM, SH
 use lightcraft_raster::par_rows;
 
 /// Tile side (cells) and a cell's side on the film (µm): the tile repeats every 6 mm.
-const N: usize = 1024;
+pub const N: usize = 1024;
 const CELL_UM: f32 = 6.0;
 /// A pixel's box average as a Gaussian: its standard deviation in pixel sides.
 const BOX_SIGMA: f32 = 0.2887;
 /// Where the shared field and each layer's own field start in the tile, far enough apart to be independent.
-const OFFSETS: [(f32, f32); 4] = [(0.0, 0.0), (389.0, 211.0), (727.0, 547.0), (131.0, 829.0)];
+pub const OFFSETS: [(f32, f32); 4] = [(0.0, 0.0), (389.0, 211.0), (727.0, 547.0), (131.0, 829.0)];
 
 /// White Gaussian noise, one value per cell.
 fn white() -> &'static [f32] {
@@ -72,16 +72,16 @@ fn deviation(v: &[f32]) -> f32 {
 }
 
 /// The grain field of one render, in units of its deviation through a 48 µm aperture.
-pub(crate) struct GrainField {
-    tile: Arc<Vec<f32>>,
+pub struct GrainField {
+    pub tile: Arc<Vec<f32>>,
     /// Output pixel → cells.
-    step: f32,
-    origin: (f32, f32),
+    pub step: f32,
+    pub origin: (f32, f32),
 }
 
 impl GrainField {
     /// `px_per_long`: output pixels per long edge of the uncropped photo (one 35 mm frame).
-    pub(crate) fn new(px_per_long: f64, seed: u32) -> GrainField {
+    pub fn new(px_per_long: f64, seed: u32) -> GrainField {
         static UNIT: OnceLock<f32> = OnceLock::new();
         type Cached = (u32, Arc<Vec<f32>>);
         static TILES: Mutex<Vec<Cached>> = Mutex::new(Vec::new());
@@ -116,7 +116,7 @@ impl GrainField {
 
     /// The red-, green- and blue-sensitive layers' variation at output pixel (`x`, `y`) of the whole output.
     #[inline]
-    pub(crate) fn at(&self, x: f32, y: f32) -> [f32; 3] {
+    pub fn at(&self, x: f32, y: f32) -> [f32; 3] {
         let (x, y) = (self.origin.0 + (x + 0.5) * self.step, self.origin.1 + (y + 0.5) * self.step);
         let [shared, r, g, b] = OFFSETS.map(|(ox, oy)| self.sample(x + ox, y + oy));
         let (s, o) = (SHARED.sqrt(), (1.0 - SHARED).sqrt());

@@ -255,7 +255,7 @@ pub fn mask_terms(j: &LocalAdjustments) -> [f32; MASK_TERMS] {
 pub struct FinishParams {
     /// A LUT profile and its amount (0..2), applied to the display-encoded colour.
     pub lut: Option<(std::sync::Arc<crate::lut::Lut3d>, f32)>,
-    /// Film simulation ([`film_look`]): replaces the tone map (CPU only; the GPU path declines film renders).
+    /// Film simulation ([`film_look`]): replaces the tone map.
     pub film: Option<lightcraft_filmsim::Look>,
     /// Where the film's grain starts (the Grain panel's seed).
     pub film_seed: u32,

@@ -228,6 +228,11 @@ impl<'a> Cx<'a> {
         out
     }
 
+    /// Keep `b` until what is recorded has been submitted.
+    pub fn hold(&mut self, b: std::sync::Arc<Buf>) {
+        self.held.push(b);
+    }
+
     /// Submit what is recorded and read back `len` values of `b`.
     pub fn read<T: bytemuck::Pod>(&mut self, b: &Buf, len: usize) -> Vec<T> {
         self.pending = 0;
@@ -390,7 +395,7 @@ pub(crate) fn gaussian_fir(cx: &mut Cx<'_>, src: &Buf, w: usize, h: usize, sigma
 }
 
 /// Resample taps of `lightcraft_raster::resample::resize`, packed for the `resize_*` kernels.
-fn taps(src: usize, dst: usize, filter: Filter) -> Vec<u32> {
+pub(crate) fn taps(src: usize, dst: usize, filter: Filter) -> Vec<u32> {
     let w = lightcraft_raster::resample::weights(src, dst, filter);
     let mut t = Vec::with_capacity(dst * 3);
     let mut weights = Vec::new();
@@ -412,9 +417,14 @@ pub(crate) fn resize(cx: &mut Cx<'_>, src: &Buf, (sw, sh): (usize, usize), (dw, 
     let tx = cx.gpu.upload(&taps(sw, dw, filter));
     let tmp = cx.gpu.buffer(dw * sh * nc);
     cx.run("resize_h", &[sw as u32, sh as u32, dw as u32, nc as u32], &[Some(src), Some(&tx), Some(&tmp)], groups2(dw, sh, [16, 16]));
+    resize_v(cx, &tmp, dw, (sh, dh), nc, filter)
+}
+
+/// The second half of [`resize`]: rows only, `w × sh` to `w × dh`.
+pub(crate) fn resize_v(cx: &mut Cx<'_>, src: &Buf, w: usize, (sh, dh): (usize, usize), nc: usize, filter: Filter) -> Buf {
     let ty = cx.gpu.upload(&taps(sh, dh, filter));
-    let out = cx.gpu.buffer(dw * dh * nc);
-    cx.run("resize_v", &[dw as u32, sh as u32, dh as u32, nc as u32], &[Some(&tmp), Some(&ty), Some(&out)], groups2(dw, dh, [16, 16]));
+    let out = cx.gpu.buffer(w * dh * nc);
+    cx.run("resize_v", &[w as u32, sh as u32, dh as u32, nc as u32], &[Some(src), Some(&ty), Some(&out)], groups2(w, dh, [16, 16]));
     out
 }
 
@@ -909,11 +919,15 @@ pub(crate) fn render(
         (Some(b), None) | (None, Some(b)) => Some(b.clone()),
         (None, None) => None,
     };
-    let (p, aux) = finish_block(&fp, &terms, &present, deep);
+    let (mut p, aux) = finish_block(&fp, &terms, &present, deep);
     if crate::ctx::failed() {
         return None; // a malformed parameter block failed the render: the CPU fallback redoes it
     }
-    let aux = cx.finish_aux(&aux, fp.grain.as_ref());
+    let mut aux = cx.finish_aux(&aux, fp.grain.as_ref());
+    if let Some(look) = &fp.film {
+        aux = crate::film::aux(&mut cx, aux, &mut p, look, &fp, &lin, plan.halo_frame.as_ref());
+        lap("film", &mut t, &mut cx);
+    }
     // cleared, so that work which never ran cannot pass for an image (see the check below)
     let out = cx.zeroed(if deep { 3 * n } else { n });
     if fault == Some(crate::Fault::Validation) {
@@ -923,7 +937,6 @@ pub(crate) fn render(
     // in bands of rows: each dispatch (and submission) stays short on a slow GPU
     let rows = (BAND_PIXELS / w.max(1) / 16 * 16).max(16); // whole workgroups: bands never overlap
     let y0_at = crate::params::index("Y0").unwrap_or(0);
-    let mut p = p;
     for y0 in (0..h).step_by(rows).filter(|_| fault != Some(crate::Fault::DropWork)) {
         p[y0_at] = y0 as u32;
         cx.run(

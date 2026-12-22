@@ -5964,6 +5964,7 @@ dependencies = [
  "lightcraft-denoise",
  "lightcraft-develop",
  "lightcraft-faces",
+ "lightcraft-filmsim",
  "lightcraft-geom",
  "lightcraft-gpu",
  "lightcraft-pipeline",
