@@ -224,7 +224,10 @@ walks the drive.
   threads read adjacent pixels; vertical ones slide running sums down chunks of a column), `map`
   (log luminance, dark channel, guided-filter steps, white balance, luminance / colour NR, airlight
   sampling), `mask` (linear / radial / luminance / colour range / brush shapes, combine, finalize),
-  `finish` (the whole per-pixel stage) — each mirrors a named CPU function.
+  `finish` (the whole per-pixel stage), `film` (film simulation's halation field) — each mirrors a named
+  CPU function.
+- Film simulation runs in `finish`, with the look's tables, grain tile and halation field behind the
+  other tables in `aux`: see [film-simulation.md](film-simulation.md#on-the-gpu).
 - Defringe (`fringe_lab`, a separable lightness `minmax` filter, `fringe_apply`; parameters from
   `optics::defringe_params`) and spot removal (`spot` module, spot by spot in place: `spot_prep`,
   the Heal tone correction as two device Gaussians, `spot_apply`; Remove's 48 candidate sources are

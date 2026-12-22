@@ -10,7 +10,7 @@ code is MIT OR Apache-2.0.
 Datasource (per the files' metadata): processed from Kodak and Fujifilm data sheets and scientific publications;
 original measurement data are property of their holders.
 
-LightCraft reads them with its own film model (`crates/film`, `docs/film-simulation.md`); no spektrafilm code is
+LightCraft reads them with its own film model (`crates/filmsim`, `docs/film-simulation.md`); no spektrafilm code is
 used.
 
 | File | SHA-256 |
