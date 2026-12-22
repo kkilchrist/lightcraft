@@ -3,7 +3,7 @@
 
 // Layer exposures of `a`'s pixel `i` (`Look::exposure`). P[4] = gain, P[5..14] = matrix by rows.
 fn film_exposure(i: u32) -> vec3<f32> {
-    let v = vec3<f32>(a[3u * i], a[3u * i + 1u], a[3u * i + 2u]) * pf(4u);
+    let v = max(vec3<f32>(a[3u * i], a[3u * i + 1u], a[3u * i + 2u]) * pf(4u), vec3<f32>(0.0));
     return max(vec3<f32>(
         pf(5u) * v.x + pf(6u) * v.y + pf(7u) * v.z,
         pf(8u) * v.x + pf(9u) * v.y + pf(10u) * v.z,

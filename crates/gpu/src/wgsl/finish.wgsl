@@ -213,7 +213,8 @@ fn film_post(c: vec3<f32>) -> vec3<f32> {
 }
 
 // Scene colour at whole-output pixel `p` → the finished scan, print or slide (`Look::develop_grained`).
-fn film(c: vec3<f32>, p: vec2<f32>) -> vec3<f32> {
+fn film(scene: vec3<f32>, p: vec2<f32>) -> vec3<f32> {
+    let c = max(scene, vec3<f32>(0.0));
     var e = max(vec3<f32>(dot(film_h3(1u), c), dot(film_h3(4u), c), dot(film_h3(7u), c)), vec3<f32>(0.0));
     if (pu(F_FILM_HALO) != 0u) {
         let s = film_h3(24u);

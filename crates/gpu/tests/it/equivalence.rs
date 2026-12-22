@@ -1742,6 +1742,22 @@ fn film_matches() {
             }
         }
     }
+    // and bright saturated patches
+    for (k, c) in [[3.0f32, 0.01, 0.0], [0.0, 0.5, 0.02], [0.02, 0.0, 0.9], [0.9, 0.35, 0.0]].into_iter().enumerate() {
+        for y in 500..560 {
+            for x in 60 + k * 70..120 + k * 70 {
+                lit.data[y * 960 + x] = c;
+            }
+        }
+    }
+    // and a sensor's noise, for noise reduction to work on
+    for (i, px) in lit.data.iter_mut().enumerate() {
+        for (c, v) in px.iter_mut().enumerate() {
+            let h = ((i * 3 + c) as u32).wrapping_mul(0x9e37_79b1);
+            let n = ((h ^ (h >> 15)).wrapping_mul(0x85eb_ca77) >> 16) as f32 / 65535.0 - 0.5;
+            *v = (*v + n * 0.12 * (*v + 0.02).sqrt()).max(0.0);
+        }
+    }
     let lit = Arc::new(lit);
     let info = SourceInfo { raw: true, ..Default::default() };
     let cases: Vec<(&str, Edit)> = vec![
@@ -1758,6 +1774,8 @@ fn film_matches() {
         ("light sliders up", |s| (s.light.exposure, s.light.contrast, s.light.whites, s.light.blacks) = (0.7, 60.0, 50.0, 40.0)),
         ("light sliders down", |s| (s.light.exposure, s.light.contrast, s.light.whites, s.light.blacks) = (-1.2, -60.0, -50.0, -40.0)),
         ("with other tools", typical),
+        // colour noise reduction takes saturated colours below 0
+        ("colour noise reduction", |s| (s.detail.nr_color, s.detail.nr_color_smoothness) = (100.0, 100.0)),
         ("rotated crop", |s| {
             s.crop.geometry.rect = Rect::new(0.1, 0.15, 0.85, 0.9);
             s.crop.geometry.angle = 4.0;
@@ -1786,5 +1804,40 @@ fn film_matches() {
         let gpu = lightcraft_gpu::render(&lit, &info, &s, &whole, Some(&cache)).expect("gpu render").image;
         let (mean, max, _) = diff(&cpu, &gpu);
         assert!(mean < MEAN_LSB && max <= MAX_LSB, "cached, grain {grain}: mean {mean:.4}, max {max}");
+    }
+}
+
+/// Time a view's repeated 12 MP film renders: `cargo test --release -p lightcraft-gpu --test it bench_film -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn bench_film() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(1, 4032, 3024);
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let req = RenderRequest::fit(4032, 3024);
+    let cache = StageCache::default();
+    for (name, film, halation, grain) in [
+        ("no film", false, 0.0, 0.0),
+        ("colour", true, 0.0, 0.0),
+        ("+ grain", true, 0.0, 100.0),
+        ("+ halation", true, 100.0, 0.0),
+        ("all", true, 100.0, 100.0),
+    ] {
+        let mut s = DevelopSettings::default();
+        (s.film.enabled, s.film.halation, s.film.grain) = (film, halation, grain);
+        let mut ms: Vec<f64> = (0..12)
+            .map(|k| {
+                // a new edit each time, as in a drag
+                s.light.contrast = f64::from(k);
+                let t = std::time::Instant::now();
+                lightcraft_gpu::try_render(&src, &info, &s, &req, Some(&cache)).expect("gpu render");
+                t.elapsed().as_secs_f64() * 1e3
+            })
+            .skip(2)
+            .collect();
+        ms.sort_by(f64::total_cmp);
+        eprintln!("{name:<12} median {:.1} ms (fastest {:.1})", ms[ms.len() / 2], ms[0]);
     }
 }
